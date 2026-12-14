@@ -1798,11 +1798,17 @@ fn compile_target(shape: &EncodedTerm, target: &IRTarget) -> Result<TargetPlan> 
         Target::SubjectsOf(predicate) => Ok(TargetPlan::SubjectsOf(encoded_iri(predicate))),
         Target::ObjectsOf(predicate) => Ok(TargetPlan::ObjectsOf(encoded_iri(predicate))),
         Target::ImplicitClass(class) => Ok(TargetPlan::ImplicitClass(encoded_object(class)?)),
+        Target::Where(_) => Err(ShaclError::UnsupportedComponent {
+            shape: shape.0.clone(),
+            component: "http://www.w3.org/ns/shacl#targetWhere".to_owned(),
+        }
+        .into()),
         Target::WrongNode(_)
         | Target::WrongClass(_)
         | Target::WrongSubjectsOf(_)
         | Target::WrongObjectsOf(_)
-        | Target::WrongImplicitClass(_) => Err(ShaclError::IllFormedShapes {
+        | Target::WrongImplicitClass(_)
+        | Target::WrongWhere(_) => Err(ShaclError::IllFormedShapes {
             graph: shape.0.clone(),
             message: format!("ill-formed target declaration: {target}"),
         }
@@ -1948,6 +1954,21 @@ fn compile_component(
             return Err(ShaclError::UnsupportedComponent {
                 shape: shape.0.clone(),
                 component: "http://www.w3.org/ns/shacl#SubsetOfConstraintComponent".to_owned(),
+            }
+            .into());
+        }
+        IRComponent::Expression(_) => {
+            return Err(ShaclError::UnsupportedComponent {
+                shape: shape.0.clone(),
+                component: "http://www.w3.org/ns/shacl#ExpressionConstraintComponent".to_owned(),
+            }
+            .into());
+        }
+        IRComponent::NodeByExpression(_) => {
+            return Err(ShaclError::UnsupportedComponent {
+                shape: shape.0.clone(),
+                component: "http://www.w3.org/ns/shacl#NodeByExpressionConstraintComponent"
+                    .to_owned(),
             }
             .into());
         }

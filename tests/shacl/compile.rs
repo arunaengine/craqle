@@ -343,6 +343,47 @@ fn reject_subset_of() {
 }
 
 #[test]
+fn reject_node_expressions() {
+    let shape = iri("urn:test:expression-shape");
+    let other = iri("urn:test:other-shape");
+    let node_shape = sh("NodeShape");
+    for (local, expected) in [
+        ("targetWhere", "#targetWhere"),
+        ("expression", "#expression"),
+        ("nodeByExpression", "#NodeByExpressionConstraintComponent"),
+    ] {
+        let (_database, node) = node();
+        let graph = GraphId::new(&format!("urn:test:shacl:{local}"));
+        let predicate = sh(local);
+        insert(
+            &node,
+            &graph,
+            &[
+                (&shape, RDF_TYPE, &node_shape),
+                (&other, RDF_TYPE, &node_shape),
+                (&shape, &predicate, &other),
+            ],
+        );
+
+        let error = node
+            .compile_shacl(
+                &craqle::AllowAllAuthorizer,
+                &graph,
+                &ShaclCompileOptions::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                CraqleError::Shacl(ShaclError::UnsupportedComponent { component, .. })
+                    if component.ends_with(expected)
+            ),
+            "{local}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn reject_custom_constraints() {
     let (_database, node) = node();
     let graph = GraphId::new("urn:test:shacl:custom-component");

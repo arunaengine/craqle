@@ -24,10 +24,13 @@ All notable changes to Craqle are documented here.
 
 ### Changed
 
-- Integrates Irokle 0.3.2 at revision `209f881af3fa4b8ed16e2ca0a0315d663029329e`.
+- Integrates Irokle 0.3.2 at revision `96ac409cd6eaef5aa0952a1aef685ab463502d70`.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
   serde_json to their latest releases. Existing search indexes stay readable.
+- Updates blake3 to 1.8.9, Oxigraph to 0.5.14 with its RDF and SPARQL crates, Rudof to
+  0.3.49, and the other dependencies to their latest releases. The native SHACL engine rejects
+  the new SHACL 1.2 forms `sh:targetWhere` and `sh:nodeByExpression` as unsupported.
 - Upserts and patches of a root data entity write its type, name and root `hasPart` link again
   under their new dot, so a concurrent `plan_remove_data` cannot leave the edited entity
   without them: the concurrent write wins.
