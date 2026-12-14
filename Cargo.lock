@@ -2955,20 +2955,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxhttp"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01d4ba13b109f473f649aa71dfc8a83c41cc0cd3eaf5f6adfe2a18046b985d8a"
-dependencies = [
- "http",
- "httparse",
- "rustls",
- "rustls-pki-types",
- "rustls-platform-verifier",
- "url",
-]
-
-[[package]]
 name = "oxigraph"
 version = "0.5.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2977,7 +2963,6 @@ dependencies = [
  "dashmap",
  "getrandom 0.4.4",
  "libc",
- "oxhttp",
  "oxiri 0.2.11",
  "oxrdf",
  "oxrdfio",
@@ -3405,9 +3390,9 @@ dependencies = [
 
 [[package]]
 name = "prefixmap"
-version = "0.3.39"
+version = "0.3.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91190fa863a4803f4f9b2022ddf9271619793e59c30105a40fd45615eead9987"
+checksum = "490a29d953eef8134fbf9d48d6d5d3481ae465359c304e9550594bdefea9bd0e"
 dependencies = [
  "colored",
  "indexmap",
@@ -3912,12 +3897,11 @@ dependencies = [
 
 [[package]]
 name = "rudof_iri"
-version = "0.3.39"
+version = "0.3.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04b61276341a817ec2013b573d0ef95a149fefa5b8d9f89d7f53f25bae96adb6"
+checksum = "1ed91f79c639e93fe01ad358f42457b7f6291f16a9174c1acff01768481ed30f"
 dependencies = [
  "getrandom 0.3.4",
- "getrandom 0.4.4",
  "indexmap",
  "oxiri 0.3.1",
  "oxrdf",
@@ -3930,9 +3914,9 @@ dependencies = [
 
 [[package]]
 name = "rudof_rdf"
-version = "0.3.39"
+version = "0.3.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fc797e48a3e37ea40ef3ccbdbbdcbddeb4365bb3afd4e23840f541b585d0c27"
+checksum = "58d999f632a41fdc521e9fc3a8e38f045abe88974b5b5ddbce010813539cd2ee"
 dependencies = [
  "colored",
  "const_format",
@@ -3970,9 +3954,9 @@ dependencies = [
 
 [[package]]
 name = "rudof_rdf_sink"
-version = "0.3.39"
+version = "0.3.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "328041f50dce692137564810909103f30a08d0d0c1624aac22065583eed693c2"
+checksum = "28bacf9dbe4dac14f0f76b380989fd1abef77ec4d792066c7083625b998388ae"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -4409,13 +4393,14 @@ dependencies = [
 
 [[package]]
 name = "shacl"
-version = "0.3.39"
+version = "0.3.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9b9fb0f83cd728b9148b1d27362089effa7a1840d6bd3a70926732d584e6fec"
+checksum = "02e252b7e3bfac21df4eaea251a5e3f445a43c02993f7e1a8a8d4dbd6572909d"
 dependencies = [
  "anyhow",
  "dashmap",
  "either",
+ "indexmap",
  "indoc",
  "itertools 0.14.0",
  "oxrdf",
@@ -4427,6 +4412,7 @@ dependencies = [
  "rudof_rdf",
  "rudof_rdf_sink",
  "rudof_typing",
+ "rudof_viz",
  "rust_decimal",
  "schemars",
  "serde",
