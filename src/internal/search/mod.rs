@@ -53,6 +53,8 @@ const RETRY_BASE_MS: u64 = 250;
 const RETRY_MAX_MS: u64 = 60_000;
 const SOURCE_PAGE_ROWS: usize = 2_048;
 const STAGE_SOURCE_BYTES: usize = 256;
+/// Subjects one graph may stage before its cursor is stored and other graphs get a turn.
+const STAGE_PAGE_SUBJECTS: usize = 1_000;
 /// Rebuild-lock shards. Comfortably above the indexer's concurrency while
 /// staying a fixed, tiny allocation.
 const REBUILD_SHARDS: usize = 64;
@@ -510,6 +512,30 @@ enum StageOutcome {
     Covered(u64),
 }
 
+/// How far one call may move a stage.
+struct StageBound {
+    target: u64,
+    subjects: usize,
+}
+
+/// A stage step whose index changes are not committed yet.
+enum StagePage {
+    /// The moved job may be stored only after a commit holds these documents.
+    Applied {
+        job: StageJob,
+        subjects: usize,
+        indexed: usize,
+    },
+    Covered(u64),
+}
+
+/// Moved stage jobs that wait for one shared index commit.
+struct StagedJobs<'a> {
+    store: &'a GraphStore,
+    control: &'a DrainControl,
+    jobs: &'a [StageJob],
+}
+
 struct StageSubject<'a> {
     store: &'a GraphStore,
     source: &'a StageSource,
@@ -599,12 +625,16 @@ struct TestHooks {
     commit: StallHook,
     /// Index commits run, so a test can prove work shares them.
     commits: std::sync::atomic::AtomicUsize,
+    /// Fails the next commit and rolls its documents back.
+    commit_failure: AtomicBool,
     /// Index searches run, so a test can prove one request runs one search.
     searches: std::sync::atomic::AtomicUsize,
     /// Stored documents decoded, so a test can bound what a page retains.
     decoded: std::sync::atomic::AtomicUsize,
     /// Every queue entry naming this graph fails, modelling a bad item.
     fail_graph: Mutex<Option<String>>,
+    /// Makes that failure stop the whole pass, modelling an unreadable store row.
+    fail_pass: AtomicBool,
     /// Fails the next required metadata read, modelling an index I/O error.
     metadata_io: AtomicBool,
     /// Fails the next index revision read before a whole rebuild is bound.
@@ -693,8 +723,12 @@ impl TestHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if armed.as_deref() == Some(graph.as_str()) {
+            let code = match self.fail_pass.load(Ordering::SeqCst) {
+                true => "search-row-unreadable",
+                false => "search-diagnostics-stale",
+            };
             return Err(SearchError::Store(
-                crate::store::StoreError::InvalidSearchState("search-diagnostics-stale"),
+                crate::store::StoreError::InvalidSearchState(code),
             ));
         }
         Ok(())
@@ -2402,6 +2436,10 @@ impl SearchIndex {
         {
             self.hooks.commit.run();
             self.hooks.commits.fetch_add(1, Ordering::SeqCst);
+            if self.hooks.commit_failure.swap(false, Ordering::SeqCst) {
+                self.reset_writer()?;
+                return Err(SearchError::Damaged { detail: "commit" });
+            }
         }
 
         // Every epoch bump happens under the writer lock, so nothing can slip
@@ -2720,7 +2758,7 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Drop or re-derive one graph whose removal was queued.
+    /// Drop or re-derive one graph whose removal was queued. The caller commits a removal.
     fn settle_deleted_graph(&self, work: GraphWork<'_>, target: u64) -> Result<StageOutcome> {
         #[cfg(test)]
         self.hooks.fail_item(work.graph)?;
@@ -2751,7 +2789,6 @@ impl SearchIndex {
             }
             self.apply_switch(&switched);
             self.delete_documents_locked(work.graph.as_str())?;
-            self.commit()?;
         }
         Ok(StageOutcome::Covered(target))
     }
@@ -2783,6 +2820,9 @@ impl SearchIndex {
         }
 
         let mut covered = Vec::with_capacity(page.entries.len());
+        let mut jobs = Vec::new();
+        let mut stopped = None;
+        let mut budget = pass.bound.chunk;
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
             let id = graph_queue_id(QueueKind::Reindex, &entry.graph);
@@ -2802,15 +2842,20 @@ impl SearchIndex {
                     control: &pass.control,
                     byte_limit: pass.byte_limit.saturating_sub(page.bytes),
                 },
-                entry.tokens.latest,
+                StageBound {
+                    target: entry.tokens.latest,
+                    subjects: budget.clamp(1, STAGE_PAGE_SUBJECTS),
+                },
             ) {
-                Ok(StageOutcome::Covered(target)) => {
+                Ok(StagePage::Covered(target)) => {
                     self.clear_failure(pass.store, &id)?;
                     let mut settled = entry.clone();
                     settled.tokens.latest = target;
                     covered.push(settled);
                 }
-                Ok(StageOutcome::Pending(_)) => {
+                Ok(StagePage::Applied { job, subjects, .. }) => {
+                    budget = budget.saturating_sub(subjects);
+                    jobs.push(job);
                     pass.advanced = true;
                     pass.progress.remaining = true;
                 }
@@ -2821,11 +2866,26 @@ impl SearchIndex {
                         owed_from: entry.tokens.oldest,
                         target: entry.tokens.latest,
                     };
-                    pass.progress
-                        .failures
-                        .push(self.record_failure(pass.store, FailedItem { input, error })?);
+                    let rolled_back = matches!(failure_class(&error), FailureClass::Rebuild);
+                    match self.record_failure(pass.store, FailedItem { input, error }) {
+                        Ok(failure) => pass.progress.failures.push(failure),
+                        Err(error) if rolled_back => return Err(error),
+                        // One unreadable graph must not discard what the others staged.
+                        Err(error) => {
+                            stopped = Some(error);
+                            break;
+                        }
+                    }
                 }
             }
+        }
+        self.commit_stages(StagedJobs {
+            store: pass.store,
+            control: &pass.control,
+            jobs: &jobs,
+        })?;
+        if let Some(error) = stopped {
+            return Err(error);
         }
         if covered.is_empty() {
             return Ok(());
@@ -2837,8 +2897,8 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Re-derive one queued graph, unless it has since been removed.
-    fn rebuild_queued_graph(&self, work: GraphWork<'_>, target: u64) -> Result<StageOutcome> {
+    /// Re-derive one queued graph, unless it has since been removed. The caller commits.
+    fn rebuild_queued_graph(&self, work: GraphWork<'_>, bound: StageBound) -> Result<StagePage> {
         #[cfg(test)]
         self.hooks.fail_item(work.graph)?;
         self.check_cancel(work.control)?;
@@ -2856,7 +2916,7 @@ impl SearchIndex {
                     .delete_search_graph(&crate::search::queue::DeleteGeneration {
                         index_id: self.index_id,
                         graph: work.graph.clone(),
-                        covered: target,
+                        covered: bound.target,
                     })?;
             if let Some(stage) = stage {
                 self.stage_sources
@@ -2866,11 +2926,10 @@ impl SearchIndex {
             }
             self.apply_switch(&switched);
             self.delete_documents_locked(work.graph.as_str())?;
-            self.commit()?;
-            return Ok(StageOutcome::Covered(target));
+            return Ok(StagePage::Covered(bound.target));
         }
         let _rebuild = self.lock_graph(work.graph.as_str());
-        self.stage_graph(work, target)
+        self.stage_page(&work, bound)
     }
 
     /// Apply the queued per-subject updates.
@@ -3078,7 +3137,48 @@ impl SearchIndex {
         }
     }
 
+    /// Stages one page of a graph and commits it.
     fn stage_graph(&self, work: GraphWork<'_>, target: u64) -> Result<StageOutcome> {
+        let bound = StageBound {
+            target,
+            subjects: STAGE_PAGE_SUBJECTS,
+        };
+        let page = self.stage_page(&work, bound)?;
+        let (jobs, outcome) = match page {
+            StagePage::Applied { job, indexed, .. } => (vec![job], StageOutcome::Pending(indexed)),
+            StagePage::Covered(target) => (Vec::new(), StageOutcome::Covered(target)),
+        };
+        self.commit_stages(StagedJobs {
+            store: work.store,
+            control: work.control,
+            jobs: &jobs,
+        })?;
+        #[cfg(test)]
+        if !jobs.is_empty() {
+            self.hooks.rebuild.run();
+        }
+        Ok(outcome)
+    }
+
+    /// Commits the index once and only then stores the cursors of the staged jobs.
+    fn commit_stages(&self, staged: StagedJobs<'_>) -> Result<()> {
+        self.commit()?;
+        if staged.jobs.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.hooks.page.run();
+        self.check_cancel(staged.control)?;
+        for job in staged.jobs {
+            staged.store.advance_search_stage(job)?;
+        }
+        Ok(())
+    }
+
+    /// Applies the next subjects of a graph to its staged generation without a commit. A stage
+    /// is switched only when nothing is left to apply, so a commit already holds all of it.
+    fn stage_page(&self, work: &GraphWork<'_>, bound: StageBound) -> Result<StagePage> {
+        let target = bound.target;
         let request = GenerationRequest {
             index_id: self.index_id,
             graph: work.graph.clone(),
@@ -3087,7 +3187,7 @@ impl SearchIndex {
         let prior = work.store.search_stage(&request)?;
         if current.active.is_some() && current.covered >= target {
             self.set_generation(work.graph.as_str(), current.active);
-            return Ok(StageOutcome::Covered(target));
+            return Ok(StagePage::Covered(target));
         }
 
         let graph_term = EncodedTerm::from_named_node(&work.graph.0);
@@ -3108,8 +3208,7 @@ impl SearchIndex {
             }
             self.apply_switch(&switched);
             self.delete_documents_locked(work.graph.as_str())?;
-            self.commit()?;
-            return Ok(StageOutcome::Covered(target));
+            return Ok(StagePage::Covered(target));
         };
         let stage_target = prior.as_ref().map_or(target, |job| job.target);
         let mut job = work.store.begin_search_stage(&StageRequest {
@@ -3197,64 +3296,66 @@ impl SearchIndex {
             }
         };
 
-        self.check_cancel(work.control)?;
         let page_limit = work_limit.saturating_sub(source_bytes);
-        let page = source.snapshot.scan_graph(&GraphScan {
-            graph: graph_tid,
-            after: job.cursor,
-            row_limit: 1,
-            byte_limit: page_limit / 2,
-        })?;
-        if let Some(oversized) = page.oversized {
-            return Err(SearchError::ItemTooLarge {
-                bytes: oversized.bytes,
-                limit: oversized.limit,
-            });
-        }
-        let Some(quad) = page.entries.first().copied() else {
-            job.complete = true;
-            work.store.finish_search_stage(&job)?;
-            #[cfg(test)]
-            self.hooks.stage.run();
+        let (mut subjects, mut indexed) = (0usize, 0usize);
+        while subjects < bound.subjects {
             self.check_cancel(work.control)?;
-            return self.switch_stage(work.store, &job);
-        };
+            let page = source.snapshot.scan_graph(&GraphScan {
+                graph: graph_tid,
+                after: job.cursor,
+                row_limit: 1,
+                byte_limit: page_limit / 2,
+            })?;
+            if let Some(oversized) = page.oversized {
+                return Err(SearchError::ItemTooLarge {
+                    bytes: oversized.bytes,
+                    limit: oversized.limit,
+                });
+            }
+            let Some(quad) = page.entries.first().copied() else {
+                if subjects > 0 {
+                    break;
+                }
+                job.complete = true;
+                work.store.finish_search_stage(&job)?;
+                #[cfg(test)]
+                self.hooks.stage.run();
+                self.check_cancel(work.control)?;
+                return self.switch_stage(work.store, &job);
+            };
 
-        let prepared = self.prepare_stage(StageSubject {
-            store: work.store,
-            source: &source,
-            graph: work.graph,
-            graph_tid,
-            subject: quad.subject,
-            generation: job.generation,
-            control: work.control,
-            byte_limit: page_limit.saturating_sub(page.bytes),
-        })?;
-        let indexed = usize::from(matches!(&prepared.op, PreparedDocOp::Upsert { .. }));
-        {
-            let mut writer = self.writer()?;
-            self.apply_prepared_op(&mut writer, &prepared.op)?;
+            let prepared = self.prepare_stage(StageSubject {
+                store: work.store,
+                source: &source,
+                graph: work.graph,
+                graph_tid,
+                subject: quad.subject,
+                generation: job.generation,
+                control: work.control,
+                byte_limit: page_limit.saturating_sub(page.bytes),
+            })?;
+            {
+                let mut writer = self.writer()?;
+                self.apply_prepared_op(&mut writer, &prepared.op)?;
+            }
+            subjects += 1;
+            indexed += usize::from(matches!(&prepared.op, PreparedDocOp::Upsert { .. }));
+            job.cursor = Some(subject_cursor(graph_tid, quad.subject));
+            job.rows = job.rows.saturating_add(
+                u64::try_from(prepared.rows.saturating_add(page.rows)).unwrap_or(u64::MAX),
+            );
+            job.bytes = job.bytes.saturating_add(
+                u64::try_from(prepared.bytes.saturating_add(page.bytes)).unwrap_or(u64::MAX),
+            );
         }
-        self.commit()?;
-        #[cfg(test)]
-        self.hooks.page.run();
-        self.check_cancel(work.control)?;
-        job.cursor = Some(subject_cursor(graph_tid, quad.subject));
-        job.rows = job.rows.saturating_add(
-            u64::try_from(prepared.rows.saturating_add(page.rows)).unwrap_or(u64::MAX),
-        );
-        job.bytes = job.bytes.saturating_add(
-            u64::try_from(prepared.bytes.saturating_add(page.bytes)).unwrap_or(u64::MAX),
-        );
-        work.store.advance_search_stage(&job)?;
-
-        #[cfg(test)]
-        self.hooks.rebuild.run();
-
-        Ok(StageOutcome::Pending(indexed))
+        Ok(StagePage::Applied {
+            job,
+            subjects,
+            indexed,
+        })
     }
 
-    fn switch_stage(&self, store: &GraphStore, job: &StageJob) -> Result<StageOutcome> {
+    fn switch_stage(&self, store: &GraphStore, job: &StageJob) -> Result<StagePage> {
         let switched = store.switch_search_stage(job)?;
         self.stage_sources
             .lock()
@@ -3263,7 +3364,7 @@ impl SearchIndex {
         self.apply_switch(&switched);
         #[cfg(test)]
         self.hooks.switch.run();
-        Ok(StageOutcome::Covered(job.target))
+        Ok(StagePage::Covered(job.target))
     }
 
     fn prepare_stage(&self, req: StageSubject<'_>) -> Result<PreparedStage> {
@@ -4819,7 +4920,7 @@ mod tests {
         assert_eq!(graph.as_str(), hits[0].graph_id);
     }
 
-    fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
+    pub(super) fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
         let actor = crate::ActorId::from_bytes([43; 32]);
         let mut clock = crate::VectorClock::new();
         clock.advance(actor, index + 1);

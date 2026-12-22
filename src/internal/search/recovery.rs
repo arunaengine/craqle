@@ -11,7 +11,8 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 use super::tests::{
-    RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_raw,
+    RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_needle,
+    write_raw,
 };
 use super::*;
 use crate::core::{GraphId, GraphPolicy};
@@ -474,6 +475,87 @@ fn finish_repair(index: &SearchIndex, store: &GraphStore) {
     assert!(raw_search(index).unwrap().is_empty());
     assert!(!index.queue_repairs(store));
     assert_eq!(0, index.pin_view().searcher.num_docs());
+}
+
+/// A store whose graphs each hold `subjects` matching subjects that no index covers yet.
+fn needle_store(dir: &Path, graphs: u64, subjects: u64) -> (GraphStore, Vec<GraphId>) {
+    let store = GraphStore::open(dir).unwrap();
+    let graphs: Vec<GraphId> = (0..graphs)
+        .map(|graph| GraphId::new(&format!("urn:test:needles:{graph}")))
+        .collect();
+    for graph in &graphs {
+        store.create_graph(graph).unwrap();
+        for subject in 0..subjects {
+            write_needle(&store, graph, subject);
+        }
+    }
+    (store, graphs)
+}
+
+/// Commits used to rebuild every graph into a new index, and then to remove them all.
+fn shared_commits(graphs: u64, subjects: u64) -> (usize, usize) {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), graphs, subjects);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    let rebuilt = index.commit_count();
+    for subject in 0..subjects {
+        let hits = index.search(&format!("rebuildneedle{subject}"), 100);
+        assert_eq!(graphs.len(), hits.unwrap().len());
+    }
+    for graph in &graphs {
+        store.delete_graph(graph).unwrap();
+    }
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(0, index.pin_view().searcher.num_docs());
+    (rebuilt, index.commit_count() - rebuilt)
+}
+
+#[test]
+fn rebuild_shares_commits() {
+    assert_eq!(shared_commits(2, 1), shared_commits(50, 3));
+}
+
+/// Drains until a pass fails, then reports which graphs have a stored stage cursor.
+fn failed_stages(index: &SearchIndex, store: &GraphStore, graphs: &[GraphId]) -> Vec<bool> {
+    index.bind_store(store).unwrap();
+    let failed = (0..8).any(|_| index.drain_queues(store, one_pass(store)).is_err());
+    assert!(failed, "no pass met the armed failure");
+    let staged = |graph: &GraphId| {
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: graph.clone(),
+        };
+        let stage = store.search_stage(&request).unwrap();
+        stage.is_some_and(|stage| stage.cursor.is_some())
+    };
+    graphs.iter().map(staged).collect()
+}
+
+#[test]
+fn failed_commit_replays() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 3, 2);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    // A stored cursor would skip the documents the failed commit dropped.
+    assert_eq!([false; 3], *failed_stages(&index, &store, &graphs));
+    let target = drain_all(&index, &store);
+    index.complete_coverage(&store, target).unwrap();
+    for query in ["rebuildneedle0", "rebuildneedle1"] {
+        assert_eq!(graphs.len(), index.search(query, 10).unwrap().len());
+    }
+}
+
+#[test]
+fn unreadable_graph_isolated() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 3, 2);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.hooks.fail_pass.store(true, Ordering::SeqCst);
+    *index.hooks.fail_graph.lock().unwrap() = Some(graphs[2].as_str().to_owned());
+    assert_eq!([true, true, false], *failed_stages(&index, &store, &graphs));
 }
 
 #[test]
