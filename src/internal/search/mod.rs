@@ -18,6 +18,7 @@ use tantivy::SegmentReader;
 use tantivy::TERMINATED;
 #[cfg(test)]
 use tantivy::collector::{BytesFilterCollector, TopDocs};
+use tantivy::directory::error::OpenReadError;
 use tantivy::index::SegmentId;
 use tantivy::query::{
     AllQuery, Bm25StatisticsProvider as _, Bm25Weight, BooleanQuery, BoostQuery, ConstScoreQuery,
@@ -33,7 +34,7 @@ use tantivy::tokenizer::{
 use tantivy::{
     Directory, DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, Score, Searcher,
 };
-use tantivy::{TantivyDocument, Term};
+use tantivy::{TantivyDocument, TantivyError, Term};
 
 use crate::core::{EncodedTerm, GraphId};
 use crate::memory::MemoryBudget;
@@ -73,6 +74,13 @@ const GENERATION_FIELD: &str = "doc_generation";
 const GENERATION_SCOPE_FIELD: &str = "generation_scope";
 const STABLE_KEY_FIELD: &str = "stable_key";
 type SchemaFields = (Field, Field, Field, Field, Field, Field, Field, Field);
+
+struct OpenIndex {
+    index: Index,
+    reader: IndexReader,
+    /// The index is new and holds nothing yet.
+    created: bool,
+}
 
 /// Cached predicates whose objects contribute searchable document text.
 static SEARCHABLE_PREDICATES: LazyLock<[EncodedTerm; 4]> = LazyLock::new(|| {
@@ -974,6 +982,62 @@ fn recreate_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Index> {
     create_index_dir(dir, schema)
 }
 
+/// Whether an index cannot be read, so that only a rebuild helps. Failures of the machine, such
+/// as a denied access or a full disk, are no damage: the index may be intact.
+fn index_damaged(error: &TantivyError) -> bool {
+    let unreadable = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        )
+    };
+    match error {
+        TantivyError::DataCorruption(_) | TantivyError::IncompatibleIndex(_) => true,
+        TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => {
+            unreadable(io_error)
+        }
+        TantivyError::OpenReadError(_) => true,
+        TantivyError::IoError(error) => unreadable(error),
+        _ => false,
+    }
+}
+
+/// Opens the index of `dir`, creating it when there is none. `None` means another schema.
+fn open_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Option<OpenIndex>> {
+    let created = !dir.join("meta.json").exists();
+    let index = if created {
+        create_index_dir(dir, schema)?
+    } else {
+        Index::open_in_dir(dir)?
+    };
+    if schema_fields(&index.schema()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(OpenIndex {
+        reader: index.reader()?,
+        index,
+        created,
+    }))
+}
+
+/// Opens the index of `dir` and replaces it when it is damaged or has another schema.
+fn open_or_recreate(dir: &Path, schema: &Schema) -> Result<OpenIndex> {
+    // Tantivy reports damaged files with an error or a panic.
+    match std::panic::catch_unwind(|| open_index_dir(dir, schema)) {
+        Ok(Ok(Some(opened))) => return Ok(opened),
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) if !index_damaged(&error) => return Err(error.into()),
+        Ok(Err(error)) => tracing::warn!(%error, "search index is unreadable and is rebuilt"),
+        Err(_) => tracing::warn!("search index is unreadable and is rebuilt"),
+    }
+    let index = recreate_index_dir(dir, schema)?;
+    Ok(OpenIndex {
+        reader: index.reader()?,
+        index,
+        created: true,
+    })
+}
+
 fn load_index_id(dir: &Path) -> Result<Option<[u8; 16]>> {
     let path = dir.join(INDEX_ID_FILE);
     let bytes = match std::fs::read(path) {
@@ -1018,16 +1082,11 @@ impl SearchIndex {
         let schema = build_schema();
 
         let dir = path.as_ref();
-        let (index, mut needs_rebuild) = if dir.join("meta.json").exists() {
-            let index = Index::open_in_dir(dir)?;
-            if schema_fields(&index.schema()).is_ok() {
-                (index, false)
-            } else {
-                (recreate_index_dir(dir, &schema)?, true)
-            }
-        } else {
-            (create_index_dir(dir, &schema)?, true)
-        };
+        let OpenIndex {
+            index,
+            reader,
+            created: mut needs_rebuild,
+        } = open_or_recreate(dir, &schema)?;
         let index_id = match load_index_id(dir)? {
             Some(index_id) => index_id,
             None => {
@@ -1050,7 +1109,6 @@ impl SearchIndex {
             f_generation_scope,
             f_stable_key,
         ) = schema_fields(&index.schema())?;
-        let reader = index.reader()?;
         let generations = Arc::new(GenerationView::default());
         let view = Arc::new(SearchView {
             searcher: reader.searcher(),

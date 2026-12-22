@@ -422,6 +422,80 @@ fn lost_commit_rebuilds() {
     assert!(!rebuild_bound(&node.store));
 }
 
+/// The first index file with this extension.
+fn segment_file(search: &Path, extension: &str) -> std::path::PathBuf {
+    std::fs::read_dir(search)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|found| found == extension))
+        .unwrap()
+}
+
+#[test]
+fn unreadable_index_recreated() {
+    type Damage = fn(&Path);
+    let cases: [(&str, Damage); 6] = [
+        ("broken commit file", |search| {
+            std::fs::write(search.join("meta.json"), "{").unwrap();
+        }),
+        ("empty commit file", |search| {
+            std::fs::write(search.join("meta.json"), "").unwrap();
+        }),
+        ("broken file list", |search| {
+            std::fs::write(search.join(".managed.json"), "[").unwrap();
+        }),
+        ("missing segment", |search| {
+            std::fs::remove_file(segment_file(search, "term")).unwrap();
+        }),
+        ("zeroed segment", |search| {
+            std::fs::write(segment_file(search, "fast"), [0; 64]).unwrap();
+        }),
+        // Tantivy panics on a file that is shorter than its footer length.
+        ("cut segment", |search| {
+            std::fs::write(segment_file(search, "store"), [0; 5]).unwrap();
+        }),
+    ];
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new("urn:test:unreadable");
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    let request = crate_request(&graph, "keptneedle", true);
+    node.create_crate(&AllowAllAuthorizer, request).unwrap();
+    node.flush_search_updates().unwrap();
+    for (name, damage) in cases {
+        let before = node.search.index_id();
+        drop(node);
+        damage(&dir.path().join("search"));
+        node = CraqleNode::open(dir.path()).unwrap_or_else(|error| panic!("{name}: {error}"));
+        node.flush_search_updates().unwrap();
+        assert_ne!(before, node.search.index_id(), "{name}");
+        assert_eq!(1, hit_count(&node, "keptneedle"), "{name}");
+    }
+}
+
+#[test]
+fn machine_failures_kept() {
+    let io = |kind| TantivyError::IoError(Arc::new(std::io::Error::from(kind)));
+    assert!(index_damaged(&io(std::io::ErrorKind::InvalidData)));
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::StorageFull,
+    ] {
+        assert!(!index_damaged(&io(kind)));
+        let read = OpenReadError::wrap_io_error(kind.into(), "meta.json".into());
+        assert!(!index_damaged(&read.into()));
+    }
+
+    // A folder in the place of the commit file cannot be read, but is no damaged content.
+    let dir = tempdir().unwrap();
+    let commit = dir.path().join("meta.json");
+    std::fs::create_dir(&commit).unwrap();
+    assert!(SearchIndex::open(dir.path()).is_err());
+    assert!(
+        commit.is_dir(),
+        "a failure of the machine must not delete the index"
+    );
+}
+
 /// A bound store and index with settled coverage and an empty raw graph.
 fn settled(dir: &Path) -> (GraphStore, SearchIndex) {
     let store = GraphStore::open(dir).unwrap();
