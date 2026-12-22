@@ -777,10 +777,15 @@ fn opening_replays_events() {
     let irokle_dir = dir.path().join("irokle");
     let graph = GraphId::new("urn:test:irokle-replay");
     let signer;
+    let open_database = || {
+        let options = commonstorage::OpenOptions::default();
+        let kind = commonstorage::DatabaseKind::default();
+        commonstorage::Database::open(kind, &irokle_dir, options).unwrap()
+    };
 
     {
         let irokle = irokle::Irokle::builder()
-            .with_fjall_path_and_persist_mode(&irokle_dir, fjall::PersistMode::Buffer)
+            .with_database_durability(open_database(), commonstorage::Durability::Buffer)
             .unwrap()
             .build()
             .unwrap();
@@ -803,7 +808,7 @@ fn opening_replays_events() {
 
     let irokle = irokle::Irokle::builder()
         .with_signer(signer)
-        .with_fjall_path_and_persist_mode(&irokle_dir, fjall::PersistMode::Buffer)
+        .with_database_durability(open_database(), commonstorage::Durability::Buffer)
         .unwrap()
         .build()
         .unwrap();

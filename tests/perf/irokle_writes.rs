@@ -11,9 +11,14 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use commonstorage::{Database, DatabaseKind, Durability, OpenOptions};
     use craqle::*;
 
     use crate::support::*;
+
+    fn open_database(path: impl AsRef<std::path::Path>) -> Database {
+        Database::open(DatabaseKind::default(), path, OpenOptions::default()).unwrap()
+    }
 
     #[test]
     #[ignore = "diagnostic probe for Craqle + Irokle write latency"]
@@ -37,9 +42,9 @@ mod tests {
 
         let durable_root = probe_tempdir("craqle-irokle-fjall-write-probe");
         let durable_irokle = irokle::Irokle::builder()
-            .with_fjall_path_and_persist_mode(
-                durable_root.path().join("irokle"),
-                fjall::PersistMode::Buffer,
+            .with_database_durability(
+                open_database(durable_root.path().join("irokle")),
+                Durability::Buffer,
             )
             .unwrap()
             .build()
@@ -96,7 +101,7 @@ mod tests {
 
         probe_aruna(ArunaProbe {
             label: "aruna-service-style-syncall",
-            persist_mode: fjall::PersistMode::SyncAll,
+            persist_mode: Durability::SyncAll,
             samples,
             peer_count,
             entity_count,
@@ -105,7 +110,7 @@ mod tests {
 
         probe_aruna(ArunaProbe {
             label: "aruna-service-style-buffer",
-            persist_mode: fjall::PersistMode::Buffer,
+            persist_mode: Durability::Buffer,
             samples,
             peer_count,
             entity_count,
@@ -214,7 +219,7 @@ mod tests {
     async fn net_irokle_node(
         path: impl AsRef<std::path::Path>,
         write_concern: Option<irokle::WriteConcern>,
-    ) -> irokle::Irokle<irokle::FjallStorage> {
+    ) -> irokle::Irokle<irokle::DatabaseStorage> {
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
             .bind()
             .await
@@ -229,7 +234,7 @@ mod tests {
                 resync_max_backoff: Duration::from_millis(100),
                 ..irokle::net::IrohRuntimeConfig::default()
             })
-            .with_fjall_path_and_persist_mode(path, fjall::PersistMode::Buffer)
+            .with_database_durability(open_database(path), Durability::Buffer)
             .unwrap();
         let builder = match write_concern {
             Some(write_concern) => builder.with_write_concern(write_concern),
@@ -310,7 +315,7 @@ mod tests {
     #[cfg(feature = "iroh")]
     struct ArunaProbe<'a> {
         label: &'a str,
-        persist_mode: fjall::PersistMode,
+        persist_mode: Durability,
         samples: usize,
         peer_count: usize,
         entity_count: usize,
@@ -361,10 +366,10 @@ mod tests {
     #[cfg(feature = "iroh")]
     async fn aruna_irokle_service(
         path: impl AsRef<std::path::Path>,
-        persist_mode: fjall::PersistMode,
+        persist_mode: Durability,
     ) -> (
-        irokle::Irokle<irokle::FjallStorage>,
-        Arc<irokle::net::IrohNet<irokle::FjallStorage>>,
+        irokle::Irokle<irokle::DatabaseStorage>,
+        Arc<irokle::net::IrohNet<irokle::DatabaseStorage>>,
     ) {
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
             .bind()
@@ -372,7 +377,7 @@ mod tests {
             .unwrap();
         let node = irokle::Irokle::builder()
             .with_iroh_secret_key(endpoint.secret_key())
-            .with_fjall_path_and_persist_mode(path, persist_mode)
+            .with_database_durability(open_database(path), persist_mode)
             .unwrap()
             .build()
             .unwrap();
@@ -388,7 +393,7 @@ mod tests {
     async fn aruna_irokle_node(
         path: impl AsRef<std::path::Path>,
         write_concern: Option<irokle::WriteConcern>,
-    ) -> irokle::Irokle<irokle::FjallStorage> {
+    ) -> irokle::Irokle<irokle::DatabaseStorage> {
         let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
             .bind()
             .await
@@ -397,7 +402,7 @@ mod tests {
             .with_iroh_secret_key(endpoint.secret_key())
             .with_net(endpoint)
             .with_iroh_runtime_config(probe_iroh_runtime())
-            .with_fjall_path_and_persist_mode(path, fjall::PersistMode::Buffer)
+            .with_database_durability(open_database(path), Durability::Buffer)
             .unwrap();
         let builder = match write_concern {
             Some(write_concern) => builder.with_write_concern(write_concern),
@@ -410,7 +415,7 @@ mod tests {
     struct RecheckProbe<'a> {
         label: &'a str,
         node: &'a CraqleNode,
-        net: &'a irokle::net::IrohNet<irokle::FjallStorage>,
+        net: &'a irokle::net::IrohNet<irokle::DatabaseStorage>,
         peers: &'a [irokle::PeerId],
         samples: usize,
         entity_count: usize,
