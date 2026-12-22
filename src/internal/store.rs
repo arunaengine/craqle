@@ -48,17 +48,17 @@ use crate::{
     CraqleErrorKind, DISK_FORMAT_VERSION, DiskFormatVersion, QueryIndexState, QueryIndexStatus,
     QueryIndexVerification, QueryIndexVerificationMode as IndexVerifyMode,
 };
-use fjall::{
-    CompressionType, Database, Keyspace, KeyspaceCreateOptions, PersistMode, Readable, Snapshot,
-    compaction::Leveled, config::CompressionPolicy,
+use commonstorage::{
+    AccessPattern, ByteView, Compression, Database, DatabaseKind, Durability, Keyspace,
+    KeyspaceOptions, LevelShape, OpenOptions, Readable, Snapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("query cancelled")]
     Cancelled,
-    #[error("fjall: {0}")]
-    Fjall(#[from] fjall::Error),
+    #[error("{0}")]
+    Database(#[from] commonstorage::Error),
     #[error("postcard: {0}")]
     Postcard(#[from] postcard::Error),
     #[error("memory budget: {0}")]
@@ -139,7 +139,7 @@ impl StoreError {
             Self::UnsupportedAuthoritativeFormat { .. }
             | Self::UnsupportedSearchFormat { .. }
             | Self::UnsupportedIndexFormat { .. } => CraqleErrorKind::Unsupported,
-            Self::Fjall(_) | Self::Postcard(_) | Self::Memory(_) => CraqleErrorKind::Storage,
+            Self::Database(_) | Self::Postcard(_) | Self::Memory(_) => CraqleErrorKind::Storage,
         }
     }
 
@@ -340,6 +340,13 @@ struct CacheBudget {
     planner: usize,
     #[cfg(feature = "shacl-core")]
     shacl: usize,
+}
+
+/// Which database a store opens, and how.
+pub(crate) struct StoreOptions {
+    pub(crate) kind: DatabaseKind,
+    pub(crate) persist_mode: Durability,
+    pub(crate) memory: MemoryBudget,
 }
 
 struct OpenMemory {
@@ -1025,10 +1032,10 @@ struct ManifestChange<'a> {
     active: Option<GenerationId>,
 }
 
-/// A batch's durable half: the staged fjall writes plus the FTS queue keys
+/// A batch's durable half: the staged database writes plus the FTS queue keys
 /// whose tokens are minted when it publishes.
 struct DurableCommit {
-    batch: fjall::OwnedWriteBatch,
+    batch: commonstorage::WriteBatch,
     pending_fts: PendingFts,
     pending_receipts: Vec<MutationReceipt>,
     receipt_trim: ReceiptTrim,
@@ -1066,7 +1073,7 @@ fn lower_floor(floor: &mut Option<Vec<u8>>, key: &[u8]) {
 }
 
 pub struct WriteBatch {
-    inner: fjall::OwnedWriteBatch,
+    inner: commonstorage::WriteBatch,
     /// Batch-local dot states; `None` means the quad was written dead.
     pending_quad_states: HashMap<QuadKey, Option<Vec<Dot>>>,
     pending_terms: HashMap<TermId, String>,
@@ -1078,7 +1085,7 @@ pub struct WriteBatch {
 }
 
 impl WriteBatch {
-    fn new(inner: fjall::OwnedWriteBatch) -> Self {
+    fn new(inner: commonstorage::WriteBatch) -> Self {
         Self {
             inner,
             pending_quad_states: HashMap::new(),
@@ -1092,15 +1099,15 @@ impl WriteBatch {
 
     pub fn insert<K, V>(&mut self, keyspace: &Keyspace, key: K, value: V)
     where
-        K: Into<fjall::UserKey>,
-        V: Into<fjall::UserValue>,
+        K: Into<ByteView>,
+        V: Into<ByteView>,
     {
         self.inner.insert(keyspace, key, value);
     }
 
     pub fn remove<K>(&mut self, keyspace: &Keyspace, key: K)
     where
-        K: Into<fjall::UserKey>,
+        K: Into<ByteView>,
     {
         self.inner.remove(keyspace, key);
     }
@@ -1295,7 +1302,7 @@ pub struct GraphStore {
     #[cfg(feature = "shacl-core")]
     shacl_cache_bytes: usize,
     db: Database,
-    persist_mode: PersistMode,
+    persist_mode: Durability,
     terms: Keyspace,
     quads: Keyspace,
     graphs: Keyspace,
@@ -1397,7 +1404,7 @@ pub struct GraphStore {
     commit_stall_active: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     peak_commit_stalls: std::sync::atomic::AtomicUsize,
-    /// Makes the next durable batch fail immediately before fjall commits.
+    /// Makes the next durable batch fail immediately before the database commits.
     #[cfg(test)]
     commit_failure: std::sync::atomic::AtomicBool,
     /// Makes every snapshot policy read of this graph fail with an I/O error.
@@ -2468,7 +2475,7 @@ enum IndexKeyOrder {
 }
 
 /// The physical order selected for one trusted qv2 range. This remains
-/// crate-private so query readers never learn Fjall keyspace details.
+/// crate-private so query readers never learn keyspace details.
 #[derive(Clone, Copy)]
 pub(crate) enum IndexCursorOrder {
     Gspo,
@@ -2498,7 +2505,7 @@ pub(crate) struct StoreReadSnapshot {
     /// header is decoded at most once per snapshot.
     active_slot: OnceCell<Option<IndexSlot>>,
     /// Graph metadata, clock and diagnostics records by key, read at most once per snapshot.
-    graph_records: RefCell<HashMap<[u8; 17], Option<fjall::Slice>>>,
+    graph_records: RefCell<HashMap<[u8; 17], Option<ByteView>>>,
     /// Set once `graph_records` holds every graph record, so a missing key means absent.
     graph_records_complete: Cell<bool>,
     /// Graph names decoded for this snapshot, so policy reads skip a dictionary read.
@@ -2853,7 +2860,7 @@ impl IndexVerifyBuilder {
 impl StoreReadSnapshot {
     #[must_use]
     pub(crate) fn sequence(&self) -> u64 {
-        self.snapshot.seqno()
+        self.snapshot.sequence()
     }
 
     #[must_use]
@@ -3081,11 +3088,11 @@ impl StoreReadSnapshot {
         Ok(self.graph_meta(store, graph)?.is_some())
     }
 
-    fn graph_meta(&self, store: &GraphStore, graph: TermId) -> Result<Option<fjall::Slice>> {
+    fn graph_meta(&self, store: &GraphStore, graph: TermId) -> Result<Option<ByteView>> {
         self.graph_record(store, graph_meta_key(graph))
     }
 
-    fn graph_record(&self, store: &GraphStore, key: [u8; 17]) -> Result<Option<fjall::Slice>> {
+    fn graph_record(&self, store: &GraphStore, key: [u8; 17]) -> Result<Option<ByteView>> {
         if let Some(record) = self.graph_records.borrow().get(&key) {
             return Ok(record.clone());
         }
@@ -3202,9 +3209,9 @@ impl StoreReadSnapshot {
             .as_ref()
             == Some(graph)
         {
-            return Err(StoreError::Fjall(fjall::Error::Io(std::io::Error::other(
-                "injected policy read failure",
-            ))));
+            return Err(StoreError::Database(
+                std::io::Error::other("injected policy read failure").into(),
+            ));
         }
         let known = self.graph_names.borrow().get(graph.as_str()).copied();
         let graph = match known {
@@ -3523,13 +3530,13 @@ impl GraphStore {
         Ok(*hash.finalize().as_bytes())
     }
 
-    fn stage_index_header(&self, batch: &mut fjall::OwnedWriteBatch, header: &IndexHeader) {
+    fn stage_index_header(&self, batch: &mut commonstorage::WriteBatch, header: &IndexHeader) {
         batch.insert(&self.qv2_meta, QV_HEADER_KEY, encode_index_header(header));
     }
 
     fn stage_index_failure(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         previous: Option<&IndexHeader>,
         reason: &'static str,
     ) {
@@ -3776,7 +3783,7 @@ impl GraphStore {
             StoredIndexState::Building => Some("index-building"),
             StoredIndexState::Failed(_) => Some("index-failed"),
             StoredIndexState::Ready if !header.ready_is_coherent() => Some("metadata-incoherent"),
-            StoredIndexState::Ready if !header.fits_snapshot(snapshot.seqno()) => {
+            StoredIndexState::Ready if !header.fits_snapshot(snapshot.sequence()) => {
                 Some("metadata-ahead-of-snapshot")
             }
             StoredIndexState::Ready => None,
@@ -3924,7 +3931,7 @@ impl GraphStore {
 
     pub(crate) fn query_index_status(&self) -> Result<QueryIndexStatus> {
         let snapshot = self.query_index_snapshot();
-        let snapshot_sequence = snapshot.seqno();
+        let snapshot_sequence = snapshot.sequence();
         let header = self.snapshot_index_header(&snapshot)?;
         let slot = match &header {
             IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot)
@@ -4686,7 +4693,7 @@ impl GraphStore {
         #[cfg(test)]
         self.index_verification_runs.fetch_add(1, Ordering::Relaxed);
         let header_read = self.snapshot_index_header(snapshot)?;
-        let snapshot_sequence = snapshot.seqno();
+        let snapshot_sequence = snapshot.sequence();
         let decoded_header = match &header_read {
             IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
             IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
@@ -4995,7 +5002,7 @@ impl GraphStore {
     fn rebuild_query_id(
         &self,
         spaces: IndexSpaces<'_>,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         allocated: &mut HashMap<TermId, QueryTermId>,
         next_query_id: &mut u64,
         term: TermId,
@@ -5542,11 +5549,11 @@ impl GraphStore {
             batch.insert(&self.qv2_meta, QV_BUILD_KEY, postcard::to_allocvec(&build)?);
             self.commit_fjall_batch(batch)?;
             let source_snapshot = self.db.snapshot();
-            build.source_sequence = source_snapshot.seqno();
+            build.source_sequence = source_snapshot.sequence();
             build.source_epoch = if build.trusted_active {
                 previous.source_epoch
             } else {
-                source_snapshot.seqno()
+                source_snapshot.sequence()
             };
             let mut batch = self.buffered_batch();
             batch.insert(&self.qv2_meta, QV_BUILD_KEY, postcard::to_allocvec(&build)?);
@@ -5737,9 +5744,9 @@ impl GraphStore {
     /// Writes every memtable to tables, for read-layout experiments. Test-only.
     #[cfg(test)]
     pub(crate) fn flush_memtables(&self) -> Result<()> {
-        for name in self.db.list_keyspace_names() {
-            let keyspace = self.db.keyspace(&name, KeyspaceCreateOptions::default)?;
-            keyspace.rotate_memtable_and_wait()?;
+        for name in self.db.keyspace_names()? {
+            let keyspace = self.db.keyspace(&name, KeyspaceOptions::default())?;
+            keyspace.flush()?;
         }
         Ok(())
     }
@@ -6274,7 +6281,7 @@ impl GraphStore {
         }))
     }
 
-    fn stage_index_plan(&self, batch: &mut fjall::OwnedWriteBatch, plan: IndexUpdatePlan) {
+    fn stage_index_plan(&self, batch: &mut commonstorage::WriteBatch, plan: IndexUpdatePlan) {
         let spaces = self.query_spaces(plan.slot);
         for (term, query) in plan.mappings {
             batch.insert(
@@ -6325,7 +6332,7 @@ impl GraphStore {
 
     fn stage_index_update(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         publish: &PendingPublish,
     ) -> Result<()> {
         let snapshot = self.db.snapshot();
@@ -6340,7 +6347,7 @@ impl GraphStore {
             IndexHeaderRead::Valid(header) => match header.state {
                 StoredIndexState::Building | StoredIndexState::Failed(_) => {}
                 StoredIndexState::Ready => {
-                    if !header.ready_is_coherent() || !header.fits_snapshot(snapshot.seqno()) {
+                    if !header.ready_is_coherent() || !header.fits_snapshot(snapshot.sequence()) {
                         self.stage_index_failure(
                             batch,
                             Some(&header),
@@ -6399,7 +6406,7 @@ impl GraphStore {
 
     fn stage_query_delta(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         snapshot: &Snapshot,
         transitions: Vec<NetQuadTransition>,
     ) -> Result<()> {
@@ -6446,7 +6453,7 @@ impl GraphStore {
     }
 
     /// Stages durable debt that keeps uncovered source rows out of QV admission.
-    fn stage_projection_debt(&self, batch: &mut fjall::OwnedWriteBatch) -> u64 {
+    fn stage_projection_debt(&self, batch: &mut commonstorage::WriteBatch) -> u64 {
         let debt = self.qv_debt_next.fetch_add(1, Ordering::AcqRel);
         batch.insert(&self.qv2_meta, projection_debt_key(debt), [0u8; 0]);
         debt
@@ -7564,19 +7571,20 @@ impl GraphStore {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_budget(path, PersistMode::Buffer, MemoryBudget::default())
+        Self::open_with_mode(path, Durability::Buffer)
     }
 
-    pub fn open_with_mode(path: impl AsRef<Path>, persist_mode: PersistMode) -> Result<Self> {
-        Self::open_with_budget(path, persist_mode, MemoryBudget::default())
+    pub fn open_with_mode(path: impl AsRef<Path>, persist_mode: Durability) -> Result<Self> {
+        let options = StoreOptions {
+            kind: DatabaseKind::default(),
+            persist_mode,
+            memory: MemoryBudget::default(),
+        };
+        Self::open_with_budget(path, options)
     }
 
-    pub(crate) fn open_with_budget(
-        path: impl AsRef<Path>,
-        persist_mode: PersistMode,
-        memory: MemoryBudget,
-    ) -> Result<Self> {
-        let memory_lease = memory.reserve()?;
+    pub(crate) fn open_with_budget(path: impl AsRef<Path>, options: StoreOptions) -> Result<Self> {
+        let memory_lease = options.memory.reserve()?;
         let memory = memory_lease.budget();
         let worker_threads = std::thread::available_parallelism()
             .map(usize::from)
@@ -7584,16 +7592,16 @@ impl GraphStore {
             .min(32);
         // Per-keyspace memtables and the journal ceiling jointly bound replay.
         let budget = CacheBudget::from_budget(memory);
-        let db = Database::builder(path.as_ref())
-            .manual_journal_persist(true)
-            .cache_size(budget.database)
-            .journal_compression(CompressionType::None)
-            .max_journaling_size(MAX_JOURNALING_BYTES)
-            .worker_threads(worker_threads)
-            .open()?;
+        let open = OpenOptions::new()
+            .transactions(false)
+            .cache_bytes(budget.database)
+            .journal_compression(Compression::Never)
+            .journal_bytes(MAX_JOURNALING_BYTES)
+            .worker_threads(worker_threads);
+        let db = Database::open(options.kind, path, open)?;
         Self::with_memory(
             db,
-            persist_mode,
+            options.persist_mode,
             OpenMemory {
                 budget: memory,
                 lease: memory_lease,
@@ -7607,60 +7615,55 @@ impl GraphStore {
     }
 
     pub fn from_database(db: Database) -> Result<Self> {
-        Self::with_persist_mode(db, PersistMode::Buffer)
+        Self::with_persist_mode(db, Durability::Buffer)
     }
 
     /// Build a store on an already-open database with an explicit durability
     /// mode; [`GraphStore::open_with_mode`] opens the database first.
-    pub fn with_persist_mode(db: Database, persist_mode: PersistMode) -> Result<Self> {
+    pub fn with_persist_mode(db: Database, persist_mode: Durability) -> Result<Self> {
         let lease = MemoryBudget::default().reserve()?;
         let budget = lease.budget();
         Self::with_memory(db, persist_mode, OpenMemory { budget, lease })
     }
 
-    fn with_memory(db: Database, persist_mode: PersistMode, memory: OpenMemory) -> Result<Self> {
+    fn with_memory(db: Database, persist_mode: Durability, memory: OpenMemory) -> Result<Self> {
         let budget = CacheBudget::from_budget(memory.budget);
-        let point_read_heavy = || {
-            KeyspaceCreateOptions::default()
-                .expect_point_read_hits(true)
-                .max_memtable_size(READ_MEMTABLE_BYTES)
-        };
-        let write_heavy = || {
-            KeyspaceCreateOptions::default()
-                .data_block_compression_policy(CompressionPolicy::disabled())
-                .index_block_compression_policy(CompressionPolicy::disabled())
-                .compaction_strategy(Arc::new(
-                    Leveled::default()
-                        .with_l0_threshold(WRITE_LEVEL_LIMIT)
-                        .with_table_target_size(WRITE_TABLE_BYTES)
-                        .with_level_ratio_policy(vec![WRITE_LEVEL_RATIO]),
-                ))
-                .max_memtable_size(WRITE_MEMTABLE_BYTES)
-        };
+        let point_read_heavy = KeyspaceOptions::default()
+            .access(AccessPattern::PresentKeys)
+            .buffer_bytes(READ_MEMTABLE_BYTES);
+        let write_heavy = KeyspaceOptions::default()
+            .compression(Compression::Never)
+            .levels(LevelShape {
+                first_tables: WRITE_LEVEL_LIMIT,
+                table_bytes: WRITE_TABLE_BYTES,
+                growth: WRITE_LEVEL_RATIO,
+            })
+            .buffer_bytes(WRITE_MEMTABLE_BYTES);
+        let small_rows = write_heavy.small_rows(true);
 
         let store = Self {
             _memory_lease: memory.lease,
             #[cfg(feature = "shacl-core")]
             shacl_cache_bytes: budget.shacl,
             terms: db.keyspace("terms", point_read_heavy)?,
-            quads: db.keyspace("quads", write_heavy)?,
+            quads: db.keyspace("quads", small_rows)?,
             graphs: db.keyspace("graphs", point_read_heavy)?,
             log: db.keyspace("log", write_heavy)?,
-            qv2_gspo: db.keyspace("qv2_gspo", write_heavy)?,
-            qv2_gpos: db.keyspace("qv2_gpos", write_heavy)?,
-            qv2_spog: db.keyspace("qv2_spog", write_heavy)?,
-            qv2_posg: db.keyspace("qv2_posg", write_heavy)?,
-            qv2_ospg: db.keyspace("qv2_ospg", write_heavy)?,
-            qv2_gosp: db.keyspace("qv2_gosp", write_heavy)?,
+            qv2_gspo: db.keyspace("qv2_gspo", small_rows)?,
+            qv2_gpos: db.keyspace("qv2_gpos", small_rows)?,
+            qv2_spog: db.keyspace("qv2_spog", small_rows)?,
+            qv2_posg: db.keyspace("qv2_posg", small_rows)?,
+            qv2_ospg: db.keyspace("qv2_ospg", small_rows)?,
+            qv2_gosp: db.keyspace("qv2_gosp", small_rows)?,
             primary_term_map: db.keyspace(PRIMARY_TERM_MAP, point_read_heavy)?,
             primary_query_map: db.keyspace(PRIMARY_QUERY_MAP, point_read_heavy)?,
             qv2_meta: db.keyspace("qv2_meta", point_read_heavy)?,
-            qv3_gspo: db.keyspace("qv3_gspo", write_heavy)?,
-            qv3_gpos: db.keyspace("qv3_gpos", write_heavy)?,
-            qv3_spog: db.keyspace("qv3_spog", write_heavy)?,
-            qv3_posg: db.keyspace("qv3_posg", write_heavy)?,
-            qv3_ospg: db.keyspace("qv3_ospg", write_heavy)?,
-            qv3_gosp: db.keyspace("qv3_gosp", write_heavy)?,
+            qv3_gspo: db.keyspace("qv3_gspo", small_rows)?,
+            qv3_gpos: db.keyspace("qv3_gpos", small_rows)?,
+            qv3_spog: db.keyspace("qv3_spog", small_rows)?,
+            qv3_posg: db.keyspace("qv3_posg", small_rows)?,
+            qv3_ospg: db.keyspace("qv3_ospg", small_rows)?,
+            qv3_gosp: db.keyspace("qv3_gosp", small_rows)?,
             secondary_term_map: db.keyspace(SECONDARY_TERM_MAP, point_read_heavy)?,
             secondary_query_map: db.keyspace(SECONDARY_QUERY_MAP, point_read_heavy)?,
             qv3_meta: db.keyspace("qv3_meta", point_read_heavy)?,
@@ -7805,7 +7808,7 @@ impl GraphStore {
                     encode_disk_format(DISK_FORMAT_VERSION),
                 );
                 batch.commit()?;
-                self.db.persist(self.persist_mode)?;
+                self.db.sync(self.persist_mode)?;
                 Ok(())
             }
             None => Err(StoreError::MissingAuthoritativeFormat),
@@ -7814,7 +7817,7 @@ impl GraphStore {
 
     fn authority_spaces_empty(&self) -> Result<bool> {
         for keyspace in [&self.terms, &self.quads, &self.log] {
-            if keyspace.iter().next().is_some() {
+            if !keyspace.is_empty()? {
                 return Ok(false);
             }
         }
@@ -8071,15 +8074,15 @@ impl GraphStore {
         &self.db
     }
 
-    pub fn persist_mode(&self) -> PersistMode {
+    pub fn persist_mode(&self) -> Durability {
         self.persist_mode
     }
 
     pub(crate) fn persistence_outcome(&self) -> crate::sync::PersistenceOutcome {
         match self.persist_mode {
-            PersistMode::Buffer => crate::sync::PersistenceOutcome::Buffered,
-            PersistMode::SyncData => crate::sync::PersistenceOutcome::DataSynced,
-            PersistMode::SyncAll => crate::sync::PersistenceOutcome::FullySynced,
+            Durability::Buffer => crate::sync::PersistenceOutcome::Buffered,
+            Durability::SyncData => crate::sync::PersistenceOutcome::DataSynced,
+            Durability::SyncAll => crate::sync::PersistenceOutcome::FullySynced,
         }
     }
 
@@ -8098,7 +8101,7 @@ impl GraphStore {
     }
 
     pub(crate) fn persist_receipts(&self) -> Result<()> {
-        self.db.persist(self.persist_mode)?;
+        self.db.sync(self.persist_mode)?;
         #[cfg(test)]
         self.receipt_persists.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -8106,7 +8109,7 @@ impl GraphStore {
 
     /// Flushes every keyspace before compaction, including stores with old ceilings.
     pub fn manual_compact(&self) -> Result<()> {
-        self.db.persist(self.persist_mode)?;
+        self.db.sync(self.persist_mode)?;
         for keyspace in [
             &self.terms,
             &self.quads,
@@ -8137,10 +8140,9 @@ impl GraphStore {
             &self.repair_audits,
             &self.repair_backups,
         ] {
-            keyspace.rotate_memtable_and_wait()?;
-            keyspace.major_compact()?;
+            keyspace.compact()?;
         }
-        self.db.persist(self.persist_mode)?;
+        self.db.sync(self.persist_mode)?;
         Ok(())
     }
 
@@ -9510,7 +9512,7 @@ impl GraphStore {
         let mut batch = self.buffered_batch();
         batch.insert(&self.repair_backups, digest, bytes);
         self.commit_fjall_batch(batch)?;
-        self.db.persist(self.persist_mode)?;
+        self.db.sync(self.persist_mode)?;
         let location = digest
             .iter()
             .fold(String::from("craqle:backup:"), |mut value, byte| {
@@ -9806,7 +9808,7 @@ impl GraphStore {
         self.vector_clock_id(graph_id)
     }
 
-    /// Reads one graph clock from a coherent Fjall snapshot.
+    /// Reads one graph clock from a coherent database snapshot.
     pub(crate) fn vector_clock_id(&self, graph_id: TermId) -> Result<VectorClock> {
         self.snapshot_vector_clock(&self.db.snapshot(), graph_id)
     }
@@ -10263,7 +10265,10 @@ impl GraphStore {
     }
 
     #[cfg(feature = "search")]
-    fn next_search_generation(&self, batch: &mut fjall::OwnedWriteBatch) -> Result<GenerationId> {
+    fn next_search_generation(
+        &self,
+        batch: &mut commonstorage::WriteBatch,
+    ) -> Result<GenerationId> {
         let next = self
             .search_meta
             .get(SEARCH_NEXT_KEY)?
@@ -10298,7 +10303,7 @@ impl GraphStore {
     #[cfg(feature = "search")]
     fn stage_manifest(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         change: ManifestChange<'_>,
     ) -> Result<()> {
         let stored = self
@@ -10381,7 +10386,7 @@ impl GraphStore {
     #[cfg(feature = "search")]
     fn queue_search_cleanup(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         job: &CleanupJob,
     ) -> Result<()> {
         batch.insert(
@@ -11593,7 +11598,7 @@ impl GraphStore {
     /// Stages retention trims against committed receipts; callers hold the retention lock.
     fn stage_retention(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         trim: RetentionTrim<'_>,
     ) -> Result<RetentionState> {
         let (receipts, receipt_floor) = self.trim_receipt_order(batch, &trim)?;
@@ -11610,7 +11615,7 @@ impl GraphStore {
     /// floor. Receipts this batch writes count once and are never removed by it.
     fn trim_receipt_order(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         trim: &RetentionTrim<'_>,
     ) -> Result<(usize, Option<Vec<u8>>)> {
         let mut staged = HashSet::new();
@@ -11693,7 +11698,7 @@ impl GraphStore {
     /// count and floor. Mappings this batch writes are not committed yet.
     fn trim_batch_mappings(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         trim: &RetentionTrim<'_>,
     ) -> Result<(usize, Option<Vec<u8>>)> {
         let mut staged = HashSet::new();
@@ -11726,7 +11731,7 @@ impl GraphStore {
             .range::<Vec<u8>, _>((start, Bound::Unbounded))
         {
             let (order, mapping_key) = guard.into_inner()?;
-            if !order.starts_with(&BATCH_ORDER_PREFIX) {
+            if !order.starts_with(BATCH_ORDER_PREFIX) {
                 break;
             }
             if let Some(value) = self.receipts.get(&mapping_key)? {
@@ -12047,12 +12052,12 @@ impl GraphStore {
         WriteBatch::new(self.buffered_batch())
     }
 
-    fn buffered_batch(&self) -> fjall::OwnedWriteBatch {
-        self.db.batch().durability(Some(PersistMode::Buffer))
+    fn buffered_batch(&self) -> commonstorage::WriteBatch {
+        self.db.batch().durability(Durability::Buffer)
     }
 
     pub fn persist(&self) -> Result<()> {
-        self.db.persist(self.persist_mode)?;
+        self.db.sync(self.persist_mode)?;
         #[cfg(test)]
         self.persists.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -12064,12 +12069,12 @@ impl GraphStore {
         self.persists.load(Ordering::Relaxed)
     }
 
-    fn commit_fjall_batch(&self, batch: fjall::OwnedWriteBatch) -> Result<()> {
+    fn commit_fjall_batch(&self, batch: commonstorage::WriteBatch) -> Result<()> {
         #[cfg(test)]
         if self.take_commit_failure() {
-            return Err(StoreError::Fjall(fjall::Error::Io(std::io::Error::other(
-                "injected commit failure",
-            ))));
+            return Err(StoreError::Database(
+                std::io::Error::other("injected commit failure").into(),
+            ));
         }
         batch.commit()?;
         Ok(())
@@ -12078,7 +12083,7 @@ impl GraphStore {
     /// Retires covered queue debt while preserving later tokens under the queue lock.
     fn settle_fts_entry(
         &self,
-        batch: &mut fjall::OwnedWriteBatch,
+        batch: &mut commonstorage::WriteBatch,
         entry: AckedEntry,
     ) -> Result<bool> {
         let Some(current) = self.graphs.get(&entry.key)? else {
@@ -12156,7 +12161,7 @@ impl GraphStore {
     }
 
     /// Take the FTS queue lock, recovering from poison: the state it guards
-    /// lives in fjall, not behind the mutex.
+    /// lives in the database, not behind the mutex.
     fn fts_queue_guard(&self) -> MutexGuard<'_, ()> {
         self.fts_queue_lock
             .lock()
@@ -12164,7 +12169,11 @@ impl GraphStore {
     }
 
     /// Coalesces a newly tokenized entry while the caller holds the queue lock.
-    fn stage_fts_entry(&self, batch: &mut fjall::OwnedWriteBatch, key: FtsQueueKey) -> Result<u64> {
+    fn stage_fts_entry(
+        &self,
+        batch: &mut commonstorage::WriteBatch,
+        key: FtsQueueKey,
+    ) -> Result<u64> {
         let token = self
             .dirty_counter
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
@@ -12200,7 +12209,11 @@ impl GraphStore {
     }
 
     /// Removes older graph work atomically before publishing its delete token.
-    fn stage_delete_queue(&self, batch: &mut fjall::OwnedWriteBatch, graph: TermId) -> Result<()> {
+    fn stage_delete_queue(
+        &self,
+        batch: &mut commonstorage::WriteBatch,
+        graph: TermId,
+    ) -> Result<()> {
         for guard in self.graphs.prefix(graph_dirty_scope(graph)) {
             let (key, value) = guard.into_inner()?;
             let cursor = self.queue_cursor(QueueKind::Subject, key.as_ref(), value.as_ref())?;
@@ -12825,14 +12838,12 @@ mod tests {
     }
 
     fn seed_graph_record(path: &Path, key: &[u8], value: &[u8]) {
-        let db = Database::builder(path).open().unwrap();
-        let graphs = db
-            .keyspace("graphs", KeyspaceCreateOptions::default)
-            .unwrap();
+        let db = Database::open(DatabaseKind::default(), path, OpenOptions::default()).unwrap();
+        let graphs = db.keyspace("graphs", KeyspaceOptions::default()).unwrap();
         let mut batch = db.batch();
         batch.insert(&graphs, key, value);
         batch.commit().unwrap();
-        db.persist(PersistMode::SyncAll).unwrap();
+        db.sync(Durability::SyncAll).unwrap();
     }
 
     #[test]
@@ -13025,14 +13036,14 @@ mod tests {
         let graph = GraphId::new("urn:test:persist-mode:sync-all");
 
         {
-            let store = GraphStore::open_with_mode(dir.path(), PersistMode::SyncAll).unwrap();
-            assert_eq!(PersistMode::SyncAll, store.persist_mode());
+            let store = GraphStore::open_with_mode(dir.path(), Durability::SyncAll).unwrap();
+            assert_eq!(Durability::SyncAll, store.persist_mode());
             store.create_graph(&graph).unwrap();
             store.persist().unwrap();
         }
 
         let reopened = GraphStore::open(dir.path()).unwrap();
-        assert_eq!(PersistMode::Buffer, reopened.persist_mode());
+        assert_eq!(Durability::Buffer, reopened.persist_mode());
         assert!(reopened.contains_graph(&graph).unwrap());
     }
 
@@ -13166,7 +13177,7 @@ mod tests {
     fn source_only_batch(
         store: &GraphStore,
         quad: EncodedQuad,
-    ) -> (fjall::OwnedWriteBatch, PendingPublish, PendingFts) {
+    ) -> (commonstorage::WriteBatch, PendingPublish, PendingFts) {
         let actor = ActorId::random();
         let dot = Dot { actor, counter: 1 };
         let mut batch = store.new_batch();
@@ -13285,7 +13296,7 @@ mod tests {
             let build = QueryBuildRecord {
                 format: QV_SCHEMA_VERSION,
                 slot: IndexSlot::decode(active_slot).unwrap().other().encode(),
-                source_sequence: store.db.snapshot().seqno(),
+                source_sequence: store.db.snapshot().sequence(),
                 source_epoch: header.source_epoch,
                 control_digest: [0; 32],
                 trusted_active: false,
@@ -13371,7 +13382,7 @@ mod tests {
                 .unwrap()
                 .other()
                 .encode(),
-            source_sequence: store.db.snapshot().seqno(),
+            source_sequence: store.db.snapshot().sequence(),
             source_epoch: header.source_epoch,
             control_digest: [0; 32],
             trusted_active: false,
@@ -14160,15 +14171,15 @@ mod tests {
     fn stage_test_value(
         store: &GraphStore,
         keyspace: &Keyspace,
-        key: impl Into<fjall::UserKey>,
-        value: impl Into<fjall::UserValue>,
+        key: impl Into<ByteView>,
+        value: impl Into<ByteView>,
     ) {
         let mut batch = store.buffered_batch();
         batch.insert(keyspace, key, value);
         store.commit_fjall_batch(batch).unwrap();
     }
 
-    fn remove_test_key(store: &GraphStore, keyspace: &Keyspace, key: impl Into<fjall::UserKey>) {
+    fn remove_test_key(store: &GraphStore, keyspace: &Keyspace, key: impl Into<ByteView>) {
         let mut batch = store.buffered_batch();
         batch.remove(keyspace, key);
         store.commit_fjall_batch(batch).unwrap();
@@ -14286,11 +14297,7 @@ mod tests {
         assert_eq!(query_index_key([zero; 4]).len(), 32);
 
         let (_dir, store) = setup_store();
-        let index_options = || {
-            KeyspaceCreateOptions::default()
-                .data_block_compression_policy(CompressionPolicy::disabled())
-                .index_block_compression_policy(CompressionPolicy::disabled())
-        };
+        let index_options = KeyspaceOptions::default().compression(Compression::Never);
         let v2: Vec<_> = (0..6)
             .map(|index| {
                 store
@@ -14309,11 +14316,11 @@ mod tests {
             .collect();
         let term_to_query = store
             .db
-            .keyspace("test_qv2_term_to_query", KeyspaceCreateOptions::default)
+            .keyspace("test_qv2_term_to_query", KeyspaceOptions::default())
             .unwrap();
         let query_to_term = store
             .db
-            .keyspace("test_qv2_query_to_term", KeyspaceCreateOptions::default)
+            .keyspace("test_qv2_query_to_term", KeyspaceOptions::default())
             .unwrap();
 
         let graph = hash_term(&named("urn:test:qv2:size:graph"));
@@ -14409,13 +14416,13 @@ mod tests {
             .chain(u128_layout.iter())
             .chain([&term_to_query, &query_to_term])
         {
-            keyspace.rotate_memtable_and_wait().unwrap();
+            keyspace.flush().unwrap();
         }
 
-        let v2_bytes = v2.iter().map(Keyspace::disk_space).sum::<u64>()
-            + term_to_query.disk_space()
-            + query_to_term.disk_space();
-        let u128_bytes = u128_layout.iter().map(Keyspace::disk_space).sum::<u64>();
+        let v2_bytes = v2.iter().map(Keyspace::disk_bytes).sum::<u64>()
+            + term_to_query.disk_bytes()
+            + query_to_term.disk_bytes();
+        let u128_bytes = u128_layout.iter().map(Keyspace::disk_bytes).sum::<u64>();
         eprintln!("query_index_rows={ROWS} qv2_bytes={v2_bytes} u128_bytes={u128_bytes}");
         assert!(
             v2_bytes * 100 <= u128_bytes * 70,
@@ -15308,7 +15315,7 @@ mod tests {
                 store.query_index_status().unwrap().state,
                 QueryIndexState::Missing
             );
-            let before_rebuild_sequence = store.db.snapshot().seqno();
+            let before_rebuild_sequence = store.db.snapshot().sequence();
             store.rebuild_query_indexes().unwrap();
             let first = test_index_header(&store);
             assert!(matches!(first.state, StoredIndexState::Ready));
@@ -15501,7 +15508,7 @@ mod tests {
         let first = encode_quad(&store, &graph, ("urn:test:s1", "urn:test:p", "urn:test:o"));
         commit_add(&store, &graph, first);
         let mut header = test_index_header(&store);
-        let ahead = store.db.snapshot().seqno().checked_add(100).unwrap();
+        let ahead = store.db.snapshot().sequence().checked_add(100).unwrap();
         header.source_epoch = ahead;
         header.index_epoch = ahead;
         stage_test_header(&store, &header);
@@ -17149,7 +17156,7 @@ mod tests {
         );
     }
 
-    // Durability under the Fjall configuration.
+    // Durability under the database configuration.
 
     #[test]
     fn reopen_fingerprint_matches() {
@@ -17404,7 +17411,7 @@ mod tests {
                 batch.remove(&store.graphs, LITERAL_ALIAS_KEY);
                 store.commit(batch).unwrap();
             }
-            node.persist_fjall().unwrap();
+            node.persist_store().unwrap();
         }
 
         let node = crate::CraqleNode::open(dir.path()).unwrap();

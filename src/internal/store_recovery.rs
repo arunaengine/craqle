@@ -152,7 +152,7 @@ fn commit_quad(store: &GraphStore, graph: &GraphId, suffix: &str) {
 }
 
 fn setup_store(path: &Path) -> Arc<GraphStore> {
-    let store = Arc::new(GraphStore::open_with_mode(path, PersistMode::SyncAll).unwrap());
+    let store = Arc::new(GraphStore::open_with_mode(path, Durability::SyncAll).unwrap());
     let graph = GraphId::new(TEST_GRAPH);
     if !store.contains_graph(&graph).unwrap() {
         store.create_graph(&graph).unwrap();

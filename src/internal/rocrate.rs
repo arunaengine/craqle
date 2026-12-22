@@ -4879,7 +4879,7 @@ mod tests {
         assert_eq!(
             before_failed_commit,
             LocalState::read(&store, &graph),
-            "failed Fjall commit must retain old data plus old render hints"
+            "failed commit must retain old data plus old render hints"
         );
     }
 

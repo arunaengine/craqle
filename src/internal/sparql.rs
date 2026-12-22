@@ -4192,6 +4192,7 @@ mod tests {
     use crate::core::{ActorId, Dot, GraphDiagnostics};
     use crate::query::context::ReadAccessPath;
     use crate::store::{EncodedQuad, FtsSubject, QuadAdd, QueryTermId};
+    use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
     use oxrdf::{Literal, Term};
 
     fn setup_engine() -> (
@@ -5220,10 +5221,11 @@ mod tests {
     #[test]
     fn failed_lookup_preserves() {
         let directory = tempfile::tempdir().unwrap();
-        let database = fjall::Database::builder(directory.path()).open().unwrap();
+        let options = OpenOptions::new().transactions(false);
+        let database = Database::open(DatabaseKind::default(), directory.path(), options).unwrap();
         let store = Arc::new(GraphStore::from_database(database.clone()).unwrap());
         let terms = database
-            .keyspace("terms", fjall::KeyspaceCreateOptions::default)
+            .keyspace("terms", KeyspaceOptions::default())
             .unwrap();
         let search = Arc::new(SearchIndex::open_in_memory().unwrap());
         let engine = SparqlEngine::new(store.clone(), search);

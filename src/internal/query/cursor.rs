@@ -9,7 +9,7 @@ use std::ops::Bound::{Excluded, Included};
 use std::rc::Rc;
 use std::sync::PoisonError;
 
-use fjall::{Keyspace, Readable, Snapshot};
+use commonstorage::{Keyspace, Readable, Rows, Snapshot};
 
 use crate::query::context::{QueryCost, ReadContext};
 use crate::rdf_read::{GraphVisibilityInput, QuadPattern, graph_orphans};
@@ -53,12 +53,12 @@ enum SourceIterator {
     Durable {
         _snapshot: Snapshot,
         _keyspace: Keyspace,
-        iterator: fjall::Iter,
+        iterator: Rows,
     },
     QueryIndex {
         snapshot: Snapshot,
         query_to_term: Keyspace,
-        iterator: fjall::Iter,
+        iterator: Rows,
         order: IndexCursorOrder,
     },
     Empty,
@@ -290,7 +290,7 @@ pub(crate) struct RawIndexCursor {
 /// Index keys opened on first read; a fully bound prefix is one point read.
 enum KeyRead {
     Unopened,
-    Range(fjall::Iter),
+    Range(Rows),
     Merged(Vec<(RawIndexCursor, Option<RawIndexKey>)>),
     Done,
 }
@@ -566,7 +566,7 @@ impl RawIndexCursor {
                 costs: self.costs.clone(),
                 space: DenseSpace {
                     generation,
-                    snapshot: self.snapshot.seqno(),
+                    snapshot: self.snapshot.sequence(),
                     scope: request.scope,
                 },
                 sources: RefCell::new(crate::cache::BoundedCache::new(
@@ -720,7 +720,7 @@ impl<'store, 'context, 'visibility> DenseCursor<'store, 'context, 'visibility> {
     pub(crate) fn new(input: DenseInput<'store, 'context, 'visibility>) -> Self {
         let space = DenseSpace {
             generation: input.generation,
-            snapshot: input.raw.snapshot.seqno(),
+            snapshot: input.raw.snapshot.sequence(),
             scope: input.scope,
         };
         let resolver = match input.resolver {

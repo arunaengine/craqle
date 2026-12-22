@@ -35,7 +35,7 @@ shacl-core = [
 [dependencies]
 blake3 = "=1.8.9"
 chrono = { version = "0.4.46", features = ["serde"] }
-fjall = "3.1.13"
+commonstorage = { version = "0.1.0", features = ["fjall"] }
 irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "96ac409cd6eaef5aa0952a1aef685ab463502d70", features = [
     "fjall",
 ] }

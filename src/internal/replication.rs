@@ -1926,9 +1926,9 @@ impl ReplicationEngine {
         };
         #[cfg(test)]
         if self.take_settle_failure() {
-            return Err(crate::store::StoreError::Fjall(fjall::Error::Io(
-                std::io::Error::other("injected settlement failure"),
-            )));
+            return Err(crate::store::StoreError::Database(
+                std::io::Error::other("injected settlement failure").into(),
+            ));
         }
         let evaluations = evaluations
             .into_iter()
@@ -3002,8 +3002,8 @@ impl ReplicationEngine {
     ) -> Result<Option<MergeResult>, MergeError> {
         #[cfg(test)]
         if self.take_apply_failure() {
-            return Err(MergeError::Store(crate::store::StoreError::Fjall(
-                fjall::Error::Io(std::io::Error::other("injected apply failure")),
+            return Err(MergeError::Store(crate::store::StoreError::Database(
+                std::io::Error::other("injected apply failure").into(),
             )));
         }
         let mutation = crate::sync::batch_from_record(record)
