@@ -5168,6 +5168,9 @@ mod tests {
         )
         .unwrap();
         let graph = GraphId::new("urn:test:durability:configured");
+        // The search worker syncs after its first pass, which must not be counted.
+        #[cfg(feature = "search")]
+        node.flush_search_updates().unwrap();
         let persists = node.store.persists();
 
         node.settle_batch(BatchFinish {
@@ -5186,6 +5189,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let node = CraqleNode::open(directory.path()).unwrap();
         let graph = GraphId::new("urn:test:durability:external-wal");
+        // The search worker syncs after its first pass, which must not be counted.
+        #[cfg(feature = "search")]
+        node.flush_search_updates().unwrap();
         let persists = node.store.persists();
 
         node.settle_batch(BatchFinish {
