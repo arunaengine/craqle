@@ -357,6 +357,70 @@ fn search_crash_cuts() {
     }
 }
 
+fn hit_count(node: &CraqleNode, query: &str) -> usize {
+    let request = SearchRequest { query, limit: 10 };
+    node.search(&AllowAllAuthorizer, request).unwrap().len()
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A power loss may keep the acknowledgement and still bring back an older commit file.
+#[test]
+fn lost_commit_rebuilds() {
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new("urn:test:lost-commit");
+    let (search, older) = (dir.path().join("search"), dir.path().join("older"));
+    {
+        let node = CraqleNode::open(dir.path()).unwrap();
+        node.create_crate(
+            &AllowAllAuthorizer,
+            crate_request(&graph, "oldneedle", true),
+        )
+        .unwrap();
+        node.flush_search_updates().unwrap();
+    }
+    copy_folder(&search, &older);
+    {
+        let node = CraqleNode::open(dir.path()).unwrap();
+        node.update_property(
+            &AllowAllAuthorizer,
+            &graph,
+            graph.as_str(),
+            "http://schema.org/description",
+            Some("oldneedle"),
+            "newneedle",
+        )
+        .unwrap();
+        node.flush_search_updates().unwrap();
+        assert_eq!(
+            (0, 1),
+            (hit_count(&node, "oldneedle"), hit_count(&node, "newneedle"))
+        );
+    }
+    std::fs::remove_dir_all(&search).unwrap();
+    std::fs::rename(&older, &search).unwrap();
+
+    {
+        let store = GraphStore::open(dir.path().join("store")).unwrap();
+        let index = SearchIndex::open(&search).unwrap();
+        assert!(!index.needs_rebuild(), "the older files are a valid index");
+        assert!(index.bind_store(&store).unwrap().is_some());
+    }
+    let node = CraqleNode::open(dir.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    assert_eq!(
+        (0, 1),
+        (hit_count(&node, "oldneedle"), hit_count(&node, "newneedle"))
+    );
+    assert!(!rebuild_bound(&node.store));
+}
+
 /// A bound store and index with settled coverage and an empty raw graph.
 fn settled(dir: &Path) -> (GraphStore, SearchIndex) {
     let store = GraphStore::open(dir).unwrap();

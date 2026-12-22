@@ -30,7 +30,9 @@ use tantivy::schema::{
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream,
 };
-use tantivy::{DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, Score, Searcher};
+use tantivy::{
+    Directory, DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, Score, Searcher,
+};
 use tantivy::{TantivyDocument, Term};
 
 use crate::core::{EncodedTerm, GraphId};
@@ -954,7 +956,6 @@ fn store_index_id(dir: &Path, index_id: [u8; 16]) -> Result<()> {
     file.write_all(&index_id)?;
     file.sync_all()?;
     std::fs::rename(pending, dir.join(INDEX_ID_FILE))?;
-    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -998,6 +999,7 @@ impl SearchIndex {
             None => {
                 let index_id = *uuid::Uuid::new_v4().as_bytes();
                 store_index_id(dir, index_id)?;
+                index.directory().sync_directory()?;
                 needs_rebuild = true;
                 index_id
             }
@@ -1371,6 +1373,7 @@ impl SearchIndex {
             self.write_epoch.fetch_add(1, Ordering::SeqCst);
             let covered = self.write_epoch.load(Ordering::SeqCst);
             writer.commit()?;
+            self.index.directory().sync_directory()?;
             covered
         };
         self.reader.reload()?;
@@ -2406,7 +2409,11 @@ impl SearchIndex {
         let committed = {
             let mut writer = self.writer()?;
             let covered = self.write_epoch.load(Ordering::SeqCst);
-            writer.commit().map(|_| covered)
+            // Tantivy replaces its commit file last, and only a later folder sync keeps that.
+            writer
+                .commit()
+                .and_then(|_| Ok(self.index.directory().sync_directory()?))
+                .map(|()| covered)
         };
         let covered = match committed {
             Ok(covered) => covered,
