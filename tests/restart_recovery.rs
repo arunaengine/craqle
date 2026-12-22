@@ -6,8 +6,9 @@ mod support;
 
 use crate::support::TestWriteExt as _;
 use craqle::{
-    AllowAllAuthorizer, CraqleErrorKind, CraqleNode, CreateCrateRequest, EncodedTerm,
-    GraphDiagnostics, GraphId, GraphPolicy, MaterializedQuadChange, vocab,
+    AllowAllAuthorizer, CraqleErrorKind, CraqleNode, CraqleOptions, CreateCrateRequest,
+    EncodedTerm, GraphDiagnostics, GraphId, GraphPolicy, MaterializedQuadChange, QueryIndexState,
+    QueryResults, SearchStorage, vocab,
 };
 #[cfg(feature = "search")]
 use craqle::{GrantAuthorizer, PermissionGrant, PermissionLevel, SearchRequest};
@@ -183,6 +184,62 @@ fn tombstone_survives_reopen() {
         .unwrap_err();
     assert_eq!(error.kind(), CraqleErrorKind::Conflict);
     assert!(!node.contains_graph(&graph).unwrap());
+}
+
+/// A store folder that Craqle wrote at revision 1654f49, as postcard rows of path, length and bytes.
+/// The path of a folder ends with a slash. Zeros at the end of a file are left out.
+const OLDER_STORE: &[u8] = include_bytes!("fixtures/older_store.golden");
+
+/// Rows in table files, rows only in the write log and a deleted graph all read as before.
+#[test]
+fn older_store_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<(String, u64, Vec<u8>)> = postcard::from_bytes(OLDER_STORE).unwrap();
+    for (name, length, bytes) in files {
+        let path = dir.path().join(&name);
+        if name.ends_with('/') {
+            std::fs::create_dir(path).unwrap();
+            continue;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(length).unwrap();
+    }
+
+    let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+    let node = CraqleNode::open_with_options(dir.path(), options).unwrap();
+    let status = node.query_index_status().unwrap();
+    assert_eq!(status.state, QueryIndexState::Ready);
+    assert!(node.verify_query_indexes(true).unwrap().valid);
+
+    let names = |text: &str| {
+        let QueryResults::Solutions(rows) = node.query(&AllowAllAuthorizer, text).unwrap() else {
+            panic!("expected solutions");
+        };
+        let mut names: Vec<_> = rows.into_iter().map(|row| row["name"].0.clone()).collect();
+        names.sort();
+        names
+    };
+    let expected = |label: &str, range: std::ops::Range<usize>| {
+        let mut names: Vec<_> = range.map(|index| format!("\"{label} {index}\"")).collect();
+        names.sort();
+        names
+    };
+    let tables = expected("tables", 1..12);
+    let journal = expected("journal", 0..5);
+    let named = |label: &str| {
+        names(&format!(
+            "SELECT ?name WHERE {{ GRAPH <urn:fixture:{label}> {{ ?s <http://schema.org/name> ?name }} }}"
+        ))
+    };
+    assert_eq!(named("tables"), tables);
+    assert_eq!(named("journal"), journal);
+    assert_eq!(
+        names("SELECT ?name WHERE { ?s <http://schema.org/name> ?name }"),
+        [journal, tables].concat()
+    );
+    let deleted = GraphId::new("urn:fixture:deleted");
+    assert!(!node.contains_graph(&deleted).unwrap());
 }
 
 #[cfg(feature = "search")]
