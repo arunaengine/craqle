@@ -15533,6 +15533,57 @@ mod tests {
         assert_eq!(snapshot.iter(&store.qv2_gpos).count(), 1);
     }
 
+    /// Rows copied into a database with a lower sequence keep their data and repair their index.
+    #[test]
+    fn copied_index_repairs() {
+        let open = |directory: &tempfile::TempDir| {
+            let options = OpenOptions::default();
+            Database::open(DatabaseKind::default(), directory.path(), options).unwrap()
+        };
+        let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let [source, target] = directories.each_ref().map(open);
+        source.raise_sequence(1_000_000).unwrap();
+        let store = GraphStore::from_database(source.clone()).unwrap();
+        let graph = GraphId::new("urn:test:qv:copied");
+        store.create_graph(&graph).unwrap();
+        let quad = encode_quad(&store, &graph, ("urn:test:s", "urn:test:p", "urn:test:o"));
+        commit_add(&store, &graph, quad);
+        store.rebuild_query_indexes().unwrap();
+        assert_index_ready(&store, 1);
+
+        let mut batch = target.batch();
+        for name in source.keyspace_names().unwrap() {
+            let [rows, copy] = [&source, &target].map(|database| {
+                database
+                    .keyspace(&name, KeyspaceOptions::default())
+                    .unwrap()
+            });
+            for row in rows.iter() {
+                let (key, value) = row.into_inner().unwrap();
+                batch.insert(&copy, key, value);
+            }
+        }
+        batch.commit().unwrap();
+
+        let store = Arc::new(GraphStore::from_database(target).unwrap());
+        assert_eq!(
+            store.query_index_status().unwrap().state,
+            QueryIndexState::Failed("open-admission-failed".to_owned())
+        );
+        let search = Arc::new(crate::search::SearchIndex::open_in_memory().unwrap());
+        let options = crate::CraqleOptions::default();
+        let node = crate::CraqleNode::from_store_and_search(store.clone(), search, options);
+        spin_until(|| store.query_index_status().unwrap().state == QueryIndexState::Ready);
+        assert_index_ready(&store, 1);
+        let text = "SELECT ?s WHERE { ?s <urn:test:p> <urn:test:o> }";
+        let crate::QueryResults::Solutions(rows) =
+            node.query(&crate::AllowAllAuthorizer, text).unwrap()
+        else {
+            panic!("expected solutions");
+        };
+        assert_eq!(rows.len(), 1);
+    }
+
     #[test]
     fn orphan_counter_rejected() {
         let (_dir, store) = setup_store();
