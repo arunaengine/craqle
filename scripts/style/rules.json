@@ -113,6 +113,14 @@
       ],
       "reason": "The distributed MIT license text is fixed legal material.",
       "source": "MIT distribution license"
+    },
+    {
+      "path": "tests/fixtures/older_store.golden",
+      "rules": [
+        "content"
+      ],
+      "reason": "The packed database files of an older store are binary.",
+      "source": "Craqle revision 1654f49, read by tests/restart_recovery.rs"
     }
   ],
   "exception_files": ["public_exceptions.json"],
