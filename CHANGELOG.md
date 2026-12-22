@@ -34,6 +34,11 @@ All notable changes to Craqle are documented here.
 - Upserts and patches of a root data entity write its type, name and root `hasPart` link again
   under their new dot, so a concurrent `plan_remove_data` cannot leave the edited entity
   without them: the concurrent write wins.
+- The search index costs far fewer disk syncs under constant writes. It writes with one indexing
+  thread, and after a background commit it rests nine times as long as the pass took, at most one
+  second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
+  rest at once.
+- A search rebuild commits the index once per pass instead of once per subject.
 
 ### Fixed
 
@@ -55,6 +60,11 @@ All notable changes to Craqle are documented here.
 - `add_irokle_peer` and `remove_irokle_peer` are refused while the graph's topic is fenced.
 - That refusal also covers a deleted graph, whose topic keeps its reverse binding and cursor
   after the forward mapping is gone.
+- A search index commit also syncs the index folder, so a power loss cannot bring back an older
+  index after its work was acknowledged.
+- Creating a search index on disk no longer opens its folder as a file, which Windows refuses.
+- An unreadable search index no longer stops the node from opening. It is created anew and rebuilt
+  from the graph store. Other errors, such as a denied access or a full disk, still stop the open.
 
 ## 0.3.1 - Unreleased
 
