@@ -551,6 +551,26 @@ fn publication_supersedes_report() {
 }
 
 #[test]
+fn damage_ends_rest() {
+    let dir = tempdir().unwrap();
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    let graph = crate::tests::rest_worker(&mut node, Duration::from_secs(3_600));
+    let damaged = node.search.active_generation(graph.as_str()).unwrap();
+    let scope = generation_scope(node.search.index_id, graph.as_str(), damaged);
+    node.search
+        .mark_damaged(&node.search.pin_view(), Some(&scope));
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while node.search.active_generation(graph.as_str()) == Some(damaged) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "damage never repaired"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(1, node.search.search("firstneedle", 10).unwrap().len());
+}
+
+#[test]
 fn deleted_graph_ignored() {
     let dir = tempdir().unwrap();
     let (store, index) = settled(dir.path());

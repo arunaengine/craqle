@@ -1513,6 +1513,12 @@ impl SearchIndex {
         self.hooks.drain_panic.swap(false, Ordering::SeqCst)
     }
 
+    /// Index commits run so far. Test-only.
+    #[cfg(test)]
+    pub(crate) fn commit_count(&self) -> usize {
+        self.hooks.commits.load(Ordering::SeqCst)
+    }
+
     /// Pauses the next rebuild between its clear and its refill. Test-only.
     #[cfg(test)]
     pub(crate) fn arm_rebuild_stall(&self, delay: std::time::Duration) {

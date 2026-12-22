@@ -781,6 +781,32 @@ pub struct SearchReceipt {
 
 const MAX_PENDING_FLUSHES: usize = 1_024;
 const SEARCH_WAIT_POLL: Duration = Duration::from_millis(5);
+/// Reported damage and missed wakes wait at most this long for the next look.
+const SEARCH_IDLE_POLL: Duration = Duration::from_secs(1);
+
+/// How long background work rests after an index commit, which costs more than ten disk syncs.
+/// Writes in that time stay queued and share the next commit.
+#[derive(Clone, Copy)]
+struct CommitRest {
+    factor: u32,
+    limit: Duration,
+}
+
+impl Default for CommitRest {
+    fn default() -> Self {
+        Self {
+            factor: 9,
+            limit: Duration::from_secs(1),
+        }
+    }
+}
+
+impl CommitRest {
+    /// Short on a fast disk, so changes show soon. The limit bounds how stale results get.
+    fn after(self, pass: Duration) -> Duration {
+        pass.saturating_mul(self.factor).min(self.limit)
+    }
+}
 
 type SearchReply = std::result::Result<SearchReceipt, MaintenanceFailure>;
 
@@ -914,6 +940,10 @@ struct SearchUpdateWorker {
 
 impl SearchUpdateWorker {
     fn start(store: Arc<GraphStore>, search: Arc<SearchIndex>) -> Self {
+        Self::with_rest(store, search, CommitRest::default())
+    }
+
+    fn with_rest(store: Arc<GraphStore>, search: Arc<SearchIndex>, rest: CommitRest) -> Self {
         let (sender, receiver) = mpsc::sync_channel(MAX_PENDING_FLUSHES + 2);
         let wake_pending = Arc::new(AtomicBool::new(false));
         let stopping = Arc::new(AtomicBool::new(false));
@@ -922,6 +952,7 @@ impl SearchUpdateWorker {
             search,
             wake_pending: wake_pending.clone(),
             stopping: stopping.clone(),
+            rest,
         };
         let handle = std::thread::spawn(move || run_search_worker(receiver, ctx));
         Self {
@@ -1067,6 +1098,7 @@ struct SearchWorkerCtx {
     search: Arc<SearchIndex>,
     wake_pending: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
+    rest: CommitRest,
 }
 
 fn collect_search_messages(
@@ -1134,6 +1166,7 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
     let mut certified = None;
     let mut cleanup_reported = false;
     let mut retry_at = None;
+    let mut rest_until: Option<Instant> = None;
     loop {
         pending.retain(|request| !request.control.is_cancelled());
         let wait = if active {
@@ -1143,7 +1176,11 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
         } else if !pending.is_empty() {
             Duration::ZERO
         } else {
-            Duration::from_secs(1)
+            rest_until.map_or(SEARCH_IDLE_POLL, |until| {
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(SEARCH_IDLE_POLL)
+            })
         };
         let (stop, woke) = collect_search_messages(&receiver, &mut pending, wait);
         if stop || ctx.stopping.load(Ordering::Acquire) {
@@ -1158,14 +1195,20 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
         }
         ctx.wake_pending.store(false, Ordering::Release);
         let repairing = ctx.search.queue_repairs(&ctx.store);
-        if let Some(due) = retry_at
-            && !woke
-            && !repairing
-            && !ctx.search.retry_wait(due).is_zero()
-        {
+        let due = retry_at.is_some_and(|due| ctx.search.retry_wait(due).is_zero());
+        let rested = rest_until.is_some_and(|until| until <= Instant::now());
+        // Wakes may be dropped during a rest: a pass follows it and reads the queue itself.
+        let resting = rest_until.is_some() && !rested;
+        if resting && !active && !repairing && !due && pending.is_empty() {
+            continue;
+        }
+        if retry_at.is_some() && !woke && !repairing && !rested && !due {
             continue;
         }
         retry_at = None;
+        if rested {
+            rest_until = None;
+        }
         let selected = pending
             .iter()
             .enumerate()
@@ -1179,6 +1222,7 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
             .max(certified.unwrap_or(0));
         // One caller abandoning its wait must not cancel shared indexing work.
         let control = search::queue::DrainControl::with_stop(ctx.stopping.clone());
+        let started = Instant::now();
         let progress = drain_search_slice(
             &ctx,
             search::queue::DrainRequest {
@@ -1197,6 +1241,9 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
                 active = false;
             }
             Ok(progress) => {
+                if progress.covered != 0 {
+                    rest_until = Some(Instant::now() + ctx.rest.after(started.elapsed()));
+                }
                 if let Some(failure) = progress
                     .cleanup_failures
                     .first()
@@ -7212,6 +7259,108 @@ mod tests {
             2,
             "both crates must be searchable after the worker panicked"
         );
+    }
+
+    #[test]
+    fn rest_follows_pass() {
+        let rest = CommitRest::default();
+        let millis = Duration::from_millis;
+        assert_eq!(Duration::ZERO, rest.after(Duration::ZERO));
+        assert_eq!(millis(90), rest.after(millis(10)));
+        assert_eq!(millis(1_000), rest.after(millis(200)));
+        assert_eq!(millis(1_000), rest.after(Duration::MAX));
+    }
+
+    /// Restarts the worker with a rest of `limit` after any commit, and returns once it covered
+    /// one change by itself. The change is queued first, so a single pass covers it.
+    #[cfg(feature = "search")]
+    pub(crate) fn rest_worker(node: &mut CraqleNode, limit: Duration) -> GraphId {
+        node.flush_search_updates().unwrap();
+        node.search_worker.shutdown();
+        let graph = GraphId::new("urn:test:rest-first");
+        node.create_crate(&writer_auth(), crate_request(&graph, "firstneedle"))
+            .unwrap();
+        // Any pass takes longer than a microsecond, so this factor always reaches the limit.
+        let rest = CommitRest {
+            factor: u32::MAX,
+            limit,
+        };
+        node.search_worker =
+            SearchUpdateWorker::with_rest(node.store.clone(), node.search.clone(), rest);
+        node.schedule_search_update();
+        await_covered(node);
+        graph
+    }
+
+    /// Waits, without a flush, until the worker certified every change queued so far.
+    #[cfg(feature = "search")]
+    fn await_covered(node: &CraqleNode) {
+        let target = node.store.current_dirty_token();
+        let deadline = Instant::now() + PROGRESS_TIMEOUT;
+        while node.store.search_coverage().unwrap().unwrap().covered < target {
+            assert!(Instant::now() < deadline, "the change was never covered");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A node resting for an hour with three changes queued since its last commit.
+    #[cfg(feature = "search")]
+    fn resting_node(dir: &tempfile::TempDir) -> (CraqleNode, u64) {
+        let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+        let mut node = CraqleNode::open_with_options(dir.path(), options).unwrap();
+        rest_worker(&mut node, Duration::from_secs(3_600));
+        let covered = node.store.current_dirty_token();
+        for index in 0..3 {
+            let graph = GraphId::new(&format!("urn:test:rest-later-{index}"));
+            node.create_crate(&writer_auth(), crate_request(&graph, "laterneedle"))
+                .unwrap();
+        }
+        (node, covered)
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn rest_holds_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, covered) = resting_node(&dir);
+        let commits = node.search.commit_count();
+        assert_eq!(1, node.search.search("firstneedle", 10).unwrap().len());
+
+        // The answer to a flush up to the old token proves the worker saw the wakes before it.
+        let (reply, result) = mpsc::channel();
+        node.search_worker
+            .sender
+            .send(SearchWorkerMessage::flush_reply(reply, covered))
+            .unwrap();
+        result.recv_timeout(PROGRESS_TIMEOUT).unwrap().unwrap();
+        assert_eq!(commits, node.search.commit_count());
+        assert!(node.search.search("laterneedle", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "search")]
+    fn flush_ends_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (node, _) = resting_node(&dir);
+        let commits = node.search.commit_count();
+        node.flush_search_updates().unwrap();
+        assert_eq!(commits + 1, node.search.commit_count());
+        assert_eq!(3, node.search.search("laterneedle", 10).unwrap().len());
+    }
+
+    /// The wake of a change during the rest is dropped; the pass after the rest still covers it.
+    #[test]
+    #[cfg(feature = "search")]
+    fn rest_ends_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+        let mut node = CraqleNode::open_with_options(dir.path(), options).unwrap();
+        rest_worker(&mut node, Duration::from_millis(250));
+        let graph = GraphId::new("urn:test:rest-second");
+        node.create_crate(&writer_auth(), crate_request(&graph, "secondneedle"))
+            .unwrap();
+        await_covered(&node);
+        assert_eq!(1, node.search.search("secondneedle", 10).unwrap().len());
     }
 
     /// Concurrent context writes must mint distinct last-write-wins tags.
