@@ -517,3 +517,51 @@ fn generation_publication() {
         );
     }
 }
+
+/// Small durable writes from several threads. Preload a sync counter to see their disk cost.
+#[test]
+#[ignore = "manual count of index commits under many small writes"]
+fn commit_rate() {
+    let setting = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    };
+    let threads = setting("CRAQLE_BENCH_COMMIT_THREADS", 4);
+    let writes = setting("CRAQLE_BENCH_COMMIT_WRITES", 1_000);
+    let root = tempfile::tempdir().unwrap();
+    let node = crate::CraqleNode::open(root.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    let commits = || node.search.hooks.commits.load(Ordering::SeqCst);
+    let before = commits();
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for thread in 0..threads {
+            let node = &node;
+            scope.spawn(move || {
+                for write in 0..writes {
+                    let graph = GraphId::new(&format!("urn:bench:commit:{thread}:{write}"));
+                    node.create_crate(&writer_auth(), crate_request(&graph, "commit needle"))
+                        .unwrap();
+                }
+            });
+        }
+    });
+    let written = started.elapsed();
+    let during = commits() - before;
+    let flushed = Instant::now();
+    node.flush_search_updates().unwrap();
+    println!(
+        "{}",
+        json!({
+            "writes": threads * writes,
+            "write_ms": written.as_millis(),
+            "commits": during,
+            "flush_ms": flushed.elapsed().as_millis(),
+            "flush_commits": commits() - before - during,
+        })
+    );
+    let hits = node.search.search("needle", threads * writes + 1).unwrap();
+    assert_eq!(threads * writes, hits.len());
+}

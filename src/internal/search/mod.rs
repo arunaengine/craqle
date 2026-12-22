@@ -595,6 +595,8 @@ struct TestHooks {
     cleanup: GateHook,
     /// Pauses a commit just before the Tantivy commit it is about to run.
     commit: StallHook,
+    /// Index commits run, so a test can prove work shares them.
+    commits: std::sync::atomic::AtomicUsize,
     /// Index searches run, so a test can prove one request runs one search.
     searches: std::sync::atomic::AtomicUsize,
     /// Stored documents decoded, so a test can bound what a page retains.
@@ -2377,7 +2379,10 @@ impl SearchIndex {
         }
 
         #[cfg(test)]
-        self.hooks.commit.run();
+        {
+            self.hooks.commit.run();
+            self.hooks.commits.fetch_add(1, Ordering::SeqCst);
+        }
 
         // Every epoch bump happens under the writer lock, so nothing can slip
         // in between reading the epoch and committing it.
