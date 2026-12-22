@@ -17,7 +17,10 @@ All notable changes to Craqle are documented here.
 - Full-text search also matches indexed words that start with a query word of at least three
   characters, so `SAMD` finds `SAMD00012345`. Exact word matches rank above such prefix matches.
   A very broad prefix keeps the prefix matches that fit the query budget instead of failing.
-- `CraqleNode::store_database` returns the graph store's Fjall database for live backups.
+- `CraqleNode::store_database` returns the graph store's `commonstorage::Database` for live
+  backups.
+- `CraqleOptions::with_database` chooses the database of the graph store. The feature `sqlite`
+  adds SQLite. The default stays the same and existing stores open unchanged.
 - `CraqleNode::plan_remove_data` plans removing one root-linked `File` entity (also typed
   `MediaObject`): the triples it holds and the root's `hasPart` link to it, without side
   effects. Other subjects stay, also their references to it; other entities are refused.
@@ -25,6 +28,8 @@ All notable changes to Craqle are documented here.
 ### Changed
 
 - Integrates Irokle 0.3.2 at revision `96ac409cd6eaef5aa0952a1aef685ab463502d70`.
+- `CraqlePersistMode` replaces `CraqleFjallPersistMode`, and `CraqleNode::persist_store` replaces
+  `persist_fjall`. The old names still work and are deprecated.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
   serde_json to their latest releases. Existing search indexes stay readable.
