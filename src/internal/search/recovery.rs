@@ -11,7 +11,8 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 use super::tests::{
-    RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_raw,
+    RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_needle,
+    write_raw,
 };
 use super::*;
 use crate::core::{GraphId, GraphPolicy};
@@ -357,6 +358,144 @@ fn search_crash_cuts() {
     }
 }
 
+fn hit_count(node: &CraqleNode, query: &str) -> usize {
+    let request = SearchRequest { query, limit: 10 };
+    node.search(&AllowAllAuthorizer, request).unwrap().len()
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A power loss may keep the acknowledgement and still bring back an older commit file.
+#[test]
+fn lost_commit_rebuilds() {
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new("urn:test:lost-commit");
+    let (search, older) = (dir.path().join("search"), dir.path().join("older"));
+    {
+        let node = CraqleNode::open(dir.path()).unwrap();
+        node.create_crate(
+            &AllowAllAuthorizer,
+            crate_request(&graph, "oldneedle", true),
+        )
+        .unwrap();
+        node.flush_search_updates().unwrap();
+    }
+    copy_folder(&search, &older);
+    {
+        let node = CraqleNode::open(dir.path()).unwrap();
+        node.update_property(
+            &AllowAllAuthorizer,
+            &graph,
+            graph.as_str(),
+            "http://schema.org/description",
+            Some("oldneedle"),
+            "newneedle",
+        )
+        .unwrap();
+        node.flush_search_updates().unwrap();
+        assert_eq!(
+            (0, 1),
+            (hit_count(&node, "oldneedle"), hit_count(&node, "newneedle"))
+        );
+    }
+    std::fs::remove_dir_all(&search).unwrap();
+    std::fs::rename(&older, &search).unwrap();
+
+    {
+        let store = GraphStore::open(dir.path().join("store")).unwrap();
+        let index = SearchIndex::open(&search).unwrap();
+        assert!(!index.needs_rebuild(), "the older files are a valid index");
+        assert!(index.bind_store(&store).unwrap().is_some());
+    }
+    let node = CraqleNode::open(dir.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    assert_eq!(
+        (0, 1),
+        (hit_count(&node, "oldneedle"), hit_count(&node, "newneedle"))
+    );
+    assert!(!rebuild_bound(&node.store));
+}
+
+/// The first index file with this extension.
+fn segment_file(search: &Path, extension: &str) -> std::path::PathBuf {
+    std::fs::read_dir(search)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|found| found == extension))
+        .unwrap()
+}
+
+#[test]
+fn unreadable_index_recreated() {
+    type Damage = fn(&Path);
+    let cases: [(&str, Damage); 6] = [
+        ("broken commit file", |search| {
+            std::fs::write(search.join("meta.json"), "{").unwrap();
+        }),
+        ("empty commit file", |search| {
+            std::fs::write(search.join("meta.json"), "").unwrap();
+        }),
+        ("broken file list", |search| {
+            std::fs::write(search.join(".managed.json"), "[").unwrap();
+        }),
+        ("missing segment", |search| {
+            std::fs::remove_file(segment_file(search, "term")).unwrap();
+        }),
+        ("zeroed segment", |search| {
+            std::fs::write(segment_file(search, "fast"), [0; 64]).unwrap();
+        }),
+        // Tantivy panics on a file that is shorter than its footer length.
+        ("cut segment", |search| {
+            std::fs::write(segment_file(search, "store"), [0; 5]).unwrap();
+        }),
+    ];
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new("urn:test:unreadable");
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    let request = crate_request(&graph, "keptneedle", true);
+    node.create_crate(&AllowAllAuthorizer, request).unwrap();
+    node.flush_search_updates().unwrap();
+    for (name, damage) in cases {
+        let before = node.search.index_id();
+        drop(node);
+        damage(&dir.path().join("search"));
+        node = CraqleNode::open(dir.path()).unwrap_or_else(|error| panic!("{name}: {error}"));
+        node.flush_search_updates().unwrap();
+        assert_ne!(before, node.search.index_id(), "{name}");
+        assert_eq!(1, hit_count(&node, "keptneedle"), "{name}");
+    }
+}
+
+#[test]
+fn machine_failures_kept() {
+    let io = |kind| TantivyError::IoError(Arc::new(std::io::Error::from(kind)));
+    assert!(index_damaged(&io(std::io::ErrorKind::InvalidData)));
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::StorageFull,
+    ] {
+        assert!(!index_damaged(&io(kind)));
+        let read = OpenReadError::wrap_io_error(kind.into(), "meta.json".into());
+        assert!(!index_damaged(&read.into()));
+    }
+
+    // A folder in the place of the commit file cannot be read, but is no damaged content.
+    let dir = tempdir().unwrap();
+    let commit = dir.path().join("meta.json");
+    std::fs::create_dir(&commit).unwrap();
+    assert!(SearchIndex::open(dir.path()).is_err());
+    assert!(
+        commit.is_dir(),
+        "a failure of the machine must not delete the index"
+    );
+}
+
 /// A bound store and index with settled coverage and an empty raw graph.
 fn settled(dir: &Path) -> (GraphStore, SearchIndex) {
     let store = GraphStore::open(dir).unwrap();
@@ -410,6 +549,87 @@ fn finish_repair(index: &SearchIndex, store: &GraphStore) {
     assert!(raw_search(index).unwrap().is_empty());
     assert!(!index.queue_repairs(store));
     assert_eq!(0, index.pin_view().searcher.num_docs());
+}
+
+/// A store whose graphs each hold `subjects` matching subjects that no index covers yet.
+fn needle_store(dir: &Path, graphs: u64, subjects: u64) -> (GraphStore, Vec<GraphId>) {
+    let store = GraphStore::open(dir).unwrap();
+    let graphs: Vec<GraphId> = (0..graphs)
+        .map(|graph| GraphId::new(&format!("urn:test:needles:{graph}")))
+        .collect();
+    for graph in &graphs {
+        store.create_graph(graph).unwrap();
+        for subject in 0..subjects {
+            write_needle(&store, graph, subject);
+        }
+    }
+    (store, graphs)
+}
+
+/// Commits used to rebuild every graph into a new index, and then to remove them all.
+fn shared_commits(graphs: u64, subjects: u64) -> (usize, usize) {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), graphs, subjects);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    let rebuilt = index.commit_count();
+    for subject in 0..subjects {
+        let hits = index.search(&format!("rebuildneedle{subject}"), 100);
+        assert_eq!(graphs.len(), hits.unwrap().len());
+    }
+    for graph in &graphs {
+        store.delete_graph(graph).unwrap();
+    }
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(0, index.pin_view().searcher.num_docs());
+    (rebuilt, index.commit_count() - rebuilt)
+}
+
+#[test]
+fn rebuild_shares_commits() {
+    assert_eq!(shared_commits(2, 1), shared_commits(50, 3));
+}
+
+/// Drains until a pass fails, then reports which graphs have a stored stage cursor.
+fn failed_stages(index: &SearchIndex, store: &GraphStore, graphs: &[GraphId]) -> Vec<bool> {
+    index.bind_store(store).unwrap();
+    let failed = (0..8).any(|_| index.drain_queues(store, one_pass(store)).is_err());
+    assert!(failed, "no pass met the armed failure");
+    let staged = |graph: &GraphId| {
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: graph.clone(),
+        };
+        let stage = store.search_stage(&request).unwrap();
+        stage.is_some_and(|stage| stage.cursor.is_some())
+    };
+    graphs.iter().map(staged).collect()
+}
+
+#[test]
+fn failed_commit_replays() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 3, 2);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    // A stored cursor would skip the documents the failed commit dropped.
+    assert_eq!([false; 3], *failed_stages(&index, &store, &graphs));
+    let target = drain_all(&index, &store);
+    index.complete_coverage(&store, target).unwrap();
+    for query in ["rebuildneedle0", "rebuildneedle1"] {
+        assert_eq!(graphs.len(), index.search(query, 10).unwrap().len());
+    }
+}
+
+#[test]
+fn unreadable_graph_isolated() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 3, 2);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.hooks.fail_pass.store(true, Ordering::SeqCst);
+    *index.hooks.fail_graph.lock().unwrap() = Some(graphs[2].as_str().to_owned());
+    assert_eq!([true, true, false], *failed_stages(&index, &store, &graphs));
 }
 
 #[test]
@@ -548,6 +768,26 @@ fn publication_supersedes_report() {
     assert!(!index.queue_repairs(&store));
     assert_eq!(0, index.pending_repairs());
     assert!(!queued_reindex(&store));
+}
+
+#[test]
+fn damage_ends_rest() {
+    let dir = tempdir().unwrap();
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    let graph = crate::tests::rest_worker(&mut node, Duration::from_secs(3_600));
+    let damaged = node.search.active_generation(graph.as_str()).unwrap();
+    let scope = generation_scope(node.search.index_id, graph.as_str(), damaged);
+    node.search
+        .mark_damaged(&node.search.pin_view(), Some(&scope));
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while node.search.active_generation(graph.as_str()) == Some(damaged) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "damage never repaired"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(1, node.search.search("firstneedle", 10).unwrap().len());
 }
 
 #[test]
