@@ -24,6 +24,7 @@ default = ["search"]
 search = ["dep:tantivy"]
 allocation-metrics = []
 iroh = ["irokle/iroh"]
+sqlite = ["commonstorage/sqlite"]
 shacl-core = [
     "dep:shacl",
     "dep:rudof_rdf",

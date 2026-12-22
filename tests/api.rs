@@ -134,11 +134,20 @@ fn explicit_buffer_retained() {
     assert_eq!(CraqlePersistMode::Buffer, node.graph_store_persist_mode());
 }
 
-/// Every public path works on another database, and a history projection stays on it.
 #[test]
-fn chosen_database_used() {
+fn memory_database_used() {
+    check_database_used(commonstorage::DatabaseKind::Memory);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_database_used() {
+    check_database_used(commonstorage::DatabaseKind::Sqlite);
+}
+
+/// Every public path works on another database, and a history projection stays on it.
+fn check_database_used(kind: commonstorage::DatabaseKind) {
     let dir = tempfile::tempdir().unwrap();
-    let kind = commonstorage::DatabaseKind::Memory;
     let irokle = irokle::Irokle::builder().build().unwrap();
     let options = CraqleOptions::new()
         .with_database(kind)
