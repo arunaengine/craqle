@@ -113,7 +113,7 @@ fn persistence_reports_acceptance() {
     assert_eq!(node.graph_snapshot(&graph).unwrap(), expected);
 
     // A failed completion never claims sync; explicitly persist before reopening.
-    node.persist_fjall().unwrap();
+    node.persist_store().unwrap();
     drop(node);
     let reopened = CraqleNode::open(directory.path()).unwrap();
     let MutationStatus::Known(receipt) = reopened

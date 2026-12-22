@@ -86,10 +86,11 @@ use crate::search::SearchIndex;
 #[cfg(feature = "shacl-core")]
 use crate::shacl_impl::ShaclCompiler;
 use crate::sparql::SparqlEngine;
-use crate::store::GraphStore;
 #[cfg(feature = "shacl-core")]
 use crate::store::hash_term;
+use crate::store::{GraphStore, StoreOptions};
 use chrono::Utc;
+use commonstorage::{DatabaseKind, Durability};
 use oxrdf::{NamedNode, Term};
 
 pub use crate::core::{
@@ -138,6 +139,7 @@ pub use auth::{
     Action, AllowAllAuthorizer, AuthorizationError, Authorizer, DenyAllAuthorizer, GrantAuthorizer,
     PermissionGrant, PermissionLevel,
 };
+pub use commonstorage;
 pub use history::{
     GraphHistory, HistoryCompare, HistoryDiff, HistoryError, HistoryLog, HistoryOperation,
     HistoryPage, HistoryProjection, HistoryRestore, HistoryRestored,
@@ -384,7 +386,7 @@ type GraphLockHook = Box<dyn FnOnce(&CraqleNode) + Send>;
 /// Request-path durability policy for callers with an external durable WAL.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CraqleRequestDurability {
-    /// Persist Craqle's Fjall graph store with its configured mode before returning.
+    /// Persist Craqle's graph store with its configured mode before returning.
     #[default]
     Durable,
     /// Apply locally but let the caller's already-durable WAL drive recovery.
@@ -392,7 +394,7 @@ pub enum CraqleRequestDurability {
 }
 
 impl CraqleRequestDurability {
-    fn persists_fjall(self) -> bool {
+    fn persists_store(self) -> bool {
         matches!(self, Self::Durable)
     }
 
@@ -415,11 +417,11 @@ pub struct RoCrateWrite<'a> {
     pub commit: Option<CommitInfo>,
 }
 
-/// Fjall persistence mode used when Craqle explicitly persists its graph store.
-/// Defaults to [`CraqleFjallPersistMode::SyncAll`].
+/// Persistence mode used when Craqle explicitly persists its graph store.
+/// Defaults to [`CraqlePersistMode::SyncAll`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum CraqleFjallPersistMode {
-    /// Flush to Fjall's configured buffer without forcing an OS sync.
+pub enum CraqlePersistMode {
+    /// Hand writes to the operating system without forcing an OS sync.
     /// This mode must be selected explicitly.
     Buffer,
     /// Sync file data but not necessarily metadata.
@@ -429,20 +431,23 @@ pub enum CraqleFjallPersistMode {
     SyncAll,
 }
 
-impl CraqleFjallPersistMode {
-    fn into_store_mode(self) -> fjall::PersistMode {
+#[deprecated(since = "0.3.2", note = "use CraqlePersistMode")]
+pub type CraqleFjallPersistMode = CraqlePersistMode;
+
+impl CraqlePersistMode {
+    fn into_store_mode(self) -> Durability {
         match self {
-            Self::Buffer => fjall::PersistMode::Buffer,
-            Self::SyncData => fjall::PersistMode::SyncData,
-            Self::SyncAll => fjall::PersistMode::SyncAll,
+            Self::Buffer => Durability::Buffer,
+            Self::SyncData => Durability::SyncData,
+            Self::SyncAll => Durability::SyncAll,
         }
     }
 
-    fn from_store_mode(mode: fjall::PersistMode) -> Self {
+    fn from_store_mode(mode: Durability) -> Self {
         match mode {
-            fjall::PersistMode::Buffer => Self::Buffer,
-            fjall::PersistMode::SyncData => Self::SyncData,
-            fjall::PersistMode::SyncAll => Self::SyncAll,
+            Durability::Buffer => Self::Buffer,
+            Durability::SyncData => Self::SyncData,
+            Durability::SyncAll => Self::SyncAll,
         }
     }
 }
@@ -1456,7 +1461,8 @@ pub struct CraqleOptions {
     sync: Option<Arc<dyn sync::CraqleGraphSync>>,
     remote_policy_authorizer: Arc<dyn RemotePolicyAuthorizer>,
     search_storage: SearchStorage,
-    store_mode: CraqleFjallPersistMode,
+    store_mode: CraqlePersistMode,
+    database: DatabaseKind,
     memory_budget: MemoryBudget,
     #[cfg(feature = "shacl-core")]
     pending_replay_policy: PendingReplayPolicy,
@@ -1477,7 +1483,8 @@ impl Default for CraqleOptions {
             sync: None,
             remote_policy_authorizer: Arc::new(DenyRemotePolicyChanges),
             search_storage: SearchStorage::default(),
-            store_mode: CraqleFjallPersistMode::default(),
+            store_mode: CraqlePersistMode::default(),
+            database: DatabaseKind::default(),
             memory_budget: MemoryBudget::default(),
             #[cfg(feature = "shacl-core")]
             pending_replay_policy: PendingReplayPolicy::default(),
@@ -1505,13 +1512,19 @@ impl CraqleOptions {
         self
     }
 
-    pub fn with_graph_store_persist_mode(mut self, mode: CraqleFjallPersistMode) -> Self {
+    pub fn with_graph_store_persist_mode(mut self, mode: CraqlePersistMode) -> Self {
         self.store_mode = mode;
         self
     }
 
-    pub fn graph_store_persist_mode(&self) -> CraqleFjallPersistMode {
+    pub fn graph_store_persist_mode(&self) -> CraqlePersistMode {
         self.store_mode
+    }
+
+    /// Database of the graph store. A stored graph store opens only with the kind that wrote it.
+    pub fn with_database(mut self, kind: DatabaseKind) -> Self {
+        self.database = kind;
+        self
     }
 
     #[cfg(feature = "shacl-core")]
@@ -1606,8 +1619,11 @@ impl CraqleNode {
 
         let store = Arc::new(GraphStore::open_with_budget(
             root.join("store"),
-            store_mode.into_store_mode(),
-            options.memory_budget,
+            StoreOptions {
+                kind: options.database,
+                persist_mode: store_mode.into_store_mode(),
+                memory: options.memory_budget,
+            },
         )?);
         let budget = store.memory_budget();
         let search = Arc::new(match search_storage {
@@ -1630,7 +1646,7 @@ impl CraqleNode {
                     let _binding_guard = node.store.binding_guard();
                     node.store.repair_shacl_queue()?
                 };
-                node.persist_fjall()?;
+                node.persist_store()?;
                 outcome.statistics.binding_records_scanned = repair.binding_records_scanned;
                 outcome.statistics.pending_queue_entries_scanned = repair.pending_entries_scanned;
             }
@@ -2037,7 +2053,7 @@ impl CraqleNode {
         let mut batch = self.store.new_batch();
         self.store.stage_binding_status(&mut batch, &status)?;
         self.store.commit(batch)?;
-        self.persist_fjall()?;
+        self.persist_store()?;
         Ok(status)
     }
 
@@ -2055,7 +2071,7 @@ impl CraqleNode {
         self.store
             .stage_binding_remove(&mut batch, data_graph, shapes_graph)?;
         self.store.commit(batch)?;
-        self.persist_fjall()?;
+        self.persist_store()?;
         Ok(())
     }
 
@@ -2162,7 +2178,7 @@ impl CraqleNode {
             let _binding_guard = self.store.binding_guard();
             self.store.repair_shacl_queue()?
         };
-        self.persist_fjall()?;
+        self.persist_store()?;
         Ok(PendingReplayStatistics {
             binding_records_scanned: repair.binding_records_scanned,
             pending_queue_entries_scanned: repair.pending_entries_scanned,
@@ -2356,9 +2372,9 @@ impl CraqleNode {
         Ok(())
     }
 
-    /// Return the Fjall persistence mode used for explicit graph-store persists.
-    pub fn graph_store_persist_mode(&self) -> CraqleFjallPersistMode {
-        CraqleFjallPersistMode::from_store_mode(self.store.persist_mode())
+    /// Return the persistence mode used for explicit graph-store persists.
+    pub fn graph_store_persist_mode(&self) -> CraqlePersistMode {
+        CraqlePersistMode::from_store_mode(self.store.persist_mode())
     }
 
     pub fn irokle_topic_id(&self, graph: &GraphId) -> Result<Option<irokle::TopicId>> {
@@ -2371,7 +2387,7 @@ impl CraqleNode {
     pub fn ensure_irokle_topic(&self, graph: &GraphId) -> Result<irokle::TopicId> {
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let topic_id = sync.ensure_graph_topic(&self.store, graph)?;
-        self.persist_fjall()?;
+        self.persist_store()?;
         Ok(topic_id)
     }
 
@@ -2379,7 +2395,7 @@ impl CraqleNode {
     pub fn bind_or_derive_irokle_topic(&self, graph: &GraphId) -> Result<irokle::TopicId> {
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         if let Some(topic_id) = sync.bind_existing_topic(&self.store, graph)? {
-            self.persist_fjall()?;
+            self.persist_store()?;
             return Ok(topic_id);
         }
         Ok(crate::sync::graph_topic_id(graph))
@@ -2390,7 +2406,7 @@ impl CraqleNode {
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let bound = sync.bind_existing_topic(&self.store, graph)?;
         if bound.is_some() {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         Ok(bound)
     }
@@ -2403,7 +2419,7 @@ impl CraqleNode {
     ) -> Result<irokle::TopicId> {
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let topic_id = sync.mint_graph_topic(&self.store, graph, initial_peers)?;
-        self.persist_fjall()?;
+        self.persist_store()?;
         Ok(topic_id)
     }
 
@@ -2411,14 +2427,14 @@ impl CraqleNode {
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         self.refuse_fenced(sync, graph)?;
         sync.add_peer(&self.store, graph, peer)?;
-        self.persist_fjall()
+        self.persist_store()
     }
 
     pub fn remove_irokle_peer(&self, graph: &GraphId, peer: irokle::PeerId) -> Result<()> {
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         self.refuse_fenced(sync, graph)?;
         sync.remove_peer(&self.store, graph, peer)?;
-        self.persist_fjall()
+        self.persist_store()
     }
 
     /// Membership records also take an own sequence, so a fenced topic refuses them too.
@@ -2596,7 +2612,7 @@ impl CraqleNode {
         if report.audit.result == RepairResult::Applied {
             self.schedule_search_update();
         }
-        if let Err(error) = self.persist_fjall() {
+        if let Err(error) = self.persist_store() {
             return Err(CraqleError::RepairAccepted {
                 error_kind: error.kind(),
                 reason: error.to_string(),
@@ -2651,7 +2667,7 @@ impl CraqleNode {
         // Before the stall reaches the caller: a pass that applied a prefix
         // owes that prefix and its cursor the configured durability.
         if !applied.is_empty() {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         match stalled {
             Some(error) => Err(error),
@@ -2699,7 +2715,7 @@ impl CraqleNode {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pass = self.reconcile_topic(sync, topic)?;
         if !pass.applied.is_empty() {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         pass.stalled.map_or(Ok(()), Err)
     }
@@ -2976,7 +2992,7 @@ impl CraqleNode {
                     acknowledged: false,
                 };
                 self.store.record_replication_rejection(rejection, None)?;
-                self.persist_fjall()?;
+                self.persist_store()?;
                 self.replication_rejections.fetch_add(1, Ordering::Relaxed);
                 return Err(CraqleError::ReplicationRejected {
                     error_kind: record.error_kind,
@@ -2988,13 +3004,13 @@ impl CraqleNode {
             Ok(_) => {
                 self.store
                     .delete_replication_rejection(&topic, &record_id)?;
-                self.persist_fjall()?;
+                self.persist_store()?;
                 Ok(true)
             }
             Err(error) if error.rejects_record() => {
                 let rejection = self.rejected_replication_record(topic, &record, &error)?;
                 self.store.record_replication_rejection(rejection, None)?;
-                self.persist_fjall()?;
+                self.persist_store()?;
                 self.replication_rejections.fetch_add(1, Ordering::Relaxed);
                 Err(error)
             }
@@ -3020,7 +3036,7 @@ impl CraqleNode {
             .store
             .acknowledge_replication_rejection(&topic, &record_id)?;
         if changed {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         Ok(changed)
     }
@@ -3043,7 +3059,7 @@ impl CraqleNode {
             .store
             .delete_replication_rejection(&topic, &record_id)?;
         if changed {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         Ok(changed)
     }
@@ -3098,7 +3114,7 @@ impl CraqleNode {
             &replacement,
             Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
         )?;
-        self.persist_fjall()?;
+        self.persist_store()?;
         tracing::warn!(
             topic = %topic,
             old_cursor_digest = ?audit.old_cursor_digest,
@@ -3494,12 +3510,12 @@ impl CraqleNode {
             self.reconcile_pending(write.graph);
         }
         self.ensure_policy_action(write.graph, &policy, auth, Action::Write)?;
-        if !write.durability.persists_fjall() {
+        if !write.durability.persists_store() {
             self.persist_policy(PolicyWrite { policy, ..write })?;
             return Ok(());
         }
         self.persist_graph_policy(write.graph, policy)?;
-        self.persist_fjall()
+        self.persist_store()
     }
 
     /// Export the full visible RO-Crate as JSON-LD.
@@ -4348,7 +4364,7 @@ impl CraqleNode {
         for scanned in covered.drain(..) {
             self.store.clear_graph_queue(&scanned.graph, scanned.upto)?;
         }
-        self.persist_fjall()
+        self.persist_store()
     }
 
     /// Hold a reindex after scan so tests can control the queue-clear window.
@@ -4400,7 +4416,7 @@ impl CraqleNode {
     /// Rebuild the disposable persistent query indexes from canonical CRDT quad state.
     pub fn rebuild_query_indexes(&self) -> Result<QueryIndexStatus> {
         self.store.rebuild_query_indexes()?;
-        self.persist_fjall()?;
+        self.persist_store()?;
         self.query_index_status_fast()
     }
 
@@ -4416,7 +4432,7 @@ impl CraqleNode {
     pub(crate) fn set_policy_unchecked(&self, graph: &GraphId, policy: GraphPolicy) -> Result<()> {
         self.validate_sync_policy(graph, &policy)?;
         self.set_test_policy(graph, policy.normalized())?;
-        self.persist_fjall()
+        self.persist_store()
     }
 
     /// Stream every readable graph; prefer lazy [`CraqleNode::query`] for queries.
@@ -4491,7 +4507,7 @@ impl CraqleNode {
             MutationStatus::Known(receipt) => {
                 self.persist_receipt(*receipt)?;
             }
-            MutationStatus::Expired | MutationStatus::Unknown => self.persist_fjall()?,
+            MutationStatus::Expired | MutationStatus::Unknown => self.persist_store()?,
         }
         Ok(merged)
     }
@@ -4513,7 +4529,7 @@ impl CraqleNode {
         if let Some(receipt) = outcome.receipt {
             self.persist_receipt(receipt)?;
         } else {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         Ok(outcome.result)
     }
@@ -4590,7 +4606,7 @@ impl CraqleNode {
         if let Some(receipt) = receipt {
             self.persist_receipt(receipt)?;
         } else {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         Ok(())
     }
@@ -4664,7 +4680,7 @@ impl CraqleNode {
                 MutationStatus::Unknown => Err(error),
             };
         }
-        if request.durability.persists_fjall() {
+        if request.durability.persists_store() {
             match status {
                 MutationStatus::Known(receipt) => {
                     self.persist_receipt(*receipt)?;
@@ -4672,7 +4688,7 @@ impl CraqleNode {
                 MutationStatus::Expired => {
                     return Err(CraqleError::Update(UpdateError::ReceiptExpired));
                 }
-                MutationStatus::Unknown => self.persist_fjall()?,
+                MutationStatus::Unknown => self.persist_store()?,
             }
         }
         Ok(request.batch)
@@ -4700,7 +4716,7 @@ impl CraqleNode {
             MutationStatus::Expired => {
                 return Err(CraqleError::Update(UpdateError::ReceiptExpired));
             }
-            MutationStatus::Unknown => self.persist_fjall()?,
+            MutationStatus::Unknown => self.persist_store()?,
         }
         Ok(report)
     }
@@ -4716,13 +4732,18 @@ impl CraqleNode {
         self.search_worker.wake();
     }
 
-    pub fn persist_fjall(&self) -> Result<()> {
+    pub fn persist_store(&self) -> Result<()> {
         Ok(self.store.persist()?)
     }
 
-    /// The graph store's Fjall database. Its snapshots give a consistent copy of the
+    #[deprecated(since = "0.3.2", note = "use persist_store")]
+    pub fn persist_fjall(&self) -> Result<()> {
+        self.persist_store()
+    }
+
+    /// The graph store's database. Its snapshots give a consistent copy of the
     /// authoritative graph data while the node keeps running, for example for backups.
-    pub fn store_database(&self) -> fjall::Database {
+    pub fn store_database(&self) -> commonstorage::Database {
         self.store.database().clone()
     }
 
@@ -5093,7 +5114,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let node = CraqleNode::open_with_options(
             directory.path(),
-            CraqleOptions::new().with_graph_store_persist_mode(CraqleFjallPersistMode::Buffer),
+            CraqleOptions::new().with_graph_store_persist_mode(CraqlePersistMode::Buffer),
         )
         .unwrap();
         let graph = GraphId::new("urn:test:durability:configured");
@@ -5106,10 +5127,7 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(
-            CraqleFjallPersistMode::Buffer,
-            node.graph_store_persist_mode()
-        );
+        assert_eq!(CraqlePersistMode::Buffer, node.graph_store_persist_mode());
         assert_eq!(persists + 1, node.store.persists());
     }
 
@@ -5548,7 +5566,7 @@ mod tests {
                 .settlement_failures,
             1
         );
-        node.persist_fjall().unwrap();
+        node.persist_store().unwrap();
         drop(node);
 
         let reopened = CraqleNode::open_with_options(

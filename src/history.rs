@@ -313,7 +313,7 @@ impl CraqleNode {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pass = self.reconcile_topic(sync, topic)?;
         if !pass.applied.is_empty() {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         if let Some(error) = pass.stalled {
             return Err(error);
@@ -330,7 +330,7 @@ impl CraqleNode {
             // The first attempt may have published before its receipt was bound.
             if let Some(record) = sync.find_mutation(&receipt)? {
                 self.apply_record_locked(&record, sync.is_local_record(topic, &record))?;
-                self.persist_fjall()?;
+                self.persist_store()?;
                 return self.restored(topic, self.restore_receipt(request, digest)?);
             }
         }
@@ -541,6 +541,7 @@ impl CraqleNode {
             .with_actor(self.actor)
             .with_remote_policy_authorizer(self.remote_policy_authorizer.clone())
             .with_search_storage(SearchStorage::Memory)
+            .with_database(self.store.database().kind())
             .with_memory_budget(projection_budget());
         let node = CraqleNode::open_with_options(&request.directory, options)?;
         let mut operations = Vec::with_capacity(entries.len());
@@ -554,7 +555,7 @@ impl CraqleNode {
             }
             operations.push(entry.op);
         }
-        node.persist_fjall()?;
+        node.persist_store()?;
         Ok(HistoryProjection { node, operations })
     }
 
