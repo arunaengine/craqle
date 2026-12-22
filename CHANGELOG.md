@@ -37,7 +37,7 @@ All notable changes to Craqle are documented here.
 - The search index costs far fewer disk syncs under constant writes. It writes with one indexing
   thread, and after a background commit it rests nine times as long as the pass took, at most one
   second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
-  rest at once.
+  rest at once, and none follows a flush.
 - A search rebuild commits the index once per pass instead of once per subject.
 
 ### Fixed

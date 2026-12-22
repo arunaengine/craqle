@@ -1241,7 +1241,10 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
                 active = false;
             }
             Ok(progress) => {
-                if progress.covered != 0 {
+                // Whoever flushes waits for each change, so a rest only delays the next flush.
+                if !pending.is_empty() {
+                    rest_until = None;
+                } else if progress.covered != 0 {
                     rest_until = Some(Instant::now() + ctx.rest.after(started.elapsed()));
                 }
                 if let Some(failure) = progress
@@ -7305,34 +7308,35 @@ mod tests {
 
     /// A node resting for an hour with three changes queued since its last commit.
     #[cfg(feature = "search")]
-    fn resting_node(dir: &tempfile::TempDir) -> (CraqleNode, u64) {
+    fn resting_node(dir: &tempfile::TempDir) -> CraqleNode {
         let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
         let mut node = CraqleNode::open_with_options(dir.path(), options).unwrap();
         rest_worker(&mut node, Duration::from_secs(3_600));
-        let covered = node.store.current_dirty_token();
         for index in 0..3 {
             let graph = GraphId::new(&format!("urn:test:rest-later-{index}"));
             node.create_crate(&writer_auth(), crate_request(&graph, "laterneedle"))
                 .unwrap();
         }
-        (node, covered)
+        node
     }
 
     #[test]
     #[cfg(feature = "search")]
     fn rest_holds_commits() {
         let dir = tempfile::tempdir().unwrap();
-        let (node, covered) = resting_node(&dir);
+        let node = resting_node(&dir);
         let commits = node.search.commit_count();
         assert_eq!(1, node.search.search("firstneedle", 10).unwrap().len());
 
-        // The answer to a flush up to the old token proves the worker saw the wakes before it.
-        let (reply, result) = mpsc::channel();
-        node.search_worker
-            .sender
-            .send(SearchWorkerMessage::flush_reply(reply, covered))
-            .unwrap();
-        result.recv_timeout(PROGRESS_TIMEOUT).unwrap().unwrap();
+        // Taking the second wake proves the worker is done with all it did after the first.
+        let deadline = Instant::now() + PROGRESS_TIMEOUT;
+        for _ in 0..2 {
+            node.schedule_search_update();
+            while node.search_worker.wake_pending.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "the worker took no wake");
+                std::thread::yield_now();
+            }
+        }
         assert_eq!(commits, node.search.commit_count());
         assert!(node.search.search("laterneedle", 10).unwrap().is_empty());
     }
@@ -7341,11 +7345,37 @@ mod tests {
     #[cfg(feature = "search")]
     fn flush_ends_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let (node, _) = resting_node(&dir);
+        let node = resting_node(&dir);
         let commits = node.search.commit_count();
         node.flush_search_updates().unwrap();
         assert_eq!(commits + 1, node.search.commit_count());
         assert_eq!(3, node.search.search("laterneedle", 10).unwrap().len());
+    }
+
+    /// An import that flushes after every batch needs the next batch indexed before its flush.
+    #[test]
+    #[cfg(feature = "search")]
+    fn flush_skips_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+        let mut node = CraqleNode::open_with_options(dir.path(), options).unwrap();
+        let graph = rest_worker(&mut node, Duration::from_secs(3_600));
+        let write = |text: &str| {
+            let (auth, entity) = (writer_auth(), graph.as_str());
+            node.update_property(&auth, &graph, entity, "schema:keywords", None, text)
+                .unwrap();
+        };
+        // This flush finds nothing to do: the worker covered the change by itself.
+        node.flush_search_updates().unwrap();
+        write("afteridle");
+        await_covered(&node);
+        assert_eq!(1, node.search.search("afteridle", 10).unwrap().len());
+        // This flush covers a change that the rest held back.
+        write("heldback");
+        node.flush_search_updates().unwrap();
+        write("afterwork");
+        await_covered(&node);
+        assert_eq!(1, node.search.search("afterwork", 10).unwrap().len());
     }
 
     /// The wake of a change during the rest is dropped; the pass after the rest still covers it.
