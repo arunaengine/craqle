@@ -958,6 +958,17 @@ fn store_index_id(dir: &Path, index_id: [u8; 16]) -> Result<()> {
     Ok(())
 }
 
+/// Single Tantivy indexing thread avoids multi-arena RSS and segment fan-out
+/// because Craqle feeds the index writer sequentially from one maintenance worker.
+const SEARCH_WRITER_THREADS: usize = 1;
+/// Upper cap for one Tantivy indexing thread's arena budget.
+const MAX_ARENA_BYTES: usize = 32 * 1_048_576;
+
+fn open_index_writer(index: &Index, writer_bytes: usize) -> Result<IndexWriter> {
+    let arena = writer_bytes.min(MAX_ARENA_BYTES);
+    Ok(index.writer_with_num_threads(SEARCH_WRITER_THREADS, arena)?)
+}
+
 impl SearchIndex {
     pub fn ensure_available(&self) -> Result<()> {
         Ok(())
@@ -1018,7 +1029,7 @@ impl SearchIndex {
             }
         })?;
         let prepared_bytes = usize::try_from(budget.prepared_work_bytes()).unwrap_or(usize::MAX);
-        let writer = index.writer(writer_bytes)?;
+        let writer = open_index_writer(&index, writer_bytes)?;
 
         Ok(Self {
             index,
@@ -5847,6 +5858,23 @@ mod tests {
         }
         assert_eq!(index.pin_view().searcher.segment_readers().len(), 3);
         assert!(assert_same_top(&index, "skewed") > 0);
+    }
+
+    #[test]
+    fn commit_writes_segment() {
+        let dir = tempdir().unwrap();
+        // This budget would give the default writer eight threads, so up to eight segments.
+        let budget = MemoryBudget::new(1 << 30, 256 << 20).with_search_writer(120_000_000);
+        let index = SearchIndex::open_with_budget(dir.path(), budget).unwrap();
+        for position in 0..64 {
+            let subject = format!("urn:test:segment:{position}");
+            index
+                .index_resource("urn:test:segment", &subject, Some("segmentneedle"))
+                .unwrap();
+        }
+        index.commit().unwrap();
+        assert_eq!(1, index.pin_view().searcher.segment_readers().len());
+        assert_eq!(64, index.search("segmentneedle", 100).unwrap().len());
     }
 
     #[test]
