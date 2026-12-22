@@ -74,7 +74,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let node = CraqleNode::open_with_options(
             dir.path(),
-            CraqleOptions::new().with_graph_store_persist_mode(CraqleFjallPersistMode::Buffer),
+            CraqleOptions::new().with_graph_store_persist_mode(CraqlePersistMode::Buffer),
         )
         .unwrap();
 

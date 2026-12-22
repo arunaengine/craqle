@@ -12,7 +12,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use craqle::{
-    ActorId, Batch, CraqleFjallPersistMode as PersistMode, CraqleNode, CraqleOptions,
+    ActorId, Batch, CraqleNode, CraqleOptions, CraqlePersistMode as PersistMode,
     CreateCrateRequest, EncodedTerm, GrantAuthorizer, GraphId, GraphPolicy, MaterializedQuadChange,
     PermissionGrant, PermissionLevel, SearchStorage,
 };
@@ -240,7 +240,7 @@ fn preload_corpus(node: &CraqleNode, config: CorpusConfig, base: &GraphId) -> Ve
     node.ensure_query_indexes();
     node.flush_search_updates()
         .expect("settle preloaded search work");
-    node.persist_fjall()
+    node.persist_store()
         .expect("persist preloaded write corpus");
     graphs
 }
@@ -303,7 +303,7 @@ fn local_union_fixture(config: UnionConfig, changes: Vec<MaterializedQuadChange>
         .expect("settle union-proof benchmark search work");
     fixture
         .node
-        .persist_fjall()
+        .persist_store()
         .expect("persist union-proof benchmark setup");
     fixture
 }
@@ -531,7 +531,7 @@ fn apply_durable(fixture: LocalFixture, bulk: bool) -> (LocalFixture, Batch) {
     let (fixture, batch) = apply_local_fixture(fixture, bulk);
     fixture
         .node
-        .persist_fjall()
+        .persist_store()
         .expect("persist durable write benchmark operation");
     (fixture, batch)
 }
@@ -581,7 +581,7 @@ fn apply_merge_fixture(fixture: MergeFixture) -> (MergeFixture, usize) {
 fn settle_and_size(node: &CraqleNode, database: &tempfile::TempDir) -> u64 {
     node.flush_search_updates()
         .expect("settle local search work");
-    node.persist_fjall()
+    node.persist_store()
         .expect("persist local benchmark database");
     directory_bytes(&database.path().join("store"))
 }
@@ -754,7 +754,7 @@ fn assert_merge_contract(triples: &[Triple]) -> u64 {
     for peer in 0..2 {
         cluster
             .peer(peer)
-            .persist_fjall()
+            .persist_store()
             .expect("persist merge benchmark database");
     }
     let bytes = directory_bytes(&database.path().join("peer_0/store"))

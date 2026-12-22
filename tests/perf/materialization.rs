@@ -174,7 +174,7 @@ mod tests {
             let loop_stop = stop.clone();
             let handle = std::thread::spawn(move || {
                 while !loop_stop.load(Ordering::Acquire) {
-                    node.persist_fjall().unwrap();
+                    node.persist_store().unwrap();
                 }
             });
             Self {

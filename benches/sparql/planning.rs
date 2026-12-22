@@ -105,7 +105,7 @@ impl Fixture {
             }));
         }
         apply_batches(&node, &graph, changes);
-        node.persist_fjall().expect("persist planning fixture");
+        node.persist_store().expect("persist planning fixture");
         expected.sort();
         let query = node
             .prepare_query(

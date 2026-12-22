@@ -132,7 +132,7 @@ impl Fixture {
         }));
         apply_batches(&node, &primary, primary_changes);
         apply_batches(&node, &secondary, secondary_changes);
-        node.persist_fjall().expect("persist plan-quality fixture");
+        node.persist_store().expect("persist plan-quality fixture");
         let right_buckets = match spec.scope {
             Scope::Primary => &right_primary,
             Scope::Both => &right_all,

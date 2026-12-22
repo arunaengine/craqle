@@ -14,8 +14,8 @@ mod catalog_oracle;
 mod catalog_reads;
 
 use craqle::{
-    Action, ActorId, AllowAllAuthorizer, AuthorizationError, CraqleFjallPersistMode as PersistMode,
-    CraqleNode, CraqleOptions, EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange,
+    Action, ActorId, AllowAllAuthorizer, AuthorizationError, CraqleNode, CraqleOptions,
+    CraqlePersistMode as PersistMode, EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange,
     SearchRequest,
 };
 use serde_json::{Value, json};
@@ -186,7 +186,7 @@ fn prepare_node(node: &CraqleNode, case: &Case) -> usize {
 }
 
 fn settle(node: &CraqleNode, case: &Case) {
-    node.persist_fjall().unwrap();
+    node.persist_store().unwrap();
     node.ensure_query_indexes();
     if case.bool("search", true) {
         node.flush_search_updates().unwrap();
@@ -307,7 +307,7 @@ fn run_rebuild(path: &Path, case: &Case) -> Value {
         writer.join().unwrap();
     }
     let drain_started = Instant::now();
-    node.persist_fjall().unwrap();
+    node.persist_store().unwrap();
     let drain_ns = drain_started.elapsed().as_nanos();
     // An error does not prove nothing committed, so every attempt is checked against source.
     let present: std::collections::HashSet<String> = node
@@ -459,7 +459,7 @@ fn run_merge(path: &Path, case: &Case) -> Value {
     for snapshot in &actor_snapshots {
         right.install_graph_snapshot(snapshot).unwrap();
     }
-    right.persist_fjall().unwrap();
+    right.persist_store().unwrap();
     // Includes the baseline and merging stores next to the requested actors.
     let clock_entries = right.vector_clock(&graph).unwrap().0.len();
     json!({
@@ -641,7 +641,7 @@ fn run_mixed(path: &Path, case: &Case) -> Value {
         .to_string();
     node.rebuild_query_indexes().unwrap();
     node.flush_search_updates().unwrap();
-    node.persist_fjall().unwrap();
+    node.persist_store().unwrap();
     let fingerprint = node.graph_fingerprint(&graph_id(0)).unwrap();
     drop(node);
     let reopened = case.bool("restart", false).then(|| open_node(path, case));

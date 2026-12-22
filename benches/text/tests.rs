@@ -11,7 +11,7 @@ mod text;
 mod cases {
     use std::cell::Cell;
 
-    use fjall::PersistMode;
+    use commonstorage::Durability;
     use tantivy::columnar::{BytesColumn, Column};
     use tantivy::fieldnorm::FieldNormReader;
     use tantivy::query::{Bm25StatisticsProvider as Bm25Stats, Bm25Weight, QueryParser};
@@ -67,7 +67,7 @@ mod cases {
         assert_eq!(replaced.terms, replaced.postings);
         assert!(search(&engine, "alpha").is_empty());
         assert_eq!(2, search(&engine, "gamma").len());
-        engine.persist(PersistMode::SyncAll).unwrap();
+        engine.persist(Durability::SyncAll).unwrap();
         drop(engine);
 
         let reopened = open_engine(root.path(), PostingLayout::Simple);

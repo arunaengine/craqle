@@ -10,8 +10,10 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use commonstorage::{
+        Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions,
+    };
     use craqle::*;
-    use fjall::{Database, Keyspace, KeyspaceCreateOptions, PersistMode};
 
     use crate::support::{env_usize, public_policy, writer_auth};
 
@@ -34,7 +36,7 @@ mod tests {
             path: &root.path().join("low-level-syncall"),
             samples,
             subwrites,
-            subwrite_persist: PersistMode::SyncAll,
+            subwrite_persist: Durability::SyncAll,
             central_persist: None,
         });
         probe_fjall(LowProbe {
@@ -42,7 +44,7 @@ mod tests {
             path: &root.path().join("low-level-buffer-no-persist"),
             samples,
             subwrites,
-            subwrite_persist: PersistMode::Buffer,
+            subwrite_persist: Durability::Buffer,
             central_persist: None,
         });
         probe_fjall(LowProbe {
@@ -50,8 +52,8 @@ mod tests {
             path: &root.path().join("low-level-buffer-syncdata"),
             samples,
             subwrites,
-            subwrite_persist: PersistMode::Buffer,
-            central_persist: Some(PersistMode::SyncData),
+            subwrite_persist: Durability::Buffer,
+            central_persist: Some(Durability::SyncData),
         });
     }
 
@@ -99,8 +101,8 @@ mod tests {
         path: &'a Path,
         samples: usize,
         subwrites: usize,
-        subwrite_persist: PersistMode,
-        central_persist: Option<PersistMode>,
+        subwrite_persist: Durability,
+        central_persist: Option<Durability>,
     }
 
     fn probe_fjall(req: LowProbe<'_>) {
@@ -112,11 +114,10 @@ mod tests {
             subwrite_persist,
             central_persist,
         } = req;
-        let db = Database::builder(path).open().unwrap();
-        let graphs = db
-            .keyspace("graphs", KeyspaceCreateOptions::default)
-            .unwrap();
-        let log = db.keyspace("log", KeyspaceCreateOptions::default).unwrap();
+        let options = OpenOptions::new().transactions(false);
+        let db = Database::open(DatabaseKind::default(), path, options).unwrap();
+        let graphs = db.keyspace("graphs", KeyspaceOptions::default()).unwrap();
+        let log = db.keyspace("log", KeyspaceOptions::default()).unwrap();
         let mut latencies = Vec::with_capacity(samples);
 
         for sample in 0..samples {
@@ -125,7 +126,7 @@ mod tests {
                 commit_metadata_subwrite(&db, &graphs, &log, sample, subwrite, subwrite_persist);
             }
             if let Some(mode) = central_persist {
-                db.persist(mode).unwrap();
+                db.sync(mode).unwrap();
             }
             latencies.push(start.elapsed());
         }
@@ -143,9 +144,9 @@ mod tests {
         log: &Keyspace,
         sample: usize,
         subwrite: usize,
-        persist_mode: PersistMode,
+        persist_mode: Durability,
     ) {
-        let mut batch = db.batch().durability(Some(persist_mode));
+        let mut batch = db.batch().durability(persist_mode);
         let sequence = ((sample as u64) << 32) | subwrite as u64;
         batch.insert(
             graphs,
