@@ -10008,7 +10008,9 @@ impl GraphStore {
             oversized: None,
         };
         let range = resume_range(&[SEARCH_ORDER_PREFIX], after.as_ref().map(|key| &key[..]));
-        for guard in self.search_queue.range(range) {
+        // A concurrent delete removes a queue row and its graph rows together.
+        let snapshot = self.db.snapshot();
+        for guard in snapshot.range(&self.search_queue, range) {
             let (key, identity) = guard.into_inner()?;
             let cursor = decode_search_order(key.as_ref())?;
             if scan.max_token.is_some_and(|bound| cursor.token > bound) {
@@ -10023,18 +10025,17 @@ impl GraphStore {
                 page.next = Some(cursor);
                 continue;
             }
-            let current = self
-                .graphs
-                .get(identity.as_ref())?
+            let current = snapshot
+                .get(&self.graphs, identity.as_ref())?
                 .ok_or(StoreError::InvalidSearchState("queue-order-orphan"))?;
             let tokens = decode_dirty_tokens(current.as_ref(), "fts queue tokens")?;
             if tokens.oldest != cursor.token {
                 return Err(StoreError::InvalidSearchState("queue-order-token-mismatch"));
             }
-            let graph_bytes =
-                self.terms
-                    .size_of(cursor.graph.to_be_bytes())?
-                    .ok_or(StoreError::TermNotFound(cursor.graph.0))? as usize;
+            let graph_bytes = snapshot
+                .size_of(&self.terms, cursor.graph.to_be_bytes())?
+                .ok_or(StoreError::TermNotFound(cursor.graph.0))?
+                as usize;
             let encoded = key
                 .len()
                 .saturating_add(identity.len())
@@ -15942,6 +15943,38 @@ mod tests {
         let drained = store.scan_fts_subjects(&bound).unwrap();
 
         assert!(drained.entries.iter().any(|entry| entry.subject == subject));
+    }
+
+    /// A page reads queue rows and their graph rows from one state while deletes commit.
+    #[cfg(feature = "search")]
+    #[test]
+    fn queue_page_consistent() {
+        let store = GraphStore::from_database(Database::memory()).unwrap();
+        let graphs: [TermId; 64] = std::array::from_fn(|index| {
+            let name = format!("urn:test:queue-page:{index}");
+            store.resolve_term(&named(&name)).unwrap()
+        });
+        let scan = QueueScan {
+            max_token: None,
+            after: None,
+            row_limit: 100,
+            byte_limit: 1_048_576,
+        };
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..200 {
+                    let mut batch = store.new_batch();
+                    for graph in graphs {
+                        store.enqueue_fts_reindex(&mut batch, graph).unwrap();
+                    }
+                    store.commit(batch).unwrap();
+                    store.clear_fts_queue().unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                store.scan_fts_reindexes(&scan).unwrap();
+            }
+        });
     }
 
     #[test]
