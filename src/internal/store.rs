@@ -1066,13 +1066,6 @@ struct RetentionState {
     batch_floor: Option<Vec<u8>>,
 }
 
-/// One commit's view of retention: the committed state and what the batch writes.
-struct RetentionTrim<'a> {
-    state: &'a RetentionState,
-    pending: &'a [MutationReceipt],
-    mappings: &'a [(Vec<u8>, u64)],
-}
-
 /// Lowers a floor to an order key a commit inserts below it.
 fn lower_floor(floor: &mut Option<Vec<u8>>, key: &[u8]) {
     if floor.as_deref().is_some_and(|current| key < current) {
@@ -1086,7 +1079,7 @@ pub struct WriteBatch {
     pending_quad_states: HashMap<QuadKey, Option<Vec<Dot>>>,
     pending_terms: HashMap<TermId, String>,
     publish: PendingPublish,
-    /// Queue keys staged and tokenized under the queue lock at commit.
+    /// Search work of the change, which gets its tokens when the index worker settles it.
     pending_fts: PendingFts,
     pending_receipts: Vec<MutationReceipt>,
     receipt_trim: ReceiptTrim,
@@ -1119,6 +1112,22 @@ impl WriteBatch {
     {
         self.inner.remove(keyspace, key);
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    /// How durable the commit is before it returns; [`Durability::Buffer`] unless set.
+    pub(crate) fn durability(mut self, durability: Durability) -> Self {
+        self.inner = self.inner.durability(durability);
+        self
+    }
+}
+
+fn decode_row<T: serde::de::DeserializeOwned>(row: Option<ByteView>) -> Result<Option<T>> {
+    Ok(row
+        .map(|row| postcard::from_bytes(row.as_ref()))
+        .transpose()?)
 }
 
 /// Bounded cache state published after a durable graph commit.
@@ -1128,6 +1137,8 @@ struct IndexState {
     object_order: ObjectOrderCache,
     planner_distinct: BoundedCache<PlannerCacheKey, PlannerEstimate>,
     epochs: [u64; INDEX_EPOCH_SHARDS],
+    /// Graphs with a commit under way, whose rows are neither read from a cache nor kept in one.
+    changing: HashMap<TermId, usize>,
 }
 
 impl IndexState {
@@ -1137,6 +1148,7 @@ impl IndexState {
             object_order: ObjectOrderCache::with_budget(budget),
             planner_distinct: BoundedCache::new(PLANNER_CACHE_CAP, budget.planner),
             epochs: [0; INDEX_EPOCH_SHARDS],
+            changing: HashMap::new(),
         }
     }
 }
@@ -1253,21 +1265,51 @@ struct OrderEntry {
     objects: ObjectOrderValues,
 }
 
+/// Keeps readers of some graphs away from the caches while a commit of them is under way. When
+/// it ends, whatever its outcome, cached rows of these graphs are out of reach.
+struct ChangingGraphs<'a> {
+    store: &'a GraphStore,
+    graphs: &'a [TermId],
+}
+
+impl<'a> ChangingGraphs<'a> {
+    fn begin(store: &'a GraphStore, graphs: &'a [TermId]) -> Self {
+        let mut indexes = store.indexes_write();
+        for graph in graphs {
+            *indexes.changing.entry(*graph).or_default() += 1;
+        }
+        Self { store, graphs }
+    }
+}
+
+impl Drop for ChangingGraphs<'_> {
+    fn drop(&mut self) {
+        let mut indexes = self.store.indexes_write();
+        indexes.change_graphs(self.graphs);
+        for graph in self.graphs {
+            if let Some(count) = indexes.changing.get_mut(graph) {
+                *count -= 1;
+                if *count == 0 {
+                    indexes.changing.remove(graph);
+                }
+            }
+        }
+    }
+}
+
 impl IndexState {
     fn graph_epoch(&self, graph: TermId) -> u64 {
         self.epochs[(graph.0 as usize) % INDEX_EPOCH_SHARDS]
     }
 
+    /// Whether rows read under `epoch` are still those of the graph.
+    fn keeps(&self, graph: TermId, epoch: u64) -> bool {
+        self.graph_epoch(graph) == epoch && !self.changing.contains_key(&graph)
+    }
+
     /// Bumps changed graph shards so older cache entries become unreachable.
-    fn publish(&mut self, publish: &PendingPublish) {
-        let mut changed_graphs = HashSet::new();
-        for mutation in &publish.quad_mutations {
-            let quad = match mutation {
-                QuadMutation::Insert(quad) | QuadMutation::Remove(quad) => *quad,
-            };
-            changed_graphs.insert(quad.graph);
-        }
-        for graph in changed_graphs {
+    fn change_graphs<'a>(&mut self, graphs: impl IntoIterator<Item = &'a TermId>) {
+        for graph in graphs {
             let epoch = &mut self.epochs[(graph.0 as usize) % INDEX_EPOCH_SHARDS];
             *epoch = epoch.wrapping_add(1);
         }
@@ -1279,13 +1321,17 @@ impl IndexState {
 #[derive(Default)]
 struct PendingPublish {
     quad_mutations: Vec<QuadMutation>,
-    /// Clock writes keep clock-only batches on the post-commit publication path.
-    clocks: HashMap<TermId, Option<VectorClock>>,
+    /// Graphs whose clock the change writes or removes.
+    clocks: HashSet<TermId>,
 }
 
 impl PendingPublish {
-    fn is_empty(&self) -> bool {
-        self.quad_mutations.is_empty() && self.clocks.is_empty()
+    fn graphs(&self) -> Vec<TermId> {
+        let changed = self.quad_mutations.iter().map(|mutation| match mutation {
+            QuadMutation::Insert(quad) | QuadMutation::Remove(quad) => quad.graph,
+        });
+        let graphs: BTreeSet<TermId> = changed.chain(self.clocks.iter().copied()).collect();
+        graphs.into_iter().collect()
     }
 }
 
@@ -1358,7 +1404,7 @@ pub struct GraphStore {
     /// Commits share this guard; rebuilds exclude them before owning the qv gate.
     projection_lock: RwLock<()>,
     qv_maintenance: Mutex<()>,
-    /// Serializes QV counters; contenders persist debt that closes admission.
+    /// Held by whoever writes query-index rows. Commits only queue what they owe.
     qv_gate: QvCommitGate,
     qv_commit_wait: Duration,
     follower: Follower,
@@ -6426,10 +6472,12 @@ impl GraphStore {
     fn stage_index_update(
         &self,
         batch: &mut commonstorage::WriteBatch,
-        publish: &PendingPublish,
+        transitions: Vec<NetQuadTransition>,
     ) -> Result<()> {
+        if transitions.is_empty() {
+            return Ok(());
+        }
         let snapshot = self.db.snapshot();
-        let transitions = coalesced_transitions(&publish.quad_mutations);
         let build_active = self.query_build(&snapshot)?.is_some();
         match self.snapshot_index_header(&snapshot)? {
             IndexHeaderRead::Absent | IndexHeaderRead::Legacy(_) => {}
@@ -6542,120 +6590,6 @@ impl GraphStore {
         build.delta_bytes = next_bytes;
         batch.insert(&self.qv2_meta, query_delta_key(delta_id), encoded);
         batch.insert(&self.qv2_meta, QV_BUILD_KEY, postcard::to_allocvec(&build)?);
-        Ok(())
-    }
-
-    /// Stages durable debt that keeps uncovered source rows out of QV admission.
-    fn stage_projection_debt(&self, batch: &mut commonstorage::WriteBatch) -> u64 {
-        let debt = self.qv_debt_next.fetch_add(1, Ordering::AcqRel);
-        batch.insert(&self.qv2_meta, projection_debt_key(debt), [0u8; 0]);
-        debt
-    }
-
-    /// Covers one source-only commit and clears its projection debt in a single
-    /// batch. Any failure commits nothing, so the debt keeps admission closed.
-    fn repair_projection_debt(&self, publish: &PendingPublish, debt: u64) -> Result<()> {
-        let owner = self
-            .qv_gate
-            .acquire_timeout(self.qv_commit_wait)
-            .ok_or(StoreError::QueryIndexBusy)?;
-        let mut batch = self.buffered_batch();
-        self.stage_index_update(&mut batch, publish)?;
-        batch.remove(&self.qv2_meta, projection_debt_key(debt));
-        let result = self.commit_fjall_batch(batch);
-        owner.finish();
-        result
-    }
-
-    /// Retires a delta that can no longer be replayed and closes QV admission.
-    fn fail_projection_debt(&self, debt: u64, reason: &'static str) -> Result<()> {
-        let snapshot = self.db.snapshot();
-        let previous = match self.snapshot_index_header(&snapshot)? {
-            IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
-            IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
-        };
-        let mut batch = self.buffered_batch();
-        batch.remove(&self.qv2_meta, projection_debt_key(debt));
-        self.stage_index_failure(&mut batch, previous.as_ref(), reason);
-        self.commit_fjall_batch(batch)
-    }
-
-    /// True when this snapshot records source rows whose query-view maintenance
-    /// has not been committed. One seek; the prefix is empty in steady state.
-    fn projection_debt_present(&self, snapshot: &Snapshot) -> Result<bool> {
-        match snapshot.prefix(&self.qv2_meta, [QV_DEBT_TAG]).next() {
-            Some(guard) => {
-                let _ = guard.into_inner()?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Converts unrecoverable projection debt into a rebuild-required failure.
-    fn fail_unrepaired_debt(&self, snapshot: &Snapshot) -> Result<bool> {
-        let mut debts = Vec::new();
-        for guard in snapshot.prefix(&self.qv2_meta, [QV_DEBT_TAG]) {
-            let (key, _) = guard.into_inner()?;
-            debts.push(key);
-        }
-        if debts.is_empty() {
-            return Ok(false);
-        }
-        let previous = match self.snapshot_index_header(snapshot)? {
-            IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
-            IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
-        };
-        let mut batch = self.buffered_batch();
-        for debt in debts {
-            batch.remove(&self.qv2_meta, debt);
-        }
-        self.stage_index_failure(&mut batch, previous.as_ref(), "projection-debt-unrepaired");
-        self.commit_fjall_batch(batch)?;
-        Ok(true)
-    }
-
-    /// Commits source with QV rows or durable debt, then publishes cache state.
-    fn commit_with_index(&self, mut commit: DurableCommit, publish: &PendingPublish) -> Result<()> {
-        let _projection = self
-            .projection_lock
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut owner = self.qv_gate.try_acquire();
-        if owner.is_none() && self.query_build(&self.db.snapshot())?.is_some() {
-            owner = self.qv_gate.acquire_timeout(self.qv_commit_wait);
-            if owner.is_none() {
-                return Err(StoreError::QueryIndexBusy);
-            }
-        }
-        let debt = match &owner {
-            Some(_) => {
-                self.stage_index_update(&mut commit.batch, publish)?;
-                None
-            }
-            None => Some(self.stage_projection_debt(&mut commit.batch)),
-        };
-        let committed = self.commit_durable(commit);
-        let published = if committed.is_ok() {
-            #[cfg(test)]
-            self.stall_after_commit();
-            self.indexes_write().publish(publish);
-            true
-        } else {
-            false
-        };
-        drop(owner);
-        committed?;
-        debug_assert!(published, "successful durable commit publishes cache state");
-        if let Some(debt) = debt
-            && let Err(error) = self.repair_projection_debt(publish, debt)
-        {
-            tracing::warn!(
-                error = %error,
-                "query-view catch-up failed after a durable source commit"
-            );
-            let _ = self.fail_projection_debt(debt, "concurrent-catch-up-failed");
-        }
         Ok(())
     }
 
@@ -7626,7 +7560,12 @@ impl GraphStore {
         let generation = {
             let mut indexes = self.indexes_write();
             let generation = indexes.graph_epoch(graph);
-            if let Some(cached) = indexes.object_order.get(&key, generation) {
+            let settled = !indexes.changing.contains_key(&graph);
+            if let Some(cached) = indexes
+                .object_order
+                .get(&key, generation)
+                .filter(|_| settled)
+            {
                 return Ok(cached);
             }
             generation
@@ -7651,7 +7590,7 @@ impl GraphStore {
                 .collect::<Vec<_>>(),
         );
         let mut indexes = self.indexes_write();
-        if indexes.graph_epoch(graph) == generation {
+        if indexes.keeps(graph, generation) {
             indexes.object_order.install(
                 OrderEntry {
                     key,
@@ -7780,7 +7719,6 @@ impl GraphStore {
             receipt_writes: AtomicU64::new(0),
             #[cfg(test)]
             receipt_persists: AtomicU64::new(0),
-            projection_lock: RwLock::new(()),
             qv_maintenance: Mutex::new(()),
             qv_gate: QvCommitGate::new(),
             qv_commit_wait: QV_COMMIT_WAIT,
@@ -8065,8 +8003,7 @@ impl GraphStore {
         *self.retention_guard() = RetentionState {
             receipts: live,
             batches,
-            receipt_floor: None,
-            batch_floor: None,
+            ..RetentionState::default()
         };
         Ok(())
     }
@@ -8830,7 +8767,7 @@ impl GraphStore {
         // The clock and the diagnostics record live under their own keys: a
         // recreated graph must start fresh, not inherit the deleted one's.
         batch.remove(&self.graphs, graph_clock_key(graph_id));
-        batch.publish.clocks.insert(graph_id, None);
+        batch.publish.clocks.insert(graph_id);
         batch.remove(&self.graphs, graph_diagnostics_key(graph_id));
         #[cfg(feature = "shacl-core")]
         batch.remove(&self.graphs, shacl_pending_key(graph_id));
@@ -9937,10 +9874,7 @@ impl GraphStore {
             graph_clock_key(update.graph_id),
             postcard::to_allocvec(update.clock)?,
         );
-        batch
-            .publish
-            .clocks
-            .insert(update.graph_id, Some(update.clock.clone()));
+        batch.publish.clocks.insert(update.graph_id);
         Ok(())
     }
 
@@ -12309,6 +12243,21 @@ impl GraphStore {
         batch: &mut commonstorage::WriteBatch,
         key: FtsQueueKey,
     ) -> Result<u64> {
+        let stored = self
+            .graphs
+            .get(key.bytes())?
+            .map(|tokens| decode_dirty_tokens(tokens.as_ref(), "fts queue tokens"))
+            .transpose()?;
+        self.stage_fts_tokens(batch, (key, stored))
+    }
+
+    /// Queues an entry whose stored tokens the caller knows.
+    fn stage_fts_tokens(
+        &self,
+        batch: &mut commonstorage::WriteBatch,
+        entry: (FtsQueueKey, Option<DirtyTokens>),
+    ) -> Result<u64> {
+        let (key, stored) = entry;
         let token = self
             .dirty_counter
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
@@ -12316,9 +12265,8 @@ impl GraphStore {
             })
             .map_err(|_| StoreError::InvalidSearchState("search-token-exhausted"))?;
         let bytes = key.bytes();
-        let tokens = match self.graphs.get(&bytes)? {
-            Some(current) => {
-                let stored = decode_dirty_tokens(current.as_ref(), "fts queue tokens")?;
+        let tokens = match stored {
+            Some(stored) => {
                 batch.remove(
                     &self.search_queue,
                     search_order_key(key.cursor(stored.oldest)),
@@ -12366,80 +12314,49 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Publish a batch together with the queue entries it owes.
-    fn commit_durable(&self, commit: DurableCommit) -> Result<()> {
-        let DurableCommit {
-            mut batch,
-            pending_fts,
-            mut pending_receipts,
-            receipt_trim,
-        } = commit;
-        let _queue = self.fts_queue_guard();
-        let mut search_token = None;
-        for key in pending_fts.order {
-            if let FtsQueueKey::Delete(graph) = key {
-                self.stage_delete_queue(&mut batch, graph)?;
-            }
-            let token = self.stage_fts_entry(&mut batch, key)?;
-            search_token = Some(search_token.map_or(token, |current: u64| current.max(token)));
+    /// Commits a change, then tells the memory of the store and the index worker about it.
+    pub fn commit(&self, mut batch: WriteBatch) -> Result<()> {
+        #[cfg(test)]
+        if self.take_commit_failure() {
+            return Err(StoreError::Database(
+                std::io::Error::other("injected commit failure").into(),
+            ));
         }
-        if let Some(search_token) = search_token {
-            for receipt in &mut pending_receipts {
-                receipt.search_token = Some(search_token);
-                batch.insert(
-                    &self.receipts,
-                    receipt.id.0,
-                    postcard::to_allocvec(receipt)?,
-                );
+        let change = self.complete_change(&mut batch);
+        let changing = ChangingGraphs::begin(self, &change.graphs);
+        if let Err(error) = batch.inner.commit() {
+            // Rows of an unknown outcome may be there, so scans go on looking at their numbers.
+            if error.is_unapplied() {
+                self.follower.close_rows(&change.queued);
             }
-            batch.insert(
-                &self.search_meta,
-                SEARCH_HEAD_KEY,
-                search_token.to_be_bytes(),
-            );
+            return Err(error.into());
         }
-        let mut retention = (!pending_receipts.is_empty() || !receipt_trim.mappings.is_empty())
-            .then(|| self.retention_guard());
-        let settled = match &retention {
-            Some(state) => Some(self.stage_retention(
-                &mut batch,
-                RetentionTrim {
-                    state,
-                    pending: &pending_receipts,
-                    mappings: &receipt_trim.mappings,
-                },
-            )?),
-            None => None,
-        };
-        let result = self.commit_fjall_batch(batch);
-        if result.is_ok() {
-            if let (Some(state), Some(settled)) = (retention.as_mut(), settled) {
-                **state = settled;
-            }
-            if let Some(token) = search_token {
-                self.dirty_committed.fetch_max(token, Ordering::SeqCst);
-            }
+        #[cfg(test)]
+        if !change.graphs.is_empty() {
+            self.stall_after_commit();
         }
-        result
+        drop(changing);
+        self.publish_change(change);
+        Ok(())
     }
 
-    pub fn commit(&self, batch: WriteBatch) -> Result<()> {
-        let WriteBatch {
-            inner,
-            pending_quad_states: _,
-            pending_terms: _,
-            publish,
-            pending_fts,
-            pending_receipts,
-            receipt_trim,
-        } = batch;
-        let commit = DurableCommit {
-            batch: inner,
-            pending_fts,
-            pending_receipts,
-            receipt_trim,
-        };
-        self.apply_commit(commit, publish)
+    /// Adds the rows that a change owes the index and returns what to publish once it is
+    /// committed.
+    fn complete_change(&self, batch: &mut WriteBatch) -> CommittedChange {
+        let queued = self.stage_index_queue(batch);
+        CommittedChange {
+            graphs: batch.publish.graphs(),
+            added: std::mem::take(&mut batch.added),
+            queued,
+        }
+    }
+
+    /// Tells receipt counts and the index about a commit, in any order of commits.
+    fn publish_change(&self, change: CommittedChange) {
+        self.count_receipts(change.added);
+        if !change.queued.is_empty() {
+            self.follow_commit(&change.queued);
+        }
     }
 
     /// Copy a subject's live `(predicate, object)` ids from the bounded cache
@@ -12450,37 +12367,45 @@ impl GraphStore {
         excluded: Option<TermId>,
     ) -> Result<Vec<(TermId, TermId)>> {
         let (graph, subject) = key;
-        let generation = self.indexes_read().graph_epoch(graph);
+        let (generation, settled) = {
+            let indexes = self.indexes_read();
+            (
+                indexes.graph_epoch(graph),
+                !indexes.changing.contains_key(&graph),
+            )
+        };
         let cache_key = (graph, subject, generation);
-        let entries =
-            if let Some(entries) = self.indexes_write().quad_subjects.get_cloned(&cache_key) {
-                entries
-            } else {
-                let mut prefix = [0u8; 32];
-                prefix[..16].copy_from_slice(&graph.to_be_bytes());
-                prefix[16..].copy_from_slice(&subject.to_be_bytes());
-                let mut entries = Vec::new();
-                for guard in self.quads.prefix(prefix) {
-                    let (quad_key, value) = guard.into_inner()?;
-                    if dots_empty(value.as_ref()) {
-                        continue;
-                    }
-                    let quad = Self::decode_quad_key(quad_key.as_ref())?;
-                    entries.push((quad.predicate, quad.object));
+        let cached = settled
+            .then(|| self.indexes_write().quad_subjects.get_cloned(&cache_key))
+            .flatten();
+        let entries = if let Some(entries) = cached {
+            entries
+        } else {
+            let mut prefix = [0u8; 32];
+            prefix[..16].copy_from_slice(&graph.to_be_bytes());
+            prefix[16..].copy_from_slice(&subject.to_be_bytes());
+            let mut entries = Vec::new();
+            for guard in self.quads.prefix(prefix) {
+                let (quad_key, value) = guard.into_inner()?;
+                if dots_empty(value.as_ref()) {
+                    continue;
                 }
-                let entries = Arc::new(entries);
-                let mut indexes = self.indexes_write();
-                if indexes.graph_epoch(graph) == generation {
-                    indexes.quad_subjects.insert(
-                        cache_key,
-                        Arc::clone(&entries),
-                        entries
-                            .len()
-                            .saturating_mul(2 * std::mem::size_of::<TermId>()),
-                    );
-                }
-                entries
-            };
+                let quad = Self::decode_quad_key(quad_key.as_ref())?;
+                entries.push((quad.predicate, quad.object));
+            }
+            let entries = Arc::new(entries);
+            let mut indexes = self.indexes_write();
+            if indexes.keeps(graph, generation) {
+                indexes.quad_subjects.insert(
+                    cache_key,
+                    Arc::clone(&entries),
+                    entries
+                        .len()
+                        .saturating_mul(2 * std::mem::size_of::<TermId>()),
+                );
+            }
+            entries
+        };
         Ok(entries
             .iter()
             .copied()
