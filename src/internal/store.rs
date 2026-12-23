@@ -54,6 +54,8 @@ use commonstorage::{
     LevelShape, OpenOptions,
 };
 
+#[path = "changes.rs"]
+mod changes;
 #[path = "index_queue.rs"]
 mod index_queue;
 #[path = "reading.rs"]
@@ -61,12 +63,20 @@ mod reading;
 #[path = "turns.rs"]
 mod turns;
 
+#[cfg(feature = "shacl-core")]
+pub(crate) use changes::RuleWork;
+use changes::{Doubt, Lent};
+pub(crate) use changes::{GraphChange, Published};
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
+use reading::Role;
 pub(crate) use reading::{Keyspace, Snapshot};
 use turns::{GraphTurn, GraphTurns};
 #[cfg(feature = "shacl-core")]
-use turns::{RulesTurn, RulesTurns};
+use {
+    changes::RulesHold,
+    turns::{RulesTurn, RulesTurns},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -133,6 +143,10 @@ pub enum StoreError {
     CursorCompareFailed,
     #[error("another change holds the graph for too long; nothing was applied")]
     GraphBusy,
+    #[error("the graph was not named when the change began")]
+    GraphNotNamed,
+    #[error("a view of the change was kept; its transaction cannot be committed")]
+    ViewKept,
     #[error("a store with the keyspace prefix `{0}` is open on this database already")]
     AlreadyOpen(String),
 }
@@ -148,7 +162,9 @@ impl StoreError {
             | Self::AlreadyOpen(_)
             | Self::GraphBusy
             | Self::ReceiptConflict => CraqleErrorKind::Conflict,
-            Self::GraphNotFound(_) | Self::LimitExceeded { .. } => CraqleErrorKind::InvalidInput,
+            Self::GraphNotFound(_) | Self::GraphNotNamed | Self::LimitExceeded { .. } => {
+                CraqleErrorKind::InvalidInput
+            }
             Self::IndexVerificationFailed(_)
             | Self::InvalidIndexEncoding { .. }
             | Self::QueryIndexUnavailable(_)
@@ -160,7 +176,9 @@ impl StoreError {
             Self::UnsupportedAuthoritativeFormat { .. }
             | Self::UnsupportedSearchFormat { .. }
             | Self::UnsupportedIndexFormat { .. } => CraqleErrorKind::Unsupported,
-            Self::Database(_) | Self::Postcard(_) | Self::Memory(_) => CraqleErrorKind::Storage,
+            Self::Database(_) | Self::Postcard(_) | Self::Memory(_) | Self::ViewKept => {
+                CraqleErrorKind::Storage
+            }
         }
     }
 
@@ -1112,8 +1130,8 @@ struct ManifestChange<'a> {
     active: Option<GenerationId>,
 }
 
-/// Committed receipt counts and trim floors. Commits add to them once they are visible, and
-/// trims, which run alone, count again from time to time.
+/// Committed receipt counts and trim floors. Trims, which run alone, add what commits have
+/// counted since the last one, and count again from time to time.
 #[derive(Default)]
 struct RetentionState {
     receipts: usize,
@@ -1132,8 +1150,11 @@ fn lower_floor(floor: &mut Option<Vec<u8>>, key: &[u8]) {
     }
 }
 
+/// Rows and effects of one change, which nobody sees before its commit.
 pub struct WriteBatch {
-    inner: commonstorage::WriteBatch,
+    /// Keys with their new values, or `None` where the row is removed.
+    rows: Vec<(Keyspace, ByteView, Option<ByteView>)>,
+    durability: Durability,
     /// Batch-local dot states; `None` means the quad was written dead.
     pending_quad_states: HashMap<QuadKey, Option<Vec<Dot>>>,
     pending_terms: HashMap<TermId, String>,
@@ -1144,7 +1165,7 @@ pub struct WriteBatch {
     added: ReceiptsAdded,
 }
 
-/// Receipt rows that a change adds, counted for retention once it is committed.
+/// Receipt rows that changes add, counted for retention once they are committed.
 #[derive(Default)]
 struct ReceiptsAdded {
     receipts: usize,
@@ -1153,17 +1174,31 @@ struct ReceiptsAdded {
     lowest_batch: Option<Vec<u8>>,
 }
 
-/// What a committed change still has to tell the memory of the store.
-struct CommittedChange {
-    graphs: Vec<TermId>,
-    added: ReceiptsAdded,
-    queued: index_queue::QueuedRows,
+impl ReceiptsAdded {
+    fn holds_any(&self) -> bool {
+        self.receipts > 0 || self.batches > 0 || self.lowest_receipt.is_some()
+    }
+
+    fn join(&mut self, later: Self) {
+        self.receipts += later.receipts;
+        self.batches += later.batches;
+        for (own, later) in [
+            (&mut self.lowest_receipt, later.lowest_receipt),
+            (&mut self.lowest_batch, later.lowest_batch),
+        ] {
+            *own = match (own.take(), later) {
+                (Some(own), Some(later)) => Some(own.min(later)),
+                (own, later) => own.or(later),
+            };
+        }
+    }
 }
 
 impl WriteBatch {
-    fn new(inner: commonstorage::WriteBatch) -> Self {
+    fn new() -> Self {
         Self {
-            inner,
+            rows: Vec::new(),
+            durability: Durability::Buffer,
             pending_quad_states: HashMap::new(),
             pending_terms: HashMap::new(),
             publish: PendingPublish::default(),
@@ -1178,24 +1213,24 @@ impl WriteBatch {
         K: Into<ByteView>,
         V: Into<ByteView>,
     {
-        self.inner.insert(keyspace, key, value);
+        self.rows
+            .push((keyspace.clone(), key.into(), Some(value.into())));
     }
 
     pub fn remove<K>(&mut self, keyspace: &Keyspace, key: K)
     where
         K: Into<ByteView>,
     {
-        self.inner.remove(keyspace, key);
+        self.rows.push((keyspace.clone(), key.into(), None));
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.rows.is_empty()
     }
 
     /// How durable the commit is before it returns; [`Durability::Buffer`] unless set.
-    pub(crate) fn durability(mut self, durability: Durability) -> Self {
-        self.inner = self.inner.durability(durability);
-        self
+    pub(crate) fn durability(self, durability: Durability) -> Self {
+        Self { durability, ..self }
     }
 }
 
@@ -1340,38 +1375,6 @@ struct OrderEntry {
     objects: ObjectOrderValues,
 }
 
-/// Keeps readers of some graphs away from the caches while a commit of them is under way. When
-/// it ends, whatever its outcome, cached rows of these graphs are out of reach.
-struct ChangingGraphs<'a> {
-    store: &'a GraphStore,
-    graphs: &'a [TermId],
-}
-
-impl<'a> ChangingGraphs<'a> {
-    fn begin(store: &'a GraphStore, graphs: &'a [TermId]) -> Self {
-        let mut indexes = store.indexes_write();
-        for graph in graphs {
-            *indexes.changing.entry(*graph).or_default() += 1;
-        }
-        Self { store, graphs }
-    }
-}
-
-impl Drop for ChangingGraphs<'_> {
-    fn drop(&mut self) {
-        let mut indexes = self.store.indexes_write();
-        indexes.change_graphs(self.graphs);
-        for graph in self.graphs {
-            if let Some(count) = indexes.changing.get_mut(graph) {
-                *count -= 1;
-                if *count == 0 {
-                    indexes.changing.remove(graph);
-                }
-            }
-        }
-    }
-}
-
 impl IndexState {
     fn graph_epoch(&self, graph: TermId) -> u64 {
         self.epochs[(graph.0 as usize) % INDEX_EPOCH_SHARDS]
@@ -1380,6 +1383,26 @@ impl IndexState {
     /// Whether rows read under `epoch` are still those of the graph.
     fn keeps(&self, graph: TermId, epoch: u64) -> bool {
         self.graph_epoch(graph) == epoch && !self.changing.contains_key(&graph)
+    }
+
+    /// Keeps readers of `graphs` away from the caches until [`Self::end_changes`].
+    fn begin_changes(&mut self, graphs: &[TermId]) {
+        for graph in graphs {
+            *self.changing.entry(*graph).or_default() += 1;
+        }
+    }
+
+    /// Ends changes of `graphs` whatever their outcome. Rows cached before are out of reach.
+    fn end_changes(&mut self, graphs: &BTreeSet<TermId>) {
+        self.change_graphs(graphs);
+        for graph in graphs {
+            if let Some(count) = self.changing.get_mut(graph) {
+                *count -= 1;
+                if *count == 0 {
+                    self.changing.remove(graph);
+                }
+            }
+        }
     }
 
     /// Bumps changed graph shards so older cache entries become unreachable.
@@ -1484,6 +1507,29 @@ pub struct GraphStore {
     receipt_order: Keyspace,
     repair_audits: Keyspace,
     repair_backups: Keyspace,
+    /// Set in a view that reads and writes through the transaction of a change.
+    lent: Option<Arc<Lent>>,
+}
+
+impl StoreCore {
+    fn fresh_guard(&self) -> MutexGuard<'_, ReceiptsAdded> {
+        self.fresh_receipts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Counts the receipts of a committed change for the next trim.
+    fn count_receipts(&self, added: ReceiptsAdded) {
+        self.fresh_guard().join(added);
+    }
+
+    fn indexes_read(&self) -> ReadGuard<'_, IndexState> {
+        self.indexes.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn indexes_write(&self) -> WriteGuard<'_, IndexState> {
+        self.indexes.write().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl std::ops::Deref for GraphStore {
@@ -1501,6 +1547,12 @@ pub struct StoreCore {
     #[cfg(feature = "shacl-core")]
     shacl_cache_bytes: usize,
     db: Database,
+    /// Gives an owner a stand-in for the transaction that a view holds. It never has a row.
+    spare: Database,
+    spare_rows: commonstorage::Keyspace,
+    /// Changes that ended without an answer, until the upkeep has settled them.
+    doubts: Mutex<Vec<Doubt>>,
+    next_fence: AtomicU64,
     persist_mode: Durability,
     qv2_gspo: Keyspace,
     qv2_gpos: Keyspace,
@@ -1531,7 +1583,10 @@ pub struct StoreCore {
     write_turns: Arc<GraphTurns>,
     receipt_locks: Vec<Mutex<()>>,
     receipt_next: AtomicU64,
+    /// Held by whoever trims or rewrites receipts, also while that is committed.
     retention: Mutex<RetentionState>,
+    /// What commits added since the last trim looked. Nobody reads or writes the database under it.
+    fresh_receipts: Mutex<ReceiptsAdded>,
     #[cfg(test)]
     receipt_lookups: AtomicU64,
     #[cfg(test)]
@@ -1649,7 +1704,8 @@ pub struct StoreCore {
 // Mutation parameter structs.
 
 /// Serializes one graph's read-write cycle before term shard locks.
-pub(crate) struct GraphCommitGuard(#[allow(dead_code)] GraphTurn);
+/// In a view it is empty, since the change has the turns already.
+pub(crate) struct GraphCommitGuard(#[allow(dead_code)] Option<GraphTurn>);
 
 /// Reentrant on its thread, so an entry point can hold the turn across authorization and commit.
 pub(crate) struct GraphWriteGuard {
@@ -1671,12 +1727,14 @@ impl Drop for GraphWriteGuard {
     }
 }
 
-pub(crate) struct ReceiptGuard<'a>(#[allow(dead_code)] MutexGuard<'a, ()>);
+pub(crate) struct ReceiptGuard<'a>(#[allow(dead_code)] Option<MutexGuard<'a, ()>>);
 
 /// Commits of graphs without rules share the rules. Whoever changes a binding has them alone.
 #[cfg(feature = "shacl-core")]
 pub(crate) struct BindingGuard {
-    turn: RulesTurn,
+    /// Empty in a view, whose change has the turn already.
+    _turn: Option<RulesTurn>,
+    shared: bool,
     hold_started: Instant,
     core: Arc<StoreCore>,
 }
@@ -1684,7 +1742,7 @@ pub(crate) struct BindingGuard {
 #[cfg(feature = "shacl-core")]
 impl BindingGuard {
     pub(crate) fn is_shared(&self) -> bool {
-        !self.turn.is_alone()
+        self.shared
     }
 }
 
@@ -3608,19 +3666,27 @@ impl GraphStore {
 
     /// Id-keyed twin of [`GraphStore::graph_commit_guard`], which takes the same turn.
     pub(crate) fn graph_id_guard(&self, graph_id: TermId) -> Result<GraphCommitGuard> {
+        if let Some(lent) = &self.lent {
+            lent.check_graph(graph_id)?;
+            return Ok(GraphCommitGuard(None));
+        }
         #[cfg(feature = "shacl-core")]
         let wait_started = Instant::now();
         let turn = self.commit_turns.take([graph_id].into())?;
         #[cfg(feature = "shacl-core")]
         self.graph_lock_wait
             .fetch_add(elapsed_ns(wait_started.elapsed()), Ordering::Relaxed);
-        Ok(GraphCommitGuard(turn))
+        Ok(GraphCommitGuard(Some(turn)))
     }
 
     /// Order publication and local apply without coupling independent stores.
     pub(crate) fn graph_write_guard(&self, graph: &GraphId) -> Result<GraphWriteGuard> {
         let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
         let place = (Arc::as_ptr(&self.core).addr(), graph);
+        if let Some(lent) = &self.lent {
+            lent.check_graph(graph)?;
+            return Ok(GraphWriteGuard { turn: None, place });
+        }
         if HELD_WRITE_TURNS.with(|held| held.borrow().contains(&place)) {
             return Ok(GraphWriteGuard { turn: None, place });
         }
@@ -3634,23 +3700,28 @@ impl GraphStore {
 
     /// Hold through receipt staging and source commit for one stable identity.
     pub(crate) fn receipt_guard(&self, id: &MutationId) -> ReceiptGuard<'_> {
+        if self.is_view() {
+            // Its transaction has read the receipt, so another one of the same id is a conflict.
+            return ReceiptGuard(None);
+        }
         let shard = u64::from_be_bytes(id.0[..8].try_into().unwrap()) as usize;
-        ReceiptGuard(
-            self.receipt_locks[shard % self.receipt_locks.len()]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        let lock = &self.receipt_locks[shard % self.receipt_locks.len()];
+        ReceiptGuard(Some(lock.lock().unwrap_or_else(PoisonError::into_inner)))
     }
 
     #[cfg(feature = "shacl-core")]
     pub(crate) fn binding_guard(&self) -> Result<BindingGuard> {
-        self.hold_bindings(RulesTurns::take_alone)
+        if self.lent.as_ref().map(|lent| lent.rules()) == Some(RulesHold::Shared) {
+            // The transaction sees rules that came or went before the change began.
+            return Err(StoreError::GraphBusy);
+        }
+        self.hold_bindings(RulesTurns::take_alone, false)
     }
 
     /// Keeps bindings as they are without holding up commits of graphs that have none.
     #[cfg(feature = "shacl-core")]
     pub(crate) fn binding_read(&self) -> Result<BindingGuard> {
-        self.hold_bindings(RulesTurns::share)
+        self.hold_bindings(RulesTurns::share, true)
     }
 
     /// Guard for a commit of `graph`: shared only if no binding names the graph. This is decided
@@ -3669,13 +3740,18 @@ impl GraphStore {
     fn hold_bindings(
         &self,
         acquire: impl FnOnce(&Arc<RulesTurns>) -> Result<RulesTurn>,
+        shared: bool,
     ) -> Result<BindingGuard> {
         let wait_started = Instant::now();
-        let turn = acquire(&self.rules_turns)?;
+        let turn = match self.is_view() {
+            true => None,
+            false => Some(acquire(&self.rules_turns)?),
+        };
         self.binding_wait_ns
             .fetch_add(elapsed_ns(wait_started.elapsed()), Ordering::Relaxed);
         Ok(BindingGuard {
-            turn,
+            _turn: turn,
+            shared,
             hold_started: Instant::now(),
             core: Arc::clone(&self.core),
         })
@@ -3684,10 +3760,27 @@ impl GraphStore {
     /// Whether a binding uses the graph as its data, its shapes or an import of them.
     #[cfg(feature = "shacl-core")]
     pub(crate) fn graph_has_rules(&self, graph: &GraphId) -> Result<bool> {
+        self.has_rules(hash_term(&EncodedTerm::from_named_node(&graph.0)))
+    }
+
+    /// The turn of the rules for a change of `graphs`, chosen like [`Self::rules_guard`].
+    #[cfg(feature = "shacl-core")]
+    fn take_rules(&self, graphs: &BTreeSet<TermId>) -> Result<RulesTurn> {
+        let shared = self.rules_turns.share()?;
+        for graph in graphs {
+            if self.has_rules(*graph)? {
+                drop(shared);
+                return self.rules_turns.take_alone();
+            }
+        }
+        Ok(shared)
+    }
+
+    #[cfg(feature = "shacl-core")]
+    fn has_rules(&self, graph: TermId) -> Result<bool> {
         if !self.rules_present.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
         Ok(self.graphs.prefix(shacl_binding_prefix(graph)).has_row()?
             || self
                 .graphs
@@ -3770,14 +3863,6 @@ impl GraphStore {
     #[cfg(all(test, feature = "shacl-core"))]
     pub(crate) fn validation_active(&self) -> usize {
         self.validation_active.load(Ordering::SeqCst)
-    }
-
-    fn indexes_read(&self) -> ReadGuard<'_, IndexState> {
-        self.indexes.read().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn indexes_write(&self) -> WriteGuard<'_, IndexState> {
-        self.indexes.write().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn snapshot_index_header(&self, snapshot: &Snapshot) -> Result<IndexHeaderRead> {
@@ -3991,19 +4076,29 @@ impl GraphStore {
         Ok(true)
     }
 
-    /// The state of the last commit.
+    /// The state of the last commit, or in a view what its change sees.
     fn snapshot(&self) -> Snapshot {
-        self.db.snapshot().into()
+        match &self.lent {
+            None => self.db.snapshot().into(),
+            Some(lent) => Snapshot::Within(Arc::clone(lent)),
+        }
     }
 
     /// Captures the durable source/qv authority. Cache publication may follow
     /// it; generation checks keep stale cache entries off this read path.
     pub(crate) fn read_snapshot(&self) -> StoreReadSnapshot {
+        if self.is_view() {
+            return StoreReadSnapshot::from(&self.snapshot());
+        }
+        self.committed_snapshot()
+    }
+
+    fn committed_snapshot(&self) -> StoreReadSnapshot {
         // Rows settled in between stay visible to an older snapshot, so the bound comes first.
         let lowest_row = self.follower.lowest_row();
         StoreReadSnapshot {
             lowest_row,
-            ..StoreReadSnapshot::from(&self.snapshot())
+            ..StoreReadSnapshot::from(&self.db.snapshot().into())
         }
     }
 
@@ -4038,15 +4133,20 @@ impl GraphStore {
     fn view_admission(&self, view: &StoreReadSnapshot) -> Result<QueryIndexAdmission> {
         #[cfg(test)]
         self.index_admission_probes.fetch_add(1, Ordering::Relaxed);
-        if self.view_waits(view)? {
+        let behind = match view.snapshot.is_within() {
+            true => Some("read-within-change"),
+            false if self.view_waits(view)? => Some("source-commit-projection-pending"),
+            false => None,
+        };
+        if let Some(reason) = behind {
             return Ok(QueryIndexAdmission {
                 trusted: false,
                 query_id_generation: None,
                 query_id_limit: None,
-                fallback_reason: Some("source-commit-projection-pending"),
+                fallback_reason: Some(reason),
                 header_reads: 0,
                 counter_reads: 0,
-                debt_reads: 1,
+                debt_reads: u64::from(!view.snapshot.is_within()),
             });
         }
         let mut admission = self.index_admission(&view.snapshot)?;
@@ -5146,6 +5246,13 @@ impl GraphStore {
             return Ok(id);
         }
 
+        if self.is_view() {
+            let mut batch = self.new_batch();
+            batch.insert(&self.terms, key, term.0.as_bytes());
+            batch.pending_terms.insert(id, term.0.clone());
+            self.commit_rows(batch)?;
+            return Ok(id);
+        }
         // Guards first-write-wins interning for this term id's shard.
         let _term_shard = self.term_locks[self.term_lock_index(id)]
             .lock()
@@ -5156,6 +5263,11 @@ impl GraphStore {
             batch.commit()?;
         }
         Ok(id)
+    }
+
+    /// Whether a term is only part of the change of this view and may still come to nothing.
+    fn stages_term(&self, id: TermId) -> bool {
+        self.lent.as_ref().is_some_and(|lent| lent.stages_term(id))
     }
 
     /// Whether the dictionary holds the term. Its rows are never removed, so a term that was
@@ -5175,6 +5287,9 @@ impl GraphStore {
             return Ok(false);
         };
         confirm_stored_term(stored.as_ref(), term)?;
+        if self.stages_term(id) {
+            return Ok(true);
+        }
         let bytes = term.0.len().saturating_add(std::mem::size_of::<TermId>());
         self.term_decode_cache
             .write()
@@ -7253,8 +7368,12 @@ impl GraphStore {
         self.commit(batch)
     }
 
+    /// The id of a graph whose name is known. In a view every name is, so that a change reads
+    /// the rows of its graph also where there are none, and conflicts with whoever adds them.
     fn graph_id_for(&self, graph: &GraphId) -> Result<Option<TermId>> {
-        self.lookup_term(&EncodedTerm::from_named_node(&graph.0))
+        let name = EncodedTerm::from_named_node(&graph.0);
+        let known = self.lookup_term(&name)?;
+        Ok(known.or_else(|| self.is_view().then(|| hash_term(&name))))
     }
 
     fn graph_scan(
@@ -7744,10 +7863,10 @@ impl GraphStore {
         predicate: TermId,
     ) -> Result<Arc<Vec<TermId>>> {
         let key = (graph, subject, predicate);
-        let generation = {
+        let (generation, settled) = {
             let mut indexes = self.indexes_write();
             let generation = indexes.graph_epoch(graph);
-            let settled = !indexes.changing.contains_key(&graph);
+            let settled = !self.is_view() && !indexes.changing.contains_key(&graph);
             if let Some(cached) = indexes
                 .object_order
                 .get(&key, generation)
@@ -7755,7 +7874,7 @@ impl GraphStore {
             {
                 return Ok(cached);
             }
-            generation
+            (generation, settled)
         };
         let object_ids = self
             .subject_entries((graph, subject), None)?
@@ -7777,7 +7896,7 @@ impl GraphStore {
                 .collect::<Vec<_>>(),
         );
         let mut indexes = self.indexes_write();
-        if indexes.keeps(graph, generation) {
+        if settled && indexes.keeps(graph, generation) {
             indexes.object_order.install(
                 OrderEntry {
                     key,
@@ -7812,7 +7931,6 @@ impl GraphStore {
         // Per-keyspace memtables and the journal ceiling jointly bound replay.
         let budget = CacheBudget::from_budget(memory);
         let open = OpenOptions::new()
-            .transactions(false)
             .cache_bytes(budget.database)
             .journal_compression(Compression::Never)
             .journal_bytes(MAX_JOURNALING_BYTES)
@@ -7827,8 +7945,6 @@ impl GraphStore {
 
     /// Opens the store beside the rows of others. The owner of the database chose its settings.
     pub(crate) fn open_shared(shared: SharedRows, memory: MemoryBudget) -> Result<Self> {
-        // A database without transactions cannot find conflicts, and says so here.
-        shared.database.transaction()?.rollback();
         Self::with_memory(shared, memory.reserve()?)
     }
 
@@ -7860,10 +7976,15 @@ impl GraphStore {
             prefix,
             persist_mode,
         } = shared;
-        let open = |name: &str, options| {
+        // A database without transactions cannot find conflicts, and says so here.
+        db.transaction()?.rollback();
+        let spare = Database::memory();
+        let space = |name: &str, options, role| {
             db.keyspace(&format!("{prefix}{name}"), options)
-                .map(Keyspace::new)
+                .map(|rows| Keyspace::new(rows, role))
         };
+        let open = |name: &str, options| space(name, options, Role::Derived);
+        let source = |name: &str, options| space(name, options, Role::Source);
         let point_read_heavy = KeyspaceOptions::default()
             .access(AccessPattern::PresentKeys)
             .buffer_bytes(READ_MEMTABLE_BYTES);
@@ -7877,14 +7998,14 @@ impl GraphStore {
             .buffer_bytes(WRITE_MEMTABLE_BYTES);
         let small_rows = write_heavy.small_rows(true);
 
-        let terms = open("terms", point_read_heavy)?;
-        let quads = open("quads", small_rows)?;
-        let graphs = open("graphs", point_read_heavy)?;
-        let log = open("log", write_heavy)?;
-        let receipts = open("mutation_receipts_v1", point_read_heavy)?;
-        let receipt_order = open("mutation_receipt_order_v1", point_read_heavy)?;
-        let repair_audits = open("repair_audits_v1", point_read_heavy)?;
-        let repair_backups = open("repair_backups_v1", write_heavy)?;
+        let terms = space("terms", point_read_heavy, Role::Dictionary)?;
+        let quads = source("quads", small_rows)?;
+        let graphs = source("graphs", point_read_heavy)?;
+        let log = source("log", write_heavy)?;
+        let receipts = source("mutation_receipts_v1", point_read_heavy)?;
+        let receipt_order = source("mutation_receipt_order_v1", point_read_heavy)?;
+        let repair_audits = source("repair_audits_v1", point_read_heavy)?;
+        let repair_backups = source("repair_backups_v1", write_heavy)?;
         let core = StoreCore {
             _claim: claim,
             _memory_lease: lease,
@@ -7911,6 +8032,10 @@ impl GraphStore {
             search_queue: open("search_queue_v1", write_heavy)?,
             search_meta: open("search_meta_v1", point_read_heavy)?,
             db,
+            spare_rows: spare.keyspace("spare", KeyspaceOptions::default())?,
+            spare,
+            doubts: Mutex::default(),
+            next_fence: AtomicU64::new(0),
             persist_mode,
             term_locks: (0..TERM_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
             commit_turns: Arc::default(),
@@ -7918,6 +8043,7 @@ impl GraphStore {
             receipt_locks: (0..COMMIT_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
             receipt_next: AtomicU64::new(1),
             retention: Mutex::new(RetentionState::default()),
+            fresh_receipts: Mutex::default(),
             #[cfg(test)]
             receipt_lookups: AtomicU64::new(0),
             #[cfg(test)]
@@ -8019,6 +8145,7 @@ impl GraphStore {
             receipt_order,
             repair_audits,
             repair_backups,
+            lent: None,
         };
 
         store.ensure_disk_format()?;
@@ -8451,6 +8578,9 @@ impl GraphStore {
         self.term_cache_misses.fetch_add(1, Ordering::Relaxed);
 
         let term = Arc::new(self.read_term(id)?);
+        if self.stages_term(id) {
+            return Ok(term);
+        }
         let mut cache = self
             .term_decode_cache
             .write()
@@ -9062,19 +9192,38 @@ impl GraphStore {
     }
 
     fn delete_graph_inner(&self, request: DeleteGraph<'_>) -> Result<Option<MutationReceipt>> {
+        let graph = request.graph;
+        let _commit_guard = self.graph_commit_guard(graph)?;
+        #[cfg(feature = "shacl-core")]
+        let _binding_guard = self.rules_guard(graph)?;
+        let _receipt_guard = request
+            .receipt
+            .map(|receipt| self.receipt_guard(&receipt.id));
+        let graph_id = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let deleted = self.in_change(graph_id, |store| store.stage_delete(&request))?;
+        if !self.is_view() {
+            // Their rows are out of reach already, but still take memory.
+            let mut indexes = self.indexes_write();
+            indexes
+                .quad_subjects
+                .remove_where(|(graph, _, _)| *graph == graph_id);
+            indexes.object_order.drop_graph(graph_id);
+        }
+        Ok(deleted)
+    }
+
+    /// Removes a graph in the change of this view.
+    fn stage_delete(&self, request: &DeleteGraph<'_>) -> Result<Option<MutationReceipt>> {
         let DeleteGraph {
             graph,
             tombstone,
             receipt,
-        } = request;
-        let _commit_guard = self.graph_commit_guard(graph)?;
-        #[cfg(feature = "shacl-core")]
-        let _binding_guard = self.rules_guard(graph)?;
+        } = *request;
         let mut batch = self.new_batch();
-        let graph_id = match self.graph_id_for(graph)? {
+        let name = EncodedTerm::from_named_node(&graph.0);
+        let graph_id = match self.lookup_term(&name)? {
             Some(graph_id) => graph_id,
-            None if tombstone.is_some() => self
-                .encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?,
+            None if tombstone.is_some() => self.encode_term_internal(Some(&mut batch), &name)?,
             None => return Ok(None),
         };
         let deleted_policy = self
@@ -9144,7 +9293,6 @@ impl GraphStore {
 
         batch.pending_fts.push(FtsQueueKey::Delete(graph_id));
 
-        let _receipt_guard = receipt.map(|receipt| self.receipt_guard(&receipt.id));
         // A receipt already stored under a reused id is kept; the delete still applies.
         if let Some(receipt) = receipt
             && self.mutation_receipt(&receipt.id)?.is_none()
@@ -9165,14 +9313,6 @@ impl GraphStore {
         }
 
         self.commit(batch)?;
-        drop(_receipt_guard);
-        let mut indexes = self.indexes_write();
-        indexes
-            .quad_subjects
-            .remove_where(|(graph, _, _)| *graph == graph_id);
-        indexes.object_order.drop_graph(graph_id);
-        let epoch = &mut indexes.epochs[(graph_id.0 as usize) % INDEX_EPOCH_SHARDS];
-        *epoch = epoch.wrapping_add(1);
         receipt
             .map(|receipt| {
                 self.mutation_receipt(&receipt.id)?
@@ -9283,13 +9423,13 @@ impl GraphStore {
         graph_id: TermId,
         record: StoredDiagnostics,
     ) -> Result<GraphDiagnostics> {
-        let mut batch = self.buffered_batch();
+        let mut batch = self.new_batch();
         batch.insert(
             &self.graphs,
             graph_diagnostics_key(graph_id),
             postcard::to_allocvec(&record)?,
         );
-        batch.commit()?;
+        self.commit_rows(batch)?;
         Ok(record.diagnostics)
     }
 
@@ -9401,6 +9541,12 @@ impl GraphStore {
         #[cfg(feature = "shacl-core")]
         let _binding_guard = self.rules_guard(graph)?;
         let _receipt_guard = self.receipt_guard(&update.receipt.id);
+        let graph_id = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        self.in_change(graph_id, |store| store.stage_policy(graph, &update))
+    }
+
+    /// Writes a policy with its receipt in the change of this view.
+    fn stage_policy(&self, graph: &GraphId, update: &PolicyReceipt<'_>) -> Result<MutationReceipt> {
         let mut batch = self.new_batch();
         let graph_id =
             self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
@@ -9417,7 +9563,6 @@ impl GraphStore {
             self.stage_receipt(&mut batch, update.receipt)?;
         }
         self.commit(batch)?;
-        drop(_receipt_guard);
         self.mutation_receipt(&update.receipt.id)?
             .ok_or(StoreError::ReceiptConflict)
     }
@@ -11971,18 +12116,16 @@ impl GraphStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Counts the receipts of a committed change and trims once enough of them are too old.
-    fn count_receipts(&self, added: ReceiptsAdded) {
-        if added.receipts == 0 && added.batches == 0 {
-            return;
-        }
+    /// Trims once enough receipts are too old. A failed trim is made up for by the next one.
+    fn trim_due(&self) {
         let mut state = self.retention_guard();
-        state.receipts += added.receipts;
-        state.batches += added.batches;
-        if let Some(lowest) = &added.lowest_receipt {
+        let fresh = std::mem::take(&mut *self.fresh_guard());
+        state.receipts += fresh.receipts;
+        state.batches += fresh.batches;
+        if let Some(lowest) = &fresh.lowest_receipt {
             lower_floor(&mut state.receipt_floor, lowest);
         }
-        if let Some(lowest) = &added.lowest_batch {
+        if let Some(lowest) = &fresh.lowest_batch {
             lower_floor(&mut state.batch_floor, lowest);
         }
         let slack = if self.follower.is_attached() {
@@ -11995,6 +12138,11 @@ impl GraphStore {
         {
             tracing::warn!(%error, "old mutation receipts stay until the next trim");
         }
+    }
+
+    /// Has the next trim count the stored receipts, because a change may be there uncounted.
+    fn count_receipts_again(&self) {
+        self.retention_guard().trimmed = RECEIPT_RETENTION;
     }
 
     /// Removes the oldest receipts past retention in one commit.
@@ -12361,8 +12509,9 @@ impl GraphStore {
     /// Compare-fenced update for post-commit persistence and repair settlement.
     pub(crate) fn update_receipt(&self, receipt: &MutationReceipt) -> Result<MutationReceipt> {
         let _guard = self.receipt_guard(&receipt.id);
-        // Trims run under this lock, so a trimmed receipt is never written back.
-        let mut retention = self.retention_guard();
+        // Trims run under this lock, so a trimmed receipt is never written back. A view needs no
+        // lock, because its transaction has read the receipt.
+        let mut retention = (!self.is_view()).then(|| self.retention_guard());
         let previous = self
             .mutation_receipt(&receipt.id)?
             .ok_or(StoreError::ReceiptConflict)?;
@@ -12383,16 +12532,25 @@ impl GraphStore {
         {
             return Err(StoreError::ReceiptConflict);
         }
-        let mut batch = self.buffered_batch();
-        if receipt_order_key(&previous) != receipt_order_key(&stored) {
+        let mut batch = self.new_batch();
+        let order = receipt_order_key(&stored);
+        if receipt_order_key(&previous) != order {
             batch.remove(&self.receipt_order, receipt_order_key(&previous));
         }
         batch.insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
-        batch.insert(&self.receipt_order, receipt_order_key(&stored), stored.id.0);
+        batch.insert(&self.receipt_order, order, stored.id.0);
         #[cfg(test)]
         self.receipt_writes.fetch_add(1, Ordering::Relaxed);
-        self.commit_fjall_batch(batch)?;
-        lower_floor(&mut retention.receipt_floor, &receipt_order_key(&stored));
+        match &mut retention {
+            Some(retention) => {
+                self.commit(batch)?;
+                lower_floor(&mut retention.receipt_floor, &order);
+            }
+            None => {
+                batch.added.lowest_receipt = Some(order.to_vec());
+                self.commit(batch)?;
+            }
+        }
         Ok(stored)
     }
 
@@ -12422,10 +12580,12 @@ impl GraphStore {
     }
 
     pub fn new_batch(&self) -> WriteBatch {
-        WriteBatch::new(self.buffered_batch())
+        WriteBatch::new()
     }
 
+    /// Rows that upkeep commits by itself. A change must not write past its transaction.
     fn buffered_batch(&self) -> commonstorage::WriteBatch {
+        debug_assert!(!self.is_view(), "a change commits beside its transaction");
         self.db.batch().durability(Durability::Buffer)
     }
 
@@ -12445,9 +12605,7 @@ impl GraphStore {
     fn commit_fjall_batch(&self, batch: commonstorage::WriteBatch) -> Result<()> {
         #[cfg(test)]
         if self.take_commit_failure() {
-            return Err(StoreError::Database(
-                std::io::Error::other("injected commit failure").into(),
-            ));
+            return Err(changes::injected_failure().into());
         }
         batch.commit()?;
         Ok(())
@@ -12618,51 +12776,6 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Commits a change, then tells the memory of the store and the index worker about it.
-    pub fn commit(&self, mut batch: WriteBatch) -> Result<()> {
-        #[cfg(test)]
-        if self.take_commit_failure() {
-            return Err(StoreError::Database(
-                std::io::Error::other("injected commit failure").into(),
-            ));
-        }
-        let change = self.complete_change(&mut batch);
-        let changing = ChangingGraphs::begin(self, &change.graphs);
-        if let Err(error) = batch.inner.commit() {
-            // Rows of an unknown outcome may be there, so scans go on looking at their numbers.
-            if error.is_unapplied() {
-                self.follower.close_rows(&change.queued);
-            }
-            return Err(error.into());
-        }
-        #[cfg(test)]
-        if !change.graphs.is_empty() {
-            self.stall_after_commit();
-        }
-        drop(changing);
-        self.publish_change(change);
-        Ok(())
-    }
-
-    /// Adds the rows that a change owes the index and returns what to publish once it is
-    /// committed.
-    fn complete_change(&self, batch: &mut WriteBatch) -> CommittedChange {
-        let queued = self.stage_index_queue(batch);
-        CommittedChange {
-            graphs: batch.publish.graphs(),
-            added: std::mem::take(&mut batch.added),
-            queued,
-        }
-    }
-
-    /// Tells receipt counts and the index about a commit, in any order of commits.
-    fn publish_change(&self, change: CommittedChange) {
-        self.count_receipts(change.added);
-        if !change.queued.is_empty() {
-            self.follow_commit(&change.queued);
-        }
-    }
-
     /// Copy a subject's live `(predicate, object)` ids from the bounded cache
     /// or the durable GSPO prefix when the cache generation is stale/missing.
     fn subject_entries(
@@ -12675,7 +12788,8 @@ impl GraphStore {
             let indexes = self.indexes_read();
             (
                 indexes.graph_epoch(graph),
-                !indexes.changing.contains_key(&graph),
+                // What a change sees may be older or newer than what others see.
+                !self.is_view() && !indexes.changing.contains_key(&graph),
             )
         };
         let cache_key = (graph, subject, generation);
@@ -12699,7 +12813,7 @@ impl GraphStore {
             }
             let entries = Arc::new(entries);
             let mut indexes = self.indexes_write();
-            if indexes.keeps(graph, generation) {
+            if settled && indexes.keeps(graph, generation) {
                 indexes.quad_subjects.insert(
                     cache_key,
                     Arc::clone(&entries),
@@ -13556,8 +13670,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(!store.complete_change(&mut batch).queued.is_empty());
-        batch.inner.commit().unwrap();
+        store.commit_silently(batch);
     }
 
     /// The marker an earlier version left for a commit that its index did not cover.
