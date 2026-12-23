@@ -407,13 +407,15 @@ fn lag_stays_bounded() {
     // A large change is not left to the worker.
     write(1..2_000);
     assert_eq!(waiting(), 0);
-    // Neither is a small one once the oldest change waits for too long.
+    // Neither is a small one once the oldest change waits for too long. The next commit settles
+    // all before it, or itself too.
     let started = std::time::Instant::now();
     let mut index = 2_000;
     loop {
+        let before = waiting();
         write(index..index + 1);
         index += 1;
-        if waiting() == 0 {
+        if waiting() <= before {
             break;
         }
         assert!(
