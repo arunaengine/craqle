@@ -7,8 +7,8 @@ use std::ops::Bound;
 
 use commonstorage::{ByteView, Error, ErrorKind, Readable, Result, WriteTransaction};
 
-use super::graph_rows::{Input, Pair, put_number};
 use super::pages::single_tag;
+use super::single_row::{Input, Pair, put_number};
 use super::{GRAPH_DELETE_PREFIX, GRAPH_DIRTY_PREFIX, GRAPH_REINDEX_PREFIX, SEARCH_ORDER_PREFIX};
 
 // A block is stored under the upper end of its interval, which no change of its keys moves. The

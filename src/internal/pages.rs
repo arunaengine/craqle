@@ -7,7 +7,7 @@ use std::ops::Bound;
 
 use commonstorage::{ByteView, Error, ErrorKind, Readable, Result, WriteTransaction};
 
-use super::graph_rows::{Bounds, Input, Pair, put_number};
+use super::single_row::{Bounds, Input, Pair, put_number};
 use super::{QV_GP_TAG, QV_GPO_TAG, QV_GRAPH_TAG, QV_PO_TAG, QV_PREDICATE_TAG, QV_VERSION_TAG};
 
 /// Ids are dense numbers, so the page of an id is its number without the last bits.

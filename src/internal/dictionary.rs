@@ -9,7 +9,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use commonstorage::{ByteView, Error, ErrorKind, Readable, Result, WriteTransaction};
 
 use super::TermId;
-use super::graph_rows::{Input, put_number};
+use super::single_row::{Input, put_number};
 
 /// First byte of a row with ids. Rows without it are only the text, which never begins so.
 const ROW_MARK: u8 = 1;

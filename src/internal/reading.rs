@@ -11,10 +11,10 @@ use super::TermId;
 use super::blocks::{BlockRows, Shape, find};
 use super::changes::Lent;
 use super::dictionary::{Face, TermRow, WaitingTexts};
-use super::graph_rows::{Bounds, GraphKey, GraphRow, GraphSpaces, Pair, Part, RowCache, RowScan};
 use super::pages::{
     CountRows, NameRows, count_in, count_pages, count_place, covers_counts, name_in, page_key,
 };
+use super::single_row::{Bounds, GraphKey, GraphRow, GraphSpaces, Pair, Part, RowCache, RowScan};
 
 /// What the rows of a keyspace are.
 #[derive(Clone, Copy, PartialEq, Eq)]

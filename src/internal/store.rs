@@ -60,8 +60,6 @@ mod blocks;
 mod changes;
 #[path = "dictionary.rs"]
 mod dictionary;
-#[path = "graph_rows.rs"]
-mod graph_rows;
 #[path = "index_queue.rs"]
 mod index_queue;
 #[path = "pages.rs"]
@@ -70,6 +68,8 @@ mod pages;
 mod reading;
 #[path = "receipts.rs"]
 mod receipts;
+#[path = "single_row.rs"]
+mod single_row;
 #[path = "small_graphs.rs"]
 mod small_graphs;
 #[path = "turns.rs"]
@@ -81,13 +81,13 @@ pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
 pub(crate) use changes::{GraphChange, Published};
 use dictionary::Face;
-use graph_rows::{GraphSpaces, Part};
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
 use reading::Role;
 pub(crate) use reading::{Keyspace, Rows, Snapshot};
 pub(crate) use receipts::BatchReceiptLink;
 use receipts::{BatchName, ReceiptNames};
+use single_row::{GraphSpaces, Part};
 use small_graphs::GraphRows;
 pub(crate) use small_graphs::SmallGraphs;
 use turns::{GraphTurn, GraphTurns};
@@ -8102,7 +8102,7 @@ impl GraphStore {
             heads: rows("log", write_heavy)?,
             quads: rows("quads", small_rows)?,
             dirty: rows("search_dirty", blocks)?,
-            large: graph_rows::LargeGraphs::default(),
+            large: single_row::LargeGraphs::default(),
             database: db.clone(),
         });
         let quads = Keyspace::of_graphs(spaces.quads.clone(), Part::Quads, &spaces);
@@ -8163,7 +8163,7 @@ impl GraphStore {
             unfit: Mutex::default(),
             rebuilt_unfit: Mutex::default(),
             #[cfg(test)]
-            row_limit: AtomicU64::new(graph_rows::ROW_QUADS as u64),
+            row_limit: AtomicU64::new(single_row::ROW_QUADS as u64),
             #[cfg(test)]
             small_limit: AtomicU64::new(small_graphs::SMALL_GRAPH),
             #[cfg(feature = "shacl-core")]

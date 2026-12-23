@@ -14,10 +14,10 @@ use commonstorage::{ByteView, Durability, Error, ErrorKind, Readable, WriteTrans
 
 #[cfg(feature = "shacl-core")]
 use super::RulesTurn;
-use super::graph_rows::{GraphKey, GraphRow, GraphSpaces, RowCache, RowWrite, place_rows};
 use super::index_queue::QueuedRows;
 use super::reading::{Keyspace, Role, State};
 use super::receipts::{ReceiptName, name_of};
+use super::single_row::{GraphKey, GraphRow, GraphSpaces, RowCache, RowWrite, place_rows};
 use super::{GraphStore, GraphTurn, Result, StoreCore, StoreError, TermId, WriteBatch};
 
 #[cfg(feature = "shacl-core")]
