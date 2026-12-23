@@ -769,6 +769,7 @@ pub(super) fn place_rows(
     let mut dictionary = None;
     let mut names = BTreeMap::<String, (super::Keyspace, NameChanges)>::new();
     let mut counts = BTreeMap::<String, (commonstorage::Keyspace, CountChanges)>::new();
+    let mut slots = BTreeMap::<ByteView, (super::Keyspace, ByteView)>::new();
     let mut queued = BlockChanges::<6>::new();
     let mut queue = None;
     for row in rows {
@@ -811,10 +812,13 @@ pub(super) fn place_rows(
         } else if let (space, key, Some(value)) = &row
             && space.has_slots()
         {
-            write_slot(tx, (space, key.clone(), value.clone()))?;
+            slots.insert(key.clone(), (space.clone(), value.clone()));
         } else {
             write_row(tx, row);
         }
+    }
+    for (key, (space, value)) in slots {
+        write_slot(tx, (&space, key, value))?;
     }
     for (space, shape, changes) in blocks.values() {
         write_blocks(tx, (space, *shape), changes)?;

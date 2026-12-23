@@ -11,9 +11,6 @@ use super::pages::single_tag;
 use super::single_row::{Input, Pair, put_number};
 use super::{GRAPH_DELETE_PREFIX, GRAPH_DIRTY_PREFIX, GRAPH_REINDEX_PREFIX, SEARCH_ORDER_PREFIX};
 
-// A block is stored under the upper end of its interval, which no change of its keys moves. The
-// first stored row from a key on is therefore the one that may hold it.
-
 /// Most keys of a block. One that gets more is parted into full blocks and a rest, so that keys
 /// which come in their order leave full blocks behind.
 const MOST_KEYS: usize = 192;
@@ -184,7 +181,8 @@ impl Shape {
         BlockKey { tag, terms }
     }
 
-    /// The stored rows from the block on that may hold `key`.
+    /// The stored rows from the block on that may hold `key`. A block is stored under the upper end
+    /// of its interval, which no change of its keys moves, so it is the first row from there on.
     pub(super) fn stored_from<const N: usize>(
         self,
         key: &BlockKey<N>,
