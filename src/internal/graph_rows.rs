@@ -10,6 +10,8 @@ use commonstorage::{
     ByteView, Database, Error, ErrorKind, Readable, Result, WriteTransaction, prefix_end,
 };
 
+use super::blocks::{BlockChanges, Shape, write_blocks};
+use super::receipts::write_slot;
 use super::{
     GRAPH_CLOCK_PREFIX, GRAPH_DIAGNOSTICS_PREFIX, GRAPH_META_PREFIX, LOG_HEAD_PREFIX, decode_dots,
     dots_empty,
@@ -56,6 +58,8 @@ pub(super) struct GraphSpaces {
     pub(super) state: commonstorage::Keyspace,
     pub(super) heads: commonstorage::Keyspace,
     pub(super) quads: commonstorage::Keyspace,
+    /// Search work of graphs in blocks, which the keyspace of the state shows with its own rows.
+    pub(super) dirty: commonstorage::Keyspace,
 }
 
 /// The one row of a graph, read in place.
@@ -667,8 +671,9 @@ impl Iterator for RowScan {
     }
 }
 
-/// Writes the rows of the store where they belong: those of a small graph into its one row, and
-/// all others as they are. A graph changes its form here when its size asks for it.
+/// Writes the rows of the store where they belong: those of a small graph into its one row, those
+/// of the query index into their blocks, and all others as they are. A graph changes its form here
+/// when its size asks for it.
 pub(super) fn place_rows(
     tx: &mut WriteTransaction,
     rows: Vec<RowWrite>,
@@ -676,14 +681,40 @@ pub(super) fn place_rows(
 ) -> Result<()> {
     let mut graphs = BTreeMap::<GraphKey, Vec<RowWrite>>::new();
     let mut spaces: Option<Arc<GraphSpaces>> = None;
+    let mut blocks = BTreeMap::<String, (commonstorage::Keyspace, Shape, BlockChanges)>::new();
+    let mut queued = BlockChanges::<6>::new();
+    let mut queue = None;
     for row in rows {
-        match row.0.graph_of(&row.1) {
-            Some((graph, known)) => {
-                spaces.get_or_insert_with(|| Arc::clone(known));
-                graphs.entry(graph).or_default().push(row);
+        if row.0.is_queue() {
+            let key = Shape::Queue.key(&row.1).ok_or_else(misshapen)?;
+            queued.insert(key, row.2.map(|_| 0));
+            queue = Some(row.0);
+        } else if let Some((graph, known)) = row.0.graph_of(&row.1) {
+            spaces.get_or_insert_with(|| Arc::clone(known));
+            graphs.entry(graph).or_default().push(row);
+        } else if let Some((space, shape)) = row.0.blocks_of(&row.1) {
+            let key = shape.key(&row.1).ok_or_else(misshapen)?;
+            let value = row.2.map(|value| shape.value(&value).ok_or_else(misshapen));
+            if !blocks.contains_key(space.name()) {
+                let changes = (space.clone(), shape, BlockChanges::new());
+                blocks.insert(space.name().to_owned(), changes);
             }
-            None => write_row(tx, row),
+            if let Some((_, _, changes)) = blocks.get_mut(space.name()) {
+                changes.insert(key, value.transpose()?);
+            }
+        } else if let (space, key, Some(value)) = &row
+            && space.has_slots()
+        {
+            write_slot(tx, (space, key.clone(), value.clone()))?;
+        } else {
+            write_row(tx, row);
         }
+    }
+    for (space, shape, changes) in blocks.values() {
+        write_blocks(tx, (space, *shape), changes)?;
+    }
+    if let Some(queue) = queue {
+        write_blocks(tx, (queue.committed(), Shape::Queue), &queued)?;
     }
     let Some(spaces) = spaces else {
         return Ok(());
@@ -823,19 +854,31 @@ fn encoded_dots(dots: &[Dot]) -> ByteView {
     super::encode_dots(dots).into()
 }
 
+fn misshapen() -> Error {
+    Error::new(
+        ErrorKind::Invalid,
+        "a row does not have the shape of its keyspace",
+    )
+}
+
 fn damaged() -> Error {
     Error::new(ErrorKind::Damaged, "the row of a graph is damaged")
 }
 
 /// Reads numbers and lists from the bytes of a row.
-struct Input<'a> {
+pub(super) struct Input<'a> {
     bytes: &'a [u8],
-    at: usize,
+    pub(super) at: usize,
 }
 
 impl<'a> Input<'a> {
     #[inline]
-    fn number(&mut self) -> Option<u64> {
+    pub(super) fn new(bytes: &'a [u8], at: usize) -> Self {
+        Self { bytes, at }
+    }
+
+    #[inline]
+    pub(super) fn number(&mut self) -> Option<u64> {
         let mut number = 0;
         for shift in (0..64).step_by(7) {
             let byte = *self.bytes.get(self.at)?;
@@ -849,11 +892,12 @@ impl<'a> Input<'a> {
     }
 
     #[inline]
-    fn count(&mut self) -> Option<usize> {
+    pub(super) fn count(&mut self) -> Option<usize> {
         usize::try_from(self.number()?).ok()
     }
 
-    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+    #[inline]
+    pub(super) fn take(&mut self, length: usize) -> Option<&'a [u8]> {
         let end = self.at.checked_add(length)?;
         let taken = self.bytes.get(self.at..end)?;
         self.at = end;
@@ -863,7 +907,7 @@ impl<'a> Input<'a> {
 
 /// Writes seven bits per byte, the lowest first.
 #[inline]
-fn put_number(out: &mut Vec<u8>, mut number: u64) {
+pub(super) fn put_number(out: &mut Vec<u8>, mut number: u64) {
     while number >= 0x80 {
         out.push(number as u8 | 0x80);
         number >>= 7;

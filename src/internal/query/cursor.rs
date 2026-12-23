@@ -9,7 +9,7 @@ use std::ops::Bound::{Excluded, Included};
 use std::rc::Rc;
 use std::sync::{Arc, PoisonError};
 
-use commonstorage::ByteView;
+use commonstorage::ErrorKind;
 
 use crate::query::context::{QueryCost, ReadContext};
 use crate::rdf_read::{GraphVisibilityInput, QuadPattern, graph_orphans};
@@ -208,13 +208,19 @@ impl IndexKeys {
         }))
     }
 
-    fn next(&mut self) -> Option<Result<(ByteView, ByteView)>> {
+    #[inline]
+    fn next(&mut self) -> Option<Result<[u8; 32]>> {
         match self {
-            Self::Stored(rows) => rows.next().map(|row| Ok(row.into_inner()?)),
-            Self::Made(keys) => {
-                let key = keys.next()?;
-                Some(Ok((key.into(), ByteView::default())))
-            }
+            Self::Stored(rows) => rows.next_order().map(|key| {
+                key.map_err(|error| match error.kind() {
+                    ErrorKind::Damaged => crate::store::StoreError::InvalidIndexEncoding {
+                        context: "query index block",
+                        message: error.to_string(),
+                    },
+                    _ => error.into(),
+                })
+            }),
+            Self::Made(keys) => keys.next().map(Ok),
         }
     }
 }
@@ -478,9 +484,9 @@ impl RawIndexCursor {
         if matches!(self.iterator, KeyRead::Unopened) {
             if self.prefix.len() == 32 && !self.order.begins_with_graph() {
                 self.iterator = KeyRead::Done;
-                return match self.snapshot.get(&self.keyspace, &self.prefix) {
-                    Ok(Some(value)) => Some(self.index_key(&self.prefix, &value)),
-                    Ok(None) => None,
+                let bytes = *self.prefix.first_chunk::<32>()?;
+                return match self.snapshot.contains_key(&self.keyspace, bytes) {
+                    Ok(found) => found.then(|| Ok(self.index_key(bytes))),
                     Err(error) => Some(Err(error.into())),
                 };
             }
@@ -497,34 +503,17 @@ impl RawIndexCursor {
         let KeyRead::Range(iterator) = &mut self.iterator else {
             return None;
         };
-        let (key, value) = match iterator.next()? {
-            Ok(entry) => entry,
-            Err(error) => return Some(Err(error)),
-        };
-        Some(self.index_key(&key, &value))
+        let key = iterator.next()?;
+        Some(key.map(|key| self.index_key(key)))
     }
 
-    fn index_key(&self, key: &[u8], value: &[u8]) -> Result<RawIndexKey> {
-        if !value.is_empty() {
-            return Err(crate::store::StoreError::InvalidIndexEncoding {
-                context: "qv2 query index value",
-                message: format!("expected empty value, found {} bytes", value.len()),
-            });
-        }
-        let bytes = match <[u8; 32]>::try_from(key) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return Err(crate::store::StoreError::InvalidIndexEncoding {
-                    context: "qv2 query index key",
-                    message: format!("expected 32 bytes, found {}", key.len()),
-                });
-            }
-        };
-        Ok(RawIndexKey {
+    #[inline]
+    fn index_key(&self, bytes: [u8; 32]) -> RawIndexKey {
+        RawIndexKey {
             bytes,
             order: self.order,
-            bytes_read: (key.len() + value.len()) as u64,
-        })
+            bytes_read: bytes.len() as u64,
+        }
     }
 
     pub(crate) fn track_costs(mut self, costs: QueryCost) -> Self {
@@ -1097,16 +1086,10 @@ impl RawQuadCursor {
                 iterator,
                 order,
             } => {
-                let (key, value) = match iterator.next()? {
-                    Ok(entry) => entry,
+                let key = match iterator.next()? {
+                    Ok(key) => key,
                     Err(error) => return Some(Err(error)),
                 };
-                if !value.as_ref().is_empty() {
-                    return Some(Err(crate::store::StoreError::InvalidIndexEncoding {
-                        context: "qv2 query index value",
-                        message: format!("expected empty value, found {} bytes", value.len()),
-                    }));
-                }
                 let query_quad = match GraphStore::decode_query_key(*order, key.as_ref()) {
                     Ok(quad) => quad,
                     Err(error) => return Some(Err(error)),
@@ -1132,7 +1115,7 @@ impl RawQuadCursor {
                     quad,
                     live: true,
                     storage: CandidateStorage::QueryIndex,
-                    bytes_read: (key.len() + value.len()) as u64,
+                    bytes_read: key.len() as u64,
                     key_fields_extracted: 4,
                     encoded_quad_constructed: true,
                 }))

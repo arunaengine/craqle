@@ -17,9 +17,8 @@ use super::RulesTurn;
 use super::graph_rows::{GraphKey, GraphRow, GraphSpaces, RowCache, RowWrite, place_rows};
 use super::index_queue::QueuedRows;
 use super::reading::{Keyspace, Role, State};
-use super::{
-    GraphStore, GraphTurn, ReceiptsAdded, Result, StoreCore, StoreError, TermId, WriteBatch,
-};
+use super::receipts::{ReceiptName, name_of};
+use super::{GraphStore, GraphTurn, Result, StoreCore, StoreError, TermId, WriteBatch};
 
 #[cfg(feature = "shacl-core")]
 use crate::core::GraphId;
@@ -58,7 +57,7 @@ struct Effects {
     /// Graphs whose rows are read from no cache until the outcome is known.
     graphs: BTreeSet<TermId>,
     queued: QueuedRows,
-    added: ReceiptsAdded,
+    receipts: Vec<ReceiptName>,
     /// New terms of the change, which others see only after the commit.
     terms: HashMap<TermId, String>,
     durability: Option<Durability>,
@@ -99,7 +98,6 @@ pub(crate) struct GraphChange {
 /// What is left to do after a change is published, in any order and by any thread.
 pub(crate) struct Published {
     queued: QueuedRows,
-    receipts: bool,
     #[cfg(feature = "shacl-core")]
     pub(crate) rules: Vec<RuleWork>,
 }
@@ -110,6 +108,12 @@ struct ChangeTurns {
     rules: RulesTurn,
     _commit: GraphTurn,
     _write: GraphTurn,
+}
+
+/// Rows that the upkeep of the store commits by itself.
+pub(super) struct RowBatch {
+    core: Arc<StoreCore>,
+    rows: Vec<RowWrite>,
 }
 
 /// Gives a lent transaction back to its owner, also if the work in between panics.
@@ -279,37 +283,8 @@ impl GraphStore {
         let mut batch = batch;
         let change = GraphChange::of_caller(self, BTreeSet::new());
         self.note_effects(&change.effects, &mut batch);
-        let outcome = self.write_rows(batch.rows, batch.durability);
+        let outcome = self.core.write_rows(batch.rows, batch.durability);
         self.finish_change(change, outcome)
-    }
-
-    /// Commits rows in the form that their graphs have. The caller has the turns of the graphs,
-    /// so a conflict only tells that others wrote at the same time.
-    fn write_rows(&self, rows: Vec<RowWrite>, durability: Durability) -> commonstorage::Result<()> {
-        if !(rows.iter()).any(|(space, key, _)| space.graph_of(key).is_some()) {
-            let mut writes = self.db.batch().durability(durability);
-            for (space, key, value) in rows {
-                match value {
-                    Some(value) => writes.insert(space, key, value),
-                    None => writes.remove(space, key),
-                }
-            }
-            return writes.commit();
-        }
-        let mut tries = 0;
-        loop {
-            let mut tx = self.db.transaction()?.durability(durability);
-            place_rows(
-                &mut tx,
-                rows.clone(),
-                (&RowCache::default(), self.row_quads()),
-            )?;
-            tries += 1;
-            match tx.commit() {
-                Err(error) if error.is_conflict() && tries < CONFLICT_TRIES => {}
-                outcome => return outcome,
-            }
-        }
     }
 
     /// Commits rows that no cache, index or count of the store depends on.
@@ -317,7 +292,7 @@ impl GraphStore {
         if let Some(lent) = &self.lent {
             return self.commit_lent(lent, batch);
         }
-        Ok(self.write_rows(batch.rows, Durability::Buffer)?)
+        Ok(self.core.write_rows(batch.rows, Durability::Buffer)?)
     }
 
     fn commit_lent(&self, lent: &Lent, mut batch: WriteBatch) -> Result<()> {
@@ -346,7 +321,9 @@ impl GraphStore {
             self.indexes_write().begin_changes(&fresh);
         }
         effects.queued.join(queued);
-        effects.added.join(std::mem::take(&mut batch.added));
+        effects
+            .receipts
+            .extend(batch.pending_receipts.iter().map(name_of));
         effects
             .terms
             .extend(std::mem::take(&mut batch.pending_terms));
@@ -369,9 +346,6 @@ impl GraphStore {
 
     /// Does what the worker would do later if there is none, or if it would take too long.
     pub(crate) fn follow_change(&self, published: &Published) {
-        if published.receipts && !self.follower.is_attached() {
-            self.trim_due();
-        }
         self.follow_commit(&published.queued);
     }
 
@@ -384,7 +358,6 @@ impl GraphStore {
             graphs: self.graphs.within(lent),
             log: self.log.within(lent),
             receipts: self.receipts.within(lent),
-            receipt_order: self.receipt_order.within(lent),
             repair_audits: self.repair_audits.within(lent),
             repair_backups: self.repair_backups.within(lent),
             lent: Some(Arc::clone(lent)),
@@ -416,6 +389,15 @@ impl GraphStore {
         if let Some(lent) = &self.lent {
             lock(&lent.effects).rules.push(work);
         }
+    }
+
+    /// The last receipt that this view staged and that `matches`.
+    pub(super) fn staged_receipt(
+        &self,
+        matches: impl Fn(&ReceiptName) -> bool,
+    ) -> Option<ReceiptName> {
+        let effects = lock(&self.lent.as_ref()?.effects);
+        effects.receipts.iter().rfind(|name| matches(name)).cloned()
     }
 
     /// Whether this is the view of a change and not the store itself.
@@ -456,9 +438,7 @@ impl GraphStore {
         }
         // Rows that are there belong to a commit, and the worker settles them like all others.
         self.follower.close_rows(&absent);
-        if doubt.effects.added.holds_any() {
-            self.count_receipts_again();
-        }
+        self.recover_receipts(&doubt.effects.receipts)?;
         self.core.end_changing(&doubt.effects.graphs);
         Ok(())
     }
@@ -485,6 +465,35 @@ impl GraphStore {
 }
 
 impl StoreCore {
+    /// Commits rows in the form that they are stored in. The caller has the turns of the graphs or
+    /// owns the index, so a conflict only tells that others wrote at the same time.
+    fn write_rows(&self, rows: Vec<RowWrite>, durability: Durability) -> commonstorage::Result<()> {
+        if rows.iter().all(|(space, key, _)| space.writes_plain(key)) {
+            let mut writes = self.db.batch().durability(durability);
+            for (space, key, value) in rows {
+                match value {
+                    Some(value) => writes.insert(space, key, value),
+                    None => writes.remove(space, key),
+                }
+            }
+            return writes.commit();
+        }
+        let mut tries = 0;
+        loop {
+            let mut tx = self.db.transaction()?.durability(durability);
+            place_rows(
+                &mut tx,
+                rows.clone(),
+                (&RowCache::default(), self.row_quads()),
+            )?;
+            tries += 1;
+            match tx.commit() {
+                Err(error) if error.is_conflict() && tries < CONFLICT_TRIES => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
     /// Lets readers of `graphs` use the caches again, which hold none of their older rows.
     fn end_changing(&self, graphs: &BTreeSet<TermId>) {
         if !graphs.is_empty() {
@@ -496,6 +505,31 @@ impl StoreCore {
     fn release(&self, effects: &Effects) {
         self.follower.close_rows(&effects.queued);
         self.end_changing(&effects.graphs);
+    }
+}
+
+impl RowBatch {
+    pub(super) fn new(core: &Arc<StoreCore>) -> Self {
+        let (core, rows) = (Arc::clone(core), Vec::new());
+        Self { core, rows }
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        space: &Keyspace,
+        key: impl Into<ByteView>,
+        value: impl Into<ByteView>,
+    ) {
+        let (key, value) = (key.into(), value.into());
+        self.rows.push((space.clone(), key, Some(value)));
+    }
+
+    pub(super) fn remove(&mut self, space: &Keyspace, key: impl Into<ByteView>) {
+        self.rows.push((space.clone(), key.into(), None));
+    }
+
+    pub(super) fn commit(self) -> commonstorage::Result<()> {
+        self.core.write_rows(self.rows, Durability::Buffer)
     }
 }
 
@@ -569,16 +603,12 @@ impl GraphChange {
     pub(crate) fn publish(self) -> Published {
         let effects = std::mem::take(&mut *lock(&self.effects));
         self.core.end_changing(&effects.graphs);
-        let receipts = effects.added.holds_any();
-        if receipts {
-            self.core.count_receipts(effects.added);
-        }
+        self.core.publish_receipts(effects.receipts);
         if !effects.queued.is_empty() {
             self.core.follower.note_commit();
         }
         Published {
             queued: effects.queued,
-            receipts,
             #[cfg(feature = "shacl-core")]
             rules: effects.rules,
         }
@@ -631,7 +661,7 @@ impl Drop for Lending<'_> {
 
 impl Effects {
     fn is_empty(&self) -> bool {
-        self.graphs.is_empty() && self.queued.is_empty() && !self.added.holds_any()
+        self.graphs.is_empty() && self.queued.is_empty() && self.receipts.is_empty()
     }
 }
 
