@@ -234,13 +234,45 @@ struct RepairIntents {
     retry_at_ms: u64,
 }
 
+/// Parts of the generations, of which a new view copies only those that changed.
+const GENERATION_PARTS: usize = 1_024;
+
 /// Shared keys keep the per-publish copy of this map free of string allocations.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct GenerationView {
-    by_graph: HashMap<Arc<str>, GenerationId>,
+    parts: Vec<Arc<HashMap<Arc<str>, GenerationId>>>,
+}
+
+impl Default for GenerationView {
+    fn default() -> Self {
+        let parts = vec![Arc::default(); GENERATION_PARTS];
+        Self { parts }
+    }
 }
 
 impl GenerationView {
+    fn part_of(graph: &str) -> usize {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(graph, &mut hasher);
+        (std::hash::Hasher::finish(&hasher) % GENERATION_PARTS as u64) as usize
+    }
+
+    fn get(&self, graph: &str) -> Option<GenerationId> {
+        self.parts[Self::part_of(graph)].get(graph).copied()
+    }
+
+    /// Changes the generation of a graph, or does nothing if it has it already.
+    fn set(&mut self, graph: &str, generation: Option<GenerationId>) {
+        if self.get(graph) == generation {
+            return;
+        }
+        let part = Arc::make_mut(&mut self.parts[Self::part_of(graph)]);
+        match generation {
+            Some(generation) => part.insert(Arc::from(graph), generation),
+            None => part.remove(graph),
+        };
+    }
+
     /// Whether `scope` names the active generation of its graph in this index.
     fn is_active(&self, index_id: [u8; 16], scope: &[u8]) -> bool {
         let Some(graph) = scope_graph(scope) else {
@@ -248,7 +280,6 @@ impl GenerationView {
         };
         scope.starts_with(&index_id)
             && self
-                .by_graph
                 .get(graph)
                 .is_some_and(|generation| scope.ends_with(&generation.0.to_be_bytes()))
     }
@@ -262,10 +293,9 @@ impl GenerationView {
 
     #[cfg(test)]
     fn extend(&mut self, rows: Vec<GraphGeneration>) {
-        self.by_graph.extend(rows.into_iter().filter_map(|row| {
-            row.active
-                .map(|generation| (Arc::from(row.graph.as_str()), generation))
-        }));
+        for row in rows.iter().filter(|row| row.active.is_some()) {
+            self.set(row.graph.as_str(), row.active);
+        }
     }
 }
 
@@ -1286,15 +1316,18 @@ impl SearchIndex {
     }
 
     fn set_generation(&self, graph: &str, generation: Option<GenerationId>) {
+        self.set_generations([(graph, generation)]);
+    }
+
+    /// Publishes new generations of graphs in one view.
+    fn set_generations<'a>(
+        &self,
+        changes: impl IntoIterator<Item = (&'a str, Option<GenerationId>)>,
+    ) {
         let mut published = self.view.write().unwrap_or_else(PoisonError::into_inner);
         let mut generations = (*published.generations).clone();
-        match generation {
-            Some(generation) => {
-                generations.by_graph.insert(Arc::from(graph), generation);
-            }
-            None => {
-                generations.by_graph.remove(graph);
-            }
+        for (graph, generation) in changes {
+            generations.set(graph, generation);
         }
         *published = Arc::new(SearchView {
             searcher: self.reader.searcher(),
@@ -1305,7 +1338,7 @@ impl SearchIndex {
     }
 
     fn active_generation(&self, graph: &str) -> Option<GenerationId> {
-        self.pin_view().generations.by_graph.get(graph).copied()
+        self.pin_view().generations.get(graph)
     }
 
     fn stage_bytes(&self) -> usize {
@@ -1424,7 +1457,7 @@ impl SearchIndex {
                     }
                     count = count.saturating_add(1);
                     if row.live {
-                        generations.by_graph.insert(Arc::from(graph), generation);
+                        generations.set(graph, Some(generation));
                     }
                 }
             }
@@ -1568,9 +1601,8 @@ impl SearchIndex {
                 &generation_key(self.index_id, graph, generation),
             )
         };
-        let mut keep: Vec<Term> = active
-            .by_graph
-            .iter()
+        let generations = active.parts.iter().flat_map(|part| part.iter());
+        let mut keep: Vec<Term> = generations
             .map(|(graph, generation)| key(graph, *generation))
             .collect();
         for (graph, generation) in store.staged_search_generations(self.index_id)? {
@@ -3074,11 +3106,12 @@ impl SearchIndex {
         let graphs: HashSet<&GraphId> = ready.iter().map(|(entry, _)| &entry.graph).collect();
         let graphs: Vec<GraphId> = graphs.into_iter().cloned().collect();
         let switches = (pass.store).ensure_search_generations(self.index_id, &graphs)?;
-        let mut generations = HashMap::with_capacity(switches.len());
-        for switched in switches {
-            self.apply_switch(&switched);
-            generations.insert(switched.graph, switched.active);
-        }
+        let changes = switches.iter();
+        self.set_generations(changes.map(|switch| (switch.graph.as_str(), switch.active)));
+        let generations = switches.into_iter();
+        let generations: HashMap<_, _> = generations
+            .map(|switched| (switched.graph, switched.active))
+            .collect();
         for (entry, id) in ready {
             self.check_cancel(&pass.control)?;
             if prepared_bytes.saturating_add(caches.orphan_bytes) >= prepare_limit {
