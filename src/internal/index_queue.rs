@@ -13,12 +13,17 @@ use commonstorage::ByteView;
 
 use super::{
     EncodedQuad, FtsQueueKey, GraphStore, IndexHeaderRead, NetQuadTransition, PendingFts,
-    QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, Snapshot, StoreError,
+    QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, RowBatch, Snapshot, StoreError,
     StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions,
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
-const PASS_CHANGES: usize = 2_048;
+const PASS_CHANGES: usize = 16_384;
+/// The worker gathers commits for this time after a pass, since many are cheaper together. Who
+/// needs the index earlier makes the next pass at once.
+const GATHER_TIME: Duration = Duration::from_millis(200);
+/// So many waiting rows are a pass of their own already.
+const GATHER_ROWS: usize = 4_096;
 /// Longest time a waiting reader stays in line before it looks at its own limits again.
 const WAIT_SLICE: Duration = Duration::from_millis(20);
 /// How long a query waits for the index before it goes on without it.
@@ -225,6 +230,16 @@ impl Follower {
             .wait_timeout_while(woken, IDLE_POLL, |woken| !*woken)
             .unwrap_or_else(PoisonError::into_inner);
         *woken = false;
+    }
+
+    /// Waits until enough commits came together or they waited long enough.
+    fn gather(&self, stopping: &AtomicBool) {
+        let woken = self.woken.lock().unwrap_or_else(PoisonError::into_inner);
+        let few = |_: &mut bool| {
+            !stopping.load(Ordering::Acquire) && self.rows().graphs.len() < GATHER_ROWS
+        };
+        let waited = self.changed.wait_timeout_while(woken, GATHER_TIME, few);
+        drop(waited);
     }
 
     #[cfg(not(test))]
@@ -483,7 +498,7 @@ impl GraphStore {
         let mut batch = self.buffered_batch();
         if pass.unreadable {
             let previous = match self.snapshot_index_header(&self.snapshot())? {
-                IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
+                IndexHeaderRead::Valid(header) => Some(header),
                 IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
             };
             self.stage_index_failure(&mut batch, previous.as_ref(), "projection-debt-unrepaired");
@@ -535,7 +550,7 @@ impl GraphStore {
     /// Queues the search work of a pass under fresh tokens and returns the highest of them.
     fn stage_search_work(
         &self,
-        batch: &mut commonstorage::WriteBatch,
+        batch: &mut RowBatch,
         search: &BTreeMap<TermId, SearchWork>,
     ) -> Result<Option<u64>> {
         let mut highest = None;
@@ -673,7 +688,7 @@ impl Attached {
             #[cfg(test)]
             drop(paused);
             match settled {
-                Ok(true) => {}
+                Ok(true) => self.store.follower.gather(&self.stopping),
                 Ok(false) => self.store.follower.wait_woken(),
                 Err(error) => {
                     tracing::warn!(%error, "query index stays behind until the next pass");
@@ -686,7 +701,6 @@ impl Attached {
     /// Settles what waits now and tells whether anything did.
     fn settle(&self) -> Result<bool> {
         self.store.resolve_doubts()?;
-        self.store.trim_due();
         let waits = self.store.queue_waits(&self.store.read_snapshot())?;
         if !waits && !self.store.has_unfit() {
             // The commit that woke this thread may have been settled before it noted its age.

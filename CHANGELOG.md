@@ -65,9 +65,14 @@ All notable changes to Craqle are documented here.
   brings it up to date itself. A receipt states the query view as pending until the index covers
   it, and new receipts carry no search token.
 - The query index keeps no rows of its own for the triples within a graph of up to 512 quads, which
-  are read from the graph itself. That saves about 40 index rows per small document. A graph that
-  grows past the limit gets these rows in one commit and loses them again at half of it. Existing
-  indexes are used as they are. Their format is now 6, and earlier releases refuse to open it.
+  are read from the graph itself. A graph that grows past the limit gets these rows in one commit
+  and loses them again at half of it.
+- Up to 192 rows of the query index, of its counters and names and of the search queue lie in one
+  stored row. The index worker gathers commits for 200 ms, unless a query needs them earlier, and
+  writes them sorted. A small document costs less than one row in the index. The format of the
+  index is now 7. The first opening builds an earlier index again before it returns.
+- A receipt is one row in place of five and is replaced instead of removed. At least the next 4,096
+  changes leave it there. The first opening converts earlier receipts.
 - A graph of up to 128 quads is one row with its quads, dots, clock, policy, metadata and
   diagnostics. That saves about ten rows per small document. It gets rows of its own when it grows
   past that and becomes one row again at a quarter of it. The disk format is now `1.1`: stores of
