@@ -570,3 +570,158 @@ fn damaged() -> Error {
     Error::new(ErrorKind::Damaged, "a block of sorted rows is damaged")
 }
 
+#[cfg(test)]
+mod tests {
+    use commonstorage::{Database, KeyspaceOptions};
+
+    use super::*;
+    use crate::commit_tests::Choices;
+
+    fn order(terms: [u64; 4]) -> BlockKey {
+        BlockKey { tag: 0, terms }
+    }
+
+    fn read<const N: usize>(rows: &mut BlockRows<N>) -> Vec<(BlockKey<N>, u128)> {
+        std::iter::from_fn(|| rows.next_entry().unwrap()).collect()
+    }
+
+    /// Blocks behave like a sorted map: after random changes every range and every key gives what
+    /// the map gives, with small numbers, huge ones, and keys that come in their order.
+    #[test]
+    fn blocks_match_map() {
+        match_map::<4>(Shape::Order, &[0]);
+        match_map::<4>(Shape::Name, &[0]);
+        match_map::<4>(
+            Shape::Counter,
+            &[QV_GRAPH_TAG, QV_PO_TAG, QV_GPO_TAG, QV_VERSION_TAG],
+        );
+        match_map::<4>(Shape::Dirty, &[GRAPH_DIRTY_PREFIX, GRAPH_DELETE_PREFIX]);
+        match_map::<6>(Shape::Queue, &[SEARCH_ORDER_PREFIX]);
+    }
+
+    fn match_map<const N: usize>(shape: Shape, tags: &[u8]) {
+        let database = Database::memory();
+        let space = database.keyspace("blocks", KeyspaceOptions::default());
+        let space = space.unwrap();
+        let mut choices = Choices(41);
+        let mut expected = BTreeMap::new();
+        let (mut next, mut most) = (0, 0);
+        let pick = |choices: &mut Choices, next: &mut u64| {
+            let tag = tags[choices.below(tags.len() as u64) as usize];
+            let mut key = BlockKey { tag, terms: [0; N] };
+            for column in 0..shape.columns(tag).unwrap() {
+                *next += 1;
+                key.terms[column] = match choices.below(8) {
+                    _ if shape == Shape::Queue && column == 1 => choices.below(3),
+                    0 => u64::MAX - choices.below(3),
+                    1 => 1_000_000 + *next,
+                    _ => choices.below(12),
+                };
+            }
+            key
+        };
+        for round in 0..80 {
+            let mut changes = BlockChanges::new();
+            for _ in 0..choices.below(400) {
+                let removes = round % 40 > 25 && choices.below(3) > 0;
+                let known = expected.keys().next().copied().filter(|_| removes);
+                let key = known.unwrap_or_else(|| pick(&mut choices, &mut next));
+                let value = match shape {
+                    Shape::Order | Shape::Queue => 0,
+                    Shape::Name => u128::from(choices.below(u64::MAX)) << 40,
+                    Shape::Counter => choices.below(1 << 40).into(),
+                    Shape::Dirty => {
+                        let first = choices.below(1 << 40);
+                        u128::from(first) << 64 | u128::from(first + choices.below(9))
+                    }
+                };
+                let value = (!removes).then_some(value);
+                match value {
+                    Some(value) => drop(expected.insert(key, value)),
+                    None => drop(expected.remove(&key)),
+                }
+                changes.insert(key, value);
+            }
+            let mut tx = database.transaction().unwrap();
+            write_blocks(&mut tx, (&space, shape), &changes).unwrap();
+            tx.commit().unwrap();
+            let (keys, blocks) = (expected.len(), space.iter().count());
+            if round == 25 {
+                assert!(blocks < keys / 40, "{keys} keys in {blocks} blocks");
+            }
+            most = most.max(keys);
+
+            let rows = |range: (Bound<&[u8]>, Bound<&[u8]>)| {
+                let range = shape.range::<N>(range);
+                let (from, to) = range.stored(shape);
+                BlockRows::new(space.range::<ByteView, _>((from, to)), shape, range)
+            };
+            let all: Vec<_> = expected.iter().map(|(key, value)| (*key, *value)).collect();
+            assert_eq!(read(&mut rows((Bound::Unbounded, Bound::Unbounded))), all);
+            for _ in 0..8 {
+                let keys = [(); 2].map(|()| pick(&mut choices, &mut next));
+                let cut = choices.below(44) as usize;
+                let ends = keys.map(|key| {
+                    let bytes = shape.key_bytes(&key);
+                    assert_eq!(shape.key(&bytes), Some(key));
+                    bytes[..bytes.len().min(cut)].to_vec()
+                });
+                let bound = |end: &[u8], included: bool| match (end.is_empty(), included) {
+                    (true, _) => Bound::Unbounded,
+                    (_, true) => Bound::Included(end.to_vec()),
+                    (_, false) => Bound::Excluded(end.to_vec()),
+                };
+                let lower = bound(&ends[0], choices.below(2) == 0);
+                let upper = bound(&ends[1], choices.below(2) == 0);
+                let within = |key: &BlockKey<N>| {
+                    let key = shape.key_bytes(key).to_vec();
+                    std::ops::RangeBounds::contains(&(lower.clone(), upper.clone()), &key)
+                };
+                let some = all.iter().copied().filter(|(key, _)| within(key));
+                let range = (
+                    lower.as_ref().map(Vec::as_slice),
+                    upper.as_ref().map(Vec::as_slice),
+                );
+                let found = read(&mut rows(range));
+                assert_eq!(found, some.collect::<Vec<_>>(), "{range:?}");
+                let key = shape.key_bytes(&keys[0]);
+                let stored = space.range::<ByteView, _>(key..);
+                let value = expected.get(&keys[0]);
+                let value = value.map(|value| shape.value_bytes(&keys[0], *value));
+                assert_eq!(find((stored, shape), &keys[0]).unwrap(), value);
+            }
+        }
+        assert!(most > 500, "{shape:?} had at most {most} keys");
+    }
+
+    /// A block that is cut anywhere is an error, and one without keys is no row.
+    #[test]
+    fn damaged_blocks_fail() {
+        let keys: Vec<_> = (0..40)
+            .map(|term| (order([7, term, term * 9, 3]), 0))
+            .collect();
+        let whole = encode(Shape::Order, &keys).unwrap();
+        let count = |bytes: &[u8]| -> Result<usize> {
+            let mut block = Block::<4>::open(bytes.into(), Shape::Order)?;
+            let mut count = 0;
+            while block.next_entry()?.is_some() {
+                count += 1;
+            }
+            Ok(count)
+        };
+        assert_eq!(count(&whole).unwrap(), keys.len());
+        for cut in 0..whole.len() {
+            assert!(count(&whole[..cut]).is_err(), "cut at {cut}");
+        }
+        let database = Database::memory();
+        let space = database.keyspace("blocks", KeyspaceOptions::default());
+        let space = space.unwrap();
+        for value in [Some(0), None] {
+            let changes = keys.iter().map(|(key, _)| (*key, value)).collect();
+            let mut tx = database.transaction().unwrap();
+            write_blocks(&mut tx, (&space, Shape::Order), &changes).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(space.iter().count(), usize::from(value.is_some()));
+        }
+    }
+}
