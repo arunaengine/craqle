@@ -65,6 +65,325 @@ fn separate_commits_overlap() {
     assert!(node.store.peak_commit_stalls() >= 2);
 }
 
+/// A small generator, so that every run makes the same choices.
+struct Choices(u64);
+
+impl Choices {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+}
+
+const SHARED_GRAPHS: u64 = 3;
+
+fn shared_graph(index: u64) -> GraphId {
+    GraphId::new(&format!("urn:test:shared:{index}"))
+}
+
+/// The changes of one author to few shared graphs: additions, and removals of what it added.
+fn author_batches(author: u8, count: u64) -> Vec<Batch> {
+    let mut choices = Choices(u64::from(author) * 7_919 + 1);
+    let actor = ActorId::from_bytes([author; 32]);
+    let mut clocks = vec![VectorClock::new(); SHARED_GRAPHS as usize];
+    let mut added = vec![Vec::new(); SHARED_GRAPHS as usize];
+    (0..count)
+        .map(|_| {
+            let place = choices.below(SHARED_GRAPHS) as usize;
+            let base_clock = clocks[place].clone();
+            let counter = base_clock.0.get(&actor).copied().unwrap_or(0) + 1;
+            clocks[place].advance(actor, counter);
+            let mut ops = Vec::new();
+            for _ in 0..=choices.below(3) {
+                // Few names, so that authors add the same quads.
+                let name =
+                    |kind: &str, index: u64| EncodedTerm(format!("<urn:test:{kind}:{index}>"));
+                let terms = (
+                    name("subject", choices.below(5)),
+                    name("predicate", choices.below(3)),
+                    name("object", choices.below(4)),
+                );
+                added[place].push(terms.clone());
+                let (subject, predicate, object) = terms;
+                let dot = Dot { actor, counter };
+                ops.push(QuadOp::Add {
+                    subject,
+                    predicate,
+                    object,
+                    dot,
+                });
+            }
+            if choices.below(2) == 0 {
+                let known = added[place].len() as u64;
+                let (subject, predicate, object) =
+                    added[place][choices.below(known) as usize].clone();
+                let witnessed = base_clock.clone();
+                ops.push(QuadOp::Remove {
+                    subject,
+                    predicate,
+                    object,
+                    witnessed,
+                });
+            }
+            Batch {
+                graph: shared_graph(place as u64),
+                actor,
+                counter,
+                base_clock,
+                ops,
+                timestamp: chrono::Utc::now(),
+            }
+        })
+        .collect()
+}
+
+fn answers(node: &CraqleNode, sparql: &str) -> Vec<String> {
+    let QueryResults::Solutions(rows) = node.query(&AllowAllAuthorizer, sparql).unwrap() else {
+        panic!("expected rows");
+    };
+    let ordered = |row: &HashMap<String, EncodedTerm>| {
+        format!("{:?}", row.iter().collect::<BTreeMap<_, _>>())
+    };
+    let mut rows: Vec<String> = rows.iter().map(ordered).collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// Everything two nodes must agree on after the same changes.
+fn assert_same(left: &CraqleNode, right: &CraqleNode) {
+    for index in 0..SHARED_GRAPHS {
+        let graph = shared_graph(index);
+        assert_eq!(
+            left.graph_snapshot(&graph).unwrap(),
+            right.graph_snapshot(&graph).unwrap()
+        );
+        assert_eq!(
+            left.graph_diagnostics(&graph).unwrap(),
+            right.graph_diagnostics(&graph).unwrap()
+        );
+    }
+    for sparql in [
+        "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }",
+        "SELECT ?s ?o WHERE { ?s <urn:test:predicate:1> ?o }",
+        "SELECT ?s WHERE { ?s ?p <urn:test:object:2> }",
+        "SELECT ?p (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?p",
+        "SELECT ?a ?b WHERE { ?a <urn:test:predicate:0> ?o . ?b <urn:test:predicate:2> ?o }",
+    ] {
+        assert_eq!(answers(left, sparql), answers(right, sparql), "{sparql}");
+    }
+    for node in [left, right] {
+        let report = node.verify_query_indexes(true).unwrap();
+        assert!(report.valid, "{report:?}");
+    }
+}
+
+/// Parallel authors with failing commits end like the same changes one after another, also after
+/// the node was opened again.
+#[test]
+fn parallel_matches_serial() {
+    let directory = tempfile::tempdir().unwrap();
+    let parallel = open_node(&directory.path().join("parallel"));
+    let serial = open_node(&directory.path().join("serial"));
+    let authors: Vec<Vec<Batch>> = (1..=6).map(|author| author_batches(author, 40)).collect();
+    for batch in authors.iter().flatten() {
+        assert!(serial.merge_batch(batch).unwrap().applied);
+    }
+    let start = Barrier::new(authors.len());
+    std::thread::scope(|scope| {
+        for (author, batches) in authors.iter().enumerate() {
+            let (parallel, start) = (&parallel, &start);
+            scope.spawn(move || {
+                let mut choices = Choices(author as u64 + 99);
+                start.wait();
+                for batch in batches {
+                    match choices.below(12) {
+                        0 => parallel.store.arm_commit_failure(),
+                        1 => parallel.store.arm_index_failure(0),
+                        _ => {}
+                    }
+                    // A failed commit changed nothing, so the change is simply made again.
+                    while parallel.merge_batch(batch).is_err() {}
+                }
+            });
+        }
+    });
+    parallel.store.arm_index_failure(usize::MAX);
+    parallel.wait_query_index().unwrap();
+    assert_same(&parallel, &serial);
+    drop(parallel);
+    let parallel = open_node(&directory.path().join("parallel"));
+    assert_same(&parallel, &serial);
+}
+
+/// While others write, a query sees every commit that ended before it, and only whole commits.
+#[test]
+fn queries_see_commits() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = open_node(directory.path());
+    let graph = GraphId::new("urn:test:pairs");
+    let done = AtomicBool::new(false);
+    let written = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut index = 0;
+            while !done.load(Ordering::SeqCst) {
+                let noise = GraphId::new(&format!("urn:test:noise:{}", index % 20));
+                let subject = format!("urn:test:noise:subject:{index}");
+                let change = insert(
+                    &noise,
+                    [subject.as_str(), "urn:test:noise", "urn:test:value"],
+                );
+                node.apply_unchecked(&noise, vec![change]).unwrap();
+                index += 1;
+            }
+        });
+        scope.spawn(|| {
+            for index in 1..=60 {
+                let value = format!("urn:test:value:{index}");
+                let subject = format!("urn:test:pair:{index}");
+                let pair = ["urn:test:left", "urn:test:right"];
+                let changes =
+                    pair.map(|side| insert(&graph, [subject.as_str(), side, value.as_str()]));
+                node.apply_unchecked(&graph, changes.into()).unwrap();
+                written.store(index, Ordering::SeqCst);
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        while !done.load(Ordering::SeqCst) {
+            let known = written.load(Ordering::SeqCst);
+            let left = answers(&node, "SELECT ?s WHERE { ?s <urn:test:left> ?v }");
+            assert!(
+                left.len() as u64 >= known,
+                "{} rows after {known} commits",
+                left.len()
+            );
+            let whole = answers(
+                &node,
+                "SELECT ?s WHERE { ?s <urn:test:left> ?v FILTER NOT EXISTS { ?s <urn:test:right> ?v } }",
+            );
+            assert!(whole.is_empty(), "a commit was seen in part: {whole:?}");
+        }
+    });
+}
+
+/// Between a commit and the update of the caches, reads of the graph show the commit.
+#[test]
+fn caches_skip_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = open_node(directory.path());
+    let graph = GraphId::new("urn:test:cached");
+    let [subject, predicate] =
+        ["urn:test:subject", "urn:test:predicate"].map(|name| EncodedTerm(format!("<{name}>")));
+    let write = |object: &str| {
+        let change = insert(&graph, ["urn:test:subject", "urn:test:predicate", object]);
+        node.apply_unchecked(&graph, vec![change]).unwrap();
+    };
+    let count = || {
+        let key = crate::store::GraphSubjectPredicate {
+            graph: &graph,
+            subject: &subject,
+            predicate: &predicate,
+        };
+        let page = crate::store::PageRequest {
+            cursor: crate::store::PageCursor::Offset(0),
+            limit: 10,
+        };
+        let (total, _) = node.store.objects_page(key, page).unwrap();
+        let counted = node
+            .store
+            .count_matching_objects(&graph, &subject, &predicate);
+        (total, counted.unwrap())
+    };
+    // A pass of the worker drops cached rows too, which would hide a stale cache.
+    node.store.pause_index_worker(true);
+    write("urn:test:first");
+    node.wait_query_index().unwrap();
+    assert_eq!(count(), (1, 1));
+    node.store.set_commit_stall(Duration::from_millis(500));
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| write("urn:test:second"));
+        while !node.store.commit_stalled() && !writer.is_finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(count(), (2, 2));
+    });
+    assert_eq!(count(), (2, 2));
+}
+
+/// Commits that the worker does not settle in time settle the index themselves.
+#[test]
+fn lag_stays_bounded() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = open_node(directory.path());
+    let graph = GraphId::new("urn:test:lag");
+    let write = |range: std::ops::Range<usize>| {
+        let changes = range.map(|index| {
+            let subject = format!("urn:test:subject:{index}");
+            insert(
+                &graph,
+                [subject.as_str(), "urn:test:predicate", "urn:test:object"],
+            )
+        });
+        node.apply_unchecked(&graph, changes.collect()).unwrap();
+    };
+    let waiting = || node.store.waiting_rows();
+    node.wait_query_index().unwrap();
+    node.store.pause_index_worker(true);
+    write(0..1);
+    assert_eq!(waiting(), 1);
+    // A large change is not left to the worker.
+    write(1..2_000);
+    assert_eq!(waiting(), 0);
+    // Neither is a small one once the oldest change waits for too long.
+    let started = std::time::Instant::now();
+    let mut index = 2_000;
+    loop {
+        write(index..index + 1);
+        index += 1;
+        if waiting() == 0 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the index never caught up"
+        );
+    }
+    node.store.pause_index_worker(false);
+}
+
+/// A receipt states that queries show its change only once the index holds it.
+#[test]
+fn receipt_awaits_index() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = open_node(directory.path());
+    let [batch, other] = [1, 2].map(|author| author_batches(author, 1).remove(0));
+    node.merge_batch(&other).unwrap();
+    node.wait_query_index().unwrap();
+    node.store.pause_index_worker(true);
+    node.merge_batch(&batch).unwrap();
+    let MutationStatus::Known(receipt) = node.replication.receipt_for_batch(&batch).unwrap() else {
+        panic!("a merged batch has a receipt");
+    };
+    let lookup = || MutationLookup {
+        graph: receipt.graph.clone(),
+        id: receipt.id,
+        admission_sequence: Some(receipt.admission_sequence),
+    };
+    let query_view = || match node.mutation_status(&AllowAllAuthorizer, lookup()).unwrap() {
+        MutationStatus::Known(receipt) => receipt.repairs.query_view,
+        status => panic!("the receipt is gone: {status:?}"),
+    };
+    let behind = node.query_index_position().unwrap();
+    assert_eq!(query_view(), RepairOutcome::Pending);
+    assert_eq!(node.store.waiting_rows(), 1);
+
+    assert!(node.wait_query_index().unwrap() > behind);
+    assert_eq!(query_view(), RepairOutcome::Complete);
+    node.store.pause_index_worker(false);
+}
+
 #[cfg(feature = "shacl-core")]
 mod rules {
     use super::{TYPE, insert, open_node};
