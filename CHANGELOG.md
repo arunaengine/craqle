@@ -68,6 +68,10 @@ All notable changes to Craqle are documented here.
   are read from the graph itself. That saves about 40 index rows per small document. A graph that
   grows past the limit gets these rows in one commit and loses them again at half of it. Existing
   indexes are used as they are. Their format is now 6, and earlier releases refuse to open it.
+- A graph of up to 128 quads is one row with its quads, dots, clock, policy, metadata and
+  diagnostics. That saves about ten rows per small document. It gets rows of its own when it grows
+  past that and becomes one row again at a quarter of it. The disk format is now `1.1`: stores of
+  format `1.0` open unchanged, and earlier releases refuse a store that this one has opened.
 - Changes of one graph wait for each other for at most 60 seconds and then fail with a `Conflict`.
   They commit in transactions, also in the functions of the node, so nothing is decided on rows
   that change before the commit.

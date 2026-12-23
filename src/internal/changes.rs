@@ -3,18 +3,20 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard as ReadGuard,
     RwLockWriteGuard as WriteGuard,
 };
 
-use commonstorage::{ByteView, Durability, Error, ErrorKind, Readable, Rows, WriteTransaction};
+use commonstorage::{ByteView, Durability, Error, ErrorKind, Readable, WriteTransaction};
 
 #[cfg(feature = "shacl-core")]
 use super::RulesTurn;
+use super::graph_rows::{GraphKey, GraphRow, GraphSpaces, RowCache, RowWrite, place_rows};
 use super::index_queue::QueuedRows;
-use super::reading::{Keyspace, Role};
+use super::reading::{Keyspace, Role, State};
 use super::{
     GraphStore, GraphTurn, ReceiptsAdded, Result, StoreCore, StoreError, TermId, WriteBatch,
 };
@@ -30,6 +32,8 @@ const CONFLICT_TRIES: usize = 32;
 /// The transaction of a change while a view of the store reads and writes through it.
 pub(crate) struct Lent {
     tx: RwLock<WriteTransaction>,
+    /// Rows of graphs as the transaction sees them.
+    rows: RowCache,
     graphs: BTreeSet<TermId>,
     #[cfg(feature = "shacl-core")]
     rules: RulesHold,
@@ -136,7 +140,7 @@ impl Lent {
                 Some(text) => Ok(Some(text)),
                 None => space.committed().get(key),
             },
-            _ => self.read().get(space.committed(), key),
+            _ => space.read(self, key),
         }
     }
 
@@ -146,14 +150,6 @@ impl Lent {
         keys: &[K],
     ) -> commonstorage::Result<Vec<Option<ByteView>>> {
         self.read().get_many(space.committed(), keys)
-    }
-
-    pub(super) fn range<K, R>(&self, space: &Keyspace, range: R) -> Rows
-    where
-        K: AsRef<[u8]>,
-        R: std::ops::RangeBounds<K>,
-    {
-        self.read().range(space.committed(), range)
     }
 
     fn staged_term(&self, key: &[u8]) -> Option<ByteView> {
@@ -188,6 +184,33 @@ impl Lent {
     #[cfg(feature = "shacl-core")]
     pub(super) fn rules(&self) -> RulesHold {
         self.rules
+    }
+}
+
+impl State for Lent {
+    fn stored(
+        &self,
+        space: &commonstorage::Keyspace,
+        key: &[u8],
+    ) -> commonstorage::Result<Option<ByteView>> {
+        self.read().get(space, key)
+    }
+
+    fn stored_range(
+        &self,
+        space: &commonstorage::Keyspace,
+        range: (Bound<&[u8]>, Bound<&[u8]>),
+    ) -> commonstorage::Rows {
+        self.read().range::<&[u8], _>(space, range)
+    }
+
+    fn graph_row(
+        &self,
+        spaces: &GraphSpaces,
+        graph: GraphKey,
+    ) -> commonstorage::Result<Option<GraphRow>> {
+        let read = || self.read().get(&spaces.rows, graph);
+        self.rows.get_or(graph, read)
     }
 }
 
@@ -256,14 +279,37 @@ impl GraphStore {
         let mut batch = batch;
         let change = GraphChange::of_caller(self, BTreeSet::new());
         self.note_effects(&change.effects, &mut batch);
-        let mut writes = self.db.batch().durability(batch.durability);
-        for (space, key, value) in batch.rows {
-            match value {
-                Some(value) => writes.insert(space, key, value),
-                None => writes.remove(space, key),
+        let outcome = self.write_rows(batch.rows, batch.durability);
+        self.finish_change(change, outcome)
+    }
+
+    /// Commits rows in the form that their graphs have. The caller has the turns of the graphs,
+    /// so a conflict only tells that others wrote at the same time.
+    fn write_rows(&self, rows: Vec<RowWrite>, durability: Durability) -> commonstorage::Result<()> {
+        if !(rows.iter()).any(|(space, key, _)| space.graph_of(key).is_some()) {
+            let mut writes = self.db.batch().durability(durability);
+            for (space, key, value) in rows {
+                match value {
+                    Some(value) => writes.insert(space, key, value),
+                    None => writes.remove(space, key),
+                }
+            }
+            return writes.commit();
+        }
+        let mut tries = 0;
+        loop {
+            let mut tx = self.db.transaction()?.durability(durability);
+            place_rows(
+                &mut tx,
+                rows.clone(),
+                (&RowCache::default(), self.row_quads()),
+            )?;
+            tries += 1;
+            match tx.commit() {
+                Err(error) if error.is_conflict() && tries < CONFLICT_TRIES => {}
+                outcome => return outcome,
             }
         }
-        self.finish_change(change, writes.commit())
     }
 
     /// Commits rows that no cache, index or count of the store depends on.
@@ -271,14 +317,7 @@ impl GraphStore {
         if let Some(lent) = &self.lent {
             return self.commit_lent(lent, batch);
         }
-        let mut writes = self.buffered_batch();
-        for (space, key, value) in batch.rows {
-            match value {
-                Some(value) => writes.insert(space, key, value),
-                None => writes.remove(space, key),
-            }
-        }
-        Ok(writes.commit()?)
+        Ok(self.write_rows(batch.rows, Durability::Buffer)?)
     }
 
     fn commit_lent(&self, lent: &Lent, mut batch: WriteBatch) -> Result<()> {
@@ -288,13 +327,11 @@ impl GraphStore {
         self.note_effects(&lent.effects, &mut batch);
         let mut tx = lent.write();
         lent.written.store(true, Ordering::Relaxed);
-        for (space, key, value) in batch.rows {
-            match value {
-                Some(value) => tx.insert(space, key, value),
-                None => tx.remove(space, key),
-            }
-        }
-        Ok(())
+        Ok(place_rows(
+            &mut tx,
+            batch.rows,
+            (&lent.rows, self.row_quads()),
+        )?)
     }
 
     /// Adds the rows that a batch owes the index and keeps readers of its graphs off the caches.
@@ -490,6 +527,7 @@ impl GraphChange {
         spoil(&mut stand_in, &store.spare_rows);
         let lent = Arc::new(Lent {
             tx: RwLock::new(std::mem::replace(tx, stand_in)),
+            rows: RowCache::default(),
             graphs: self.graphs.clone(),
             #[cfg(feature = "shacl-core")]
             rules: match &self.turns {

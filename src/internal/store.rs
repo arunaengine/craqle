@@ -56,6 +56,8 @@ use commonstorage::{
 
 #[path = "changes.rs"]
 mod changes;
+#[path = "graph_rows.rs"]
+mod graph_rows;
 #[path = "index_queue.rs"]
 mod index_queue;
 #[path = "reading.rs"]
@@ -69,10 +71,11 @@ mod turns;
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent};
 pub(crate) use changes::{GraphChange, Published};
+use graph_rows::{GraphSpaces, Part};
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
 use reading::Role;
-pub(crate) use reading::{Keyspace, Snapshot};
+pub(crate) use reading::{Keyspace, Rows, Snapshot};
 use small_graphs::GraphRows;
 pub(crate) use small_graphs::SmallGraphs;
 use turns::{GraphTurn, GraphTurns};
@@ -1571,6 +1574,8 @@ pub struct StoreCore {
     doubts: Mutex<Vec<Doubt>>,
     next_fence: AtomicU64,
     persist_mode: Durability,
+    /// The rows of small graphs, which `quads`, `graphs` and `log` show as rows of their own.
+    graph_rows: Keyspace,
     qv2_gspo: Keyspace,
     qv2_gpos: Keyspace,
     qv2_spog: Keyspace,
@@ -1619,6 +1624,8 @@ pub struct StoreCore {
     unfit: Mutex<BTreeSet<TermId>>,
     /// The same of an index that is being rebuilt, for the time after it came into use.
     rebuilt_unfit: Mutex<BTreeSet<TermId>>,
+    #[cfg(test)]
+    row_limit: AtomicU64,
     #[cfg(test)]
     small_limit: AtomicU64,
     #[cfg(feature = "shacl-core")]
@@ -8220,9 +8227,18 @@ impl GraphStore {
         let small_rows = write_heavy.small_rows(true);
 
         let terms = space("terms", point_read_heavy, Role::Dictionary)?;
-        let quads = source("quads", small_rows)?;
-        let graphs = source("graphs", point_read_heavy)?;
-        let log = source("log", write_heavy)?;
+        let rows = |name: &str, options| db.keyspace(&format!("{prefix}{name}"), options);
+        let graph_rows = KeyspaceOptions::default().buffer_bytes(WRITE_MEMTABLE_BYTES);
+        let spaces = Arc::new(GraphSpaces {
+            rows: rows("graph_rows", graph_rows)?,
+            state: rows("graphs", point_read_heavy)?,
+            heads: rows("log", write_heavy)?,
+            quads: rows("quads", small_rows)?,
+            database: db.clone(),
+        });
+        let quads = Keyspace::of_graphs(spaces.quads.clone(), Part::Quads, &spaces);
+        let graphs = Keyspace::of_graphs(spaces.state.clone(), Part::State, &spaces);
+        let log = Keyspace::of_graphs(spaces.heads.clone(), Part::Heads, &spaces);
         let receipts = source("mutation_receipts_v1", point_read_heavy)?;
         let receipt_order = source("mutation_receipt_order_v1", point_read_heavy)?;
         let repair_audits = source("repair_audits_v1", point_read_heavy)?;
@@ -8258,6 +8274,7 @@ impl GraphStore {
             doubts: Mutex::default(),
             next_fence: AtomicU64::new(0),
             persist_mode,
+            graph_rows: Keyspace::new(spaces.rows.clone(), Role::Source),
             term_locks: (0..TERM_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
             commit_turns: Arc::default(),
             write_turns: Arc::default(),
@@ -8277,6 +8294,8 @@ impl GraphStore {
             follower: Follower::default(),
             unfit: Mutex::default(),
             rebuilt_unfit: Mutex::default(),
+            #[cfg(test)]
+            row_limit: AtomicU64::new(graph_rows::ROW_QUADS as u64),
             #[cfg(test)]
             small_limit: AtomicU64::new(small_graphs::SMALL_GRAPH),
             #[cfg(feature = "shacl-core")]
@@ -8404,21 +8423,27 @@ impl GraphStore {
                         supported_minor: DISK_FORMAT_VERSION.minor,
                     });
                 }
+                if found.minor < DISK_FORMAT_VERSION.minor {
+                    // Its graphs stay as they are. Only older releases must not open it any more.
+                    self.write_disk_format()?;
+                }
                 Ok(())
             }
-            None if self.authority_spaces_empty()? => {
-                let mut batch = self.buffered_batch();
-                batch.insert(
-                    &self.graphs,
-                    DISK_FORMAT_KEY,
-                    encode_disk_format(DISK_FORMAT_VERSION),
-                );
-                batch.commit()?;
-                self.db.sync(self.persist_mode)?;
-                Ok(())
-            }
+            None if self.authority_spaces_empty()? => self.write_disk_format(),
             None => Err(StoreError::MissingAuthoritativeFormat),
         }
+    }
+
+    fn write_disk_format(&self) -> Result<()> {
+        let mut batch = self.buffered_batch();
+        batch.insert(
+            &self.graphs,
+            DISK_FORMAT_KEY,
+            encode_disk_format(DISK_FORMAT_VERSION),
+        );
+        batch.commit()?;
+        self.db.sync(self.persist_mode)?;
+        Ok(())
     }
 
     fn authority_spaces_empty(&self) -> Result<bool> {
@@ -8717,6 +8742,7 @@ impl GraphStore {
         self.db.sync(self.persist_mode)?;
         for keyspace in [
             &self.terms,
+            &self.graph_rows,
             &self.quads,
             &self.graphs,
             &self.log,

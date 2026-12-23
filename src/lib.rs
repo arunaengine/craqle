@@ -191,8 +191,8 @@ impl DiskFormatVersion {
     }
 }
 
-/// Current authoritative disk format written by Craqle 0.2.
-pub const DISK_FORMAT_VERSION: DiskFormatVersion = DiskFormatVersion::new(1, 0);
+/// Current authoritative disk format. Since 1.1 a small graph is one row; 1.0 is still read.
+pub const DISK_FORMAT_VERSION: DiskFormatVersion = DiskFormatVersion::new(1, 1);
 
 /// Test-only delay widens the publish-before-apply race without shipping it.
 /// Jitter prevents equal delays from preserving writer entry order.
