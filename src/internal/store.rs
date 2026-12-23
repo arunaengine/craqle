@@ -669,6 +669,8 @@ struct TermResolver<'a> {
     allow_allocate: bool,
     resolved: HashMap<TermId, QueryTermId>,
     mappings: Vec<(TermId, QueryTermId)>,
+    /// Dense ids from here on were never given out, so no index row can hold one.
+    first_new: u64,
     next_query_id: u64,
 }
 
@@ -684,6 +686,33 @@ enum IndexCounterKey {
 }
 
 impl IndexCounterKey {
+    fn graph(self) -> Option<QueryTermId> {
+        match self {
+            Self::Graph(graph)
+            | Self::GraphPredicate(graph, _)
+            | Self::GraphPredicateObject(graph, _, _) => Some(graph),
+            Self::Total
+            | Self::UnionDuplicateFree
+            | Self::Predicate(_)
+            | Self::PredicateObject(_, _) => None,
+        }
+    }
+
+    /// Whether an id of the counter was never given out before `first_new`, so that no row has it.
+    fn names_new(self, first_new: u64) -> bool {
+        let new = |term: QueryTermId| term.0 >= first_new;
+        match self {
+            Self::Total | Self::UnionDuplicateFree => false,
+            Self::Graph(term) | Self::Predicate(term) => new(term),
+            Self::GraphPredicate(first, last) | Self::PredicateObject(first, last) => {
+                new(first) || new(last)
+            }
+            Self::GraphPredicateObject(graph, predicate, object) => {
+                new(graph) || new(predicate) || new(object)
+            }
+        }
+    }
+
     fn bytes(self) -> Vec<u8> {
         let mut key = match self {
             Self::Total => return QV_TOTAL_KEY.to_vec(),
@@ -4981,6 +5010,31 @@ impl GraphStore {
         Ok(id)
     }
 
+    /// Whether the dictionary holds the term. Its rows are never removed, so a term that was
+    /// found once needs no second read while it stays in memory.
+    fn term_known(&self, id: TermId, term: &EncodedTerm) -> Result<bool> {
+        let known = self
+            .term_decode_cache
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peek(&id)
+            .cloned();
+        if let Some(known) = known {
+            confirm_stored_term(known.0.as_bytes(), term)?;
+            return Ok(true);
+        }
+        let Some(stored) = self.terms.get(id.to_be_bytes())? else {
+            return Ok(false);
+        };
+        confirm_stored_term(stored.as_ref(), term)?;
+        let bytes = term.0.len().saturating_add(std::mem::size_of::<TermId>());
+        self.term_decode_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id, Arc::new(term.clone()), bytes);
+        Ok(true)
+    }
+
     fn read_graph_meta(&self, graph: TermId) -> Result<Option<StoredGraphMeta>> {
         self.graphs
             .get(graph_meta_key(graph))?
@@ -6072,12 +6126,12 @@ impl GraphStore {
         let Some(next) = resolver.next_query_id.checked_add(1) else {
             return Ok(None);
         };
-        if resolver
-            .snapshot
-            .get(resolver.spaces.query_to_term, query.to_be_bytes())?
-            .is_some()
-        {
-            return Ok(None);
+        if query.0 == resolver.first_new {
+            let taken = query.to_be_bytes().to_vec()..;
+            let ids = resolver.spaces.query_to_term;
+            if resolver.snapshot.range(ids, taken).has_row()? {
+                return Ok(None);
+            }
         }
         resolver.next_query_id = next;
         resolver.resolved.insert(term, query);
@@ -6174,6 +6228,7 @@ impl GraphStore {
             allow_allocate: false,
             resolved: HashMap::new(),
             mappings: Vec::new(),
+            first_new: header.next_query_id,
             next_query_id: header.next_query_id,
         };
         let mut query_transitions = Vec::with_capacity(transitions.len());
@@ -6201,6 +6256,16 @@ impl GraphStore {
                 predicate,
                 object,
             };
+            if [graph, subject, predicate, object]
+                .iter()
+                .any(|term| term.0 >= header.next_query_id)
+            {
+                // Only an insertion gives out ids, and no row holds a new one yet.
+                if transition.is_live {
+                    query_transitions.push((quad, true));
+                }
+                continue;
+            }
             let mut already_desired = true;
             let mut prior_state_all = true;
             for (keyspace, key) in [
@@ -6273,7 +6338,19 @@ impl GraphStore {
 
         let mut counters = Vec::with_capacity(deltas.len() + 1);
         for (counter, delta) in deltas.values() {
+            let new_graph = |graph: QueryTermId| graph.0 >= header.next_query_id;
+            if counter.graph().is_some_and(new_graph) {
+                let Some(value) = Self::adjusted_counter(0, *delta) else {
+                    return Ok(None);
+                };
+                counters.push(IndexCounterUpdate {
+                    key: *counter,
+                    value: (value != 0).then_some(value),
+                });
+                continue;
+            }
             let has_rows = !matches!(counter, IndexCounterKey::Total)
+                && !counter.names_new(header.next_query_id)
                 && self.counter_has_rows(snapshot, spaces, *counter)?;
             let current = match Self::query_index_counter(snapshot, spaces, *counter)? {
                 IndexCounterRead::Missing if !matches!(counter, IndexCounterKey::Total) => {
@@ -6388,16 +6465,24 @@ impl GraphStore {
                 term.to_be_bytes(),
             );
         }
-        for (quad, is_live) in plan.transitions {
-            let keys = [
-                (spaces.gspo, gspo_key(quad)),
-                (spaces.gpos, gpos_key(quad)),
-                (spaces.spog, spog_key(quad)),
-                (spaces.posg, posg_key(quad)),
-                (spaces.ospg, ospg_key(quad)),
-                (spaces.gosp, gosp_key(quad)),
-            ];
-            for (keyspace, key) in keys {
+        type OrderKey = fn(QueryQuad) -> QueryQuadKey;
+        let orders: [(&Keyspace, OrderKey); 6] = [
+            (spaces.gspo, gspo_key),
+            (spaces.gpos, gpos_key),
+            (spaces.spog, spog_key),
+            (spaces.posg, posg_key),
+            (spaces.ospg, ospg_key),
+            (spaces.gosp, gosp_key),
+        ];
+        for (keyspace, order) in orders {
+            // Neighbours in the index are written next to each other.
+            let mut rows: Vec<_> = plan
+                .transitions
+                .iter()
+                .map(|(quad, is_live)| (order(*quad), *is_live))
+                .collect();
+            rows.sort_unstable();
+            for (key, is_live) in rows {
                 if is_live {
                     batch.insert(keyspace, key, Vec::<u8>::new());
                 } else {
