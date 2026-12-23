@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
 
-use commonstorage::{ByteView, Error, ErrorKind, Readable, Result, WriteTransaction};
+use commonstorage::{ByteView, Database, Error, ErrorKind, Readable, Result, WriteTransaction};
 
 use super::TermId;
 use super::single_row::{Input, put_number};
@@ -44,6 +44,7 @@ pub(super) type RowKey = [u8; 25];
 /// Texts of terms whose rows are not written yet.
 pub(super) struct WaitingTexts {
     waiting: RwLock<Waiting>,
+    database: Database,
     /// Holds the queue, which tells whether a change that brought a text is committed.
     queue: commonstorage::Keyspace,
 }
@@ -131,9 +132,12 @@ impl TermChange {
 }
 
 impl WaitingTexts {
-    pub(super) fn new(queue: commonstorage::Keyspace) -> Self {
-        let waiting = RwLock::default();
-        Self { waiting, queue }
+    pub(super) fn new(database: Database, queue: commonstorage::Keyspace) -> Self {
+        Self {
+            waiting: RwLock::default(),
+            database,
+            queue,
+        }
     }
 
     fn read<T>(&self, look: impl FnOnce(&Waiting) -> T) -> T {
@@ -148,8 +152,12 @@ impl WaitingTexts {
         self.read(|waiting| Some(Arc::clone(&waiting.texts.get(&id)?.text)))
     }
 
-    /// The text of a term if a commit brought it along.
-    pub(super) fn committed(&self, id: TermId) -> Result<Option<Arc<str>>> {
+    /// The text of a term that is stored in `terms` or that a commit brought along.
+    pub(super) fn committed(
+        &self,
+        terms: &commonstorage::Keyspace,
+        id: TermId,
+    ) -> Result<Option<ByteView>> {
         let known = self.read(|waiting| {
             let known = waiting.texts.get(&id)?;
             let rows = if known.committed {
@@ -157,25 +165,31 @@ impl WaitingTexts {
             } else {
                 &known.rows
             };
-            Some((Arc::clone(&known.text), rows.to_vec()))
+            Some((ByteView::from(known.text.as_bytes()), rows.to_vec()))
         });
-        let Some((text, rows)) = known else {
-            return Ok(None);
+        let text = |row: Option<ByteView>| -> Result<Option<ByteView>> {
+            Ok((row.map(TermRow::open).transpose()?).and_then(|row| row.show(Face::Text)))
         };
-        if rows.is_empty() {
-            return Ok(Some(text));
-        }
+        let (waiting, rows) = match known {
+            Some((text, rows)) if rows.is_empty() => return Ok(Some(text)),
+            Some(known) => known,
+            // The index forgets a text only after the commit that wrote its row.
+            None => return text(terms.get(id.to_be_bytes())?),
+        };
+        // The index may be writing the row now. Only one state tells whether it has replaced the
+        // row of the queue, since two reads can see a part of its commit.
+        let state = self.database.snapshot();
         for row in rows {
-            if self.queue.contains_key(row)? {
+            if state.contains_key(&self.queue, row)? {
                 self.write(|waiting| {
                     if let Some(known) = waiting.texts.get_mut(&id) {
                         known.committed = true;
                     }
                 });
-                return Ok(Some(text));
+                return Ok(Some(waiting));
             }
         }
-        Ok(None)
+        text(state.get(terms, id.to_be_bytes())?)
     }
 
     /// Keeps the texts that a row of the queue brings along, before it is committed.
@@ -323,6 +337,37 @@ mod tests {
             assert!(row.ids[0].is_some());
             node.wait_query_index().unwrap();
             assert_eq!(node.store.follower.texts.count(), 0);
+        });
+    }
+
+    /// A term is known from its commit on, also at the moment when the index writes its row and
+    /// takes the text out of the queue.
+    #[test]
+    fn terms_stay_known() {
+        each_database(|folder, kind| {
+            let database = open_database(folder, kind);
+            let node = open_node(&database, "graphs/").unwrap();
+            stop_search(&node);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let ended = || done.load(std::sync::atomic::Ordering::SeqCst);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !ended() {
+                        node.wait_query_index().unwrap();
+                    }
+                });
+                for index in 0..1_500 {
+                    let graph = graph(&format!("known:{index}"));
+                    let change = insert(&graph, ["urn:s", "urn:p", graph.as_str()]);
+                    node.apply_unchecked(&graph, vec![change]).unwrap();
+                    let name = EncodedTerm::from_named_node(&graph.0);
+                    for _ in 0..40 {
+                        let known = node.store.lookup_term(&name).unwrap();
+                        assert!(known.is_some(), "term {index} was lost for a moment");
+                    }
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
         });
     }
 

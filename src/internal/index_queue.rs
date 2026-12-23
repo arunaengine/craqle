@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use commonstorage::ByteView;
+use commonstorage::{ByteView, Database};
 
 use super::dictionary::WaitingTexts;
 use super::{
@@ -158,7 +158,7 @@ struct CoveredState {
 
 impl Follower {
     /// `queue` is the keyspace that holds the queue.
-    pub(super) fn new(queue: &commonstorage::Keyspace) -> Self {
+    pub(super) fn new(database: &Database, queue: commonstorage::Keyspace) -> Self {
         Self {
             rows: Mutex::default(),
             covered: Mutex::default(),
@@ -166,7 +166,7 @@ impl Follower {
             attached: AtomicBool::new(false),
             woken: Mutex::default(),
             changed: Condvar::new(),
-            texts: Arc::new(WaitingTexts::new(queue.clone())),
+            texts: Arc::new(WaitingTexts::new(database.clone(), queue)),
             #[cfg(test)]
             failure_after: AtomicUsize::new(usize::MAX),
             #[cfg(test)]

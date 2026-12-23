@@ -8092,7 +8092,7 @@ impl GraphStore {
             Ok(Keyspace::with_counters(meta, counts))
         };
 
-        let follower = Follower::new(&rows("qv2_meta", point_read_heavy)?);
+        let follower = Follower::new(&db, rows("qv2_meta", point_read_heavy)?);
         let dictionary = rows("terms", point_read_heavy)?;
         let face = |face| Keyspace::of_terms(dictionary.clone(), face, &follower.texts);
         let terms = face(Face::Text);

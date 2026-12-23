@@ -217,14 +217,10 @@ impl Keyspace {
         if let Some(text) = self.lent.as_ref().and_then(|lent| lent.staged_term(&key)) {
             return Ok(Some(text));
         }
-        // The index writes a row before it forgets the text, so this order misses none.
-        if let Layout::Terms(_, texts) = &self.layout
-            && let Some(text) = texts.committed(id)?
-        {
-            return Ok(Some(text.as_bytes().into()));
+        match &self.layout {
+            Layout::Terms(_, texts) => texts.committed(&self.rows, id),
+            _ => self.rows.get(key),
         }
-        let row = self.rows.get(key)?.map(TermRow::open).transpose()?;
-        Ok(row.and_then(|row| row.show(Face::Text)))
     }
 
     /// Removes all rows at once, which only a keyspace that shares its rows with nobody can do.
