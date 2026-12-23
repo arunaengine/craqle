@@ -3030,14 +3030,9 @@ impl SearchIndex {
         let rebuild_pending = pass.store.search_coverage()?.is_none_or(|coverage| {
             coverage.index_id != self.index_id || coverage.rebuild.is_some()
         });
+        let mut ready = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
-            if prepared_bytes.saturating_add(caches.orphan_bytes) >= prepare_limit {
-                // The rest stays queued: acknowledging entries this pass never
-                // prepared would drop their updates permanently.
-                pass.progress.remaining = true;
-                break;
-            }
             if !seen.insert((entry.graph.clone(), entry.subject)) {
                 pass.progress.remaining = true;
                 continue;
@@ -3074,12 +3069,25 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 continue;
             }
-            let switched = pass.store.ensure_search_generation(&GenerationRequest {
-                index_id: self.index_id,
-                graph: entry.graph.clone(),
-            })?;
+            ready.push((entry, id));
+        }
+        let graphs: HashSet<&GraphId> = ready.iter().map(|(entry, _)| &entry.graph).collect();
+        let graphs: Vec<GraphId> = graphs.into_iter().cloned().collect();
+        let switches = (pass.store).ensure_search_generations(self.index_id, &graphs)?;
+        let mut generations = HashMap::with_capacity(switches.len());
+        for switched in switches {
             self.apply_switch(&switched);
-            let Some(generation) = switched.active else {
+            generations.insert(switched.graph, switched.active);
+        }
+        for (entry, id) in ready {
+            self.check_cancel(&pass.control)?;
+            if prepared_bytes.saturating_add(caches.orphan_bytes) >= prepare_limit {
+                // The rest stays queued: acknowledging entries this pass never
+                // prepared would drop their updates permanently.
+                pass.progress.remaining = true;
+                break;
+            }
+            let Some(generation) = generations.get(&entry.graph).copied().flatten() else {
                 pass.progress.remaining = true;
                 continue;
             };
@@ -7133,12 +7141,9 @@ mod tests {
         let search_path = dir.path().join("staged-search");
         let search = Arc::new(SearchIndex::open(&search_path).unwrap());
         assert!(search.bind_store(&store).unwrap().is_some());
-        let switched = store
-            .ensure_search_generation(&GenerationRequest {
-                index_id: search.index_id,
-                graph: graph.clone(),
-            })
-            .unwrap();
+        let graphs = std::slice::from_ref(&graph);
+        let switches = store.ensure_search_generations(search.index_id, graphs);
+        let switched = switches.unwrap().remove(0);
         search.apply_switch(&switched);
         {
             let mut writer = search.writer().unwrap();

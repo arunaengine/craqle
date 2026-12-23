@@ -1142,7 +1142,6 @@ struct SearchRebuildScan {
 
 #[cfg(feature = "search")]
 struct ManifestChange<'a> {
-    index_id: [u8; 16],
     graph: &'a GraphId,
     previous: Option<GenerationId>,
     active: Option<GenerationId>,
@@ -10945,8 +10944,12 @@ impl GraphStore {
         let Some(cursor) = self.queue_id_cursor(id)? else {
             return Ok(());
         };
+        let key = search_failure_key(cursor);
+        if !self.search_meta.contains_key(key)? {
+            return Ok(());
+        }
         let mut batch = self.buffered_batch();
-        batch.remove(&self.search_meta, search_failure_key(cursor));
+        batch.remove(&self.search_meta, key);
         self.commit_fjall_batch(batch)
     }
 
@@ -11025,6 +11028,7 @@ impl GraphStore {
     fn next_search_generation(
         &self,
         batch: &mut commonstorage::WriteBatch,
+        count: usize,
     ) -> Result<GenerationId> {
         let next = self
             .search_meta
@@ -11033,9 +11037,11 @@ impl GraphStore {
             .transpose()?
             .unwrap_or(1)
             .max(1);
-        let following = next.checked_add(1).ok_or(StoreError::InvalidSearchState(
-            "search-generation-exhausted",
-        ))?;
+        let following = next
+            .checked_add(count as u64)
+            .ok_or(StoreError::InvalidSearchState(
+                "search-generation-exhausted",
+            ))?;
         batch.insert(&self.search_meta, SEARCH_NEXT_KEY, following.to_be_bytes());
         Ok(GenerationId(next))
     }
@@ -11061,51 +11067,53 @@ impl GraphStore {
     fn stage_manifest(
         &self,
         batch: &mut commonstorage::WriteBatch,
-        change: ManifestChange<'_>,
+        (index_id, changes): ([u8; 16], &[ManifestChange<'_>]),
     ) -> Result<()> {
         let stored = self
             .search_meta
             .get(SEARCH_MANIFEST_KEY)?
             .and_then(|value| postcard::from_bytes::<StoredManifest>(value.as_ref()).ok())
             .filter(|manifest| {
-                manifest.format == SEARCH_META_FORMAT && manifest.index_id == change.index_id
+                manifest.format == SEARCH_META_FORMAT && manifest.index_id == index_id
             });
         let had_manifest = stored.is_some();
         let mut manifest = stored.unwrap_or(StoredManifest {
             format: SEARCH_META_FORMAT,
-            index_id: change.index_id,
+            index_id,
             count: 0,
             hash: [0; 32],
             epoch: 0,
         });
-        if let Some(previous) = change
-            .previous
-            .filter(|_| had_manifest && manifest.count != 0)
-        {
-            let row = Self::generation_hash(change.graph, previous);
-            for (current, removed) in manifest.hash.iter_mut().zip(row) {
-                *current ^= removed;
+        for change in changes {
+            if let Some(previous) = change
+                .previous
+                .filter(|_| had_manifest && manifest.count != 0)
+            {
+                let row = Self::generation_hash(change.graph, previous);
+                for (current, removed) in manifest.hash.iter_mut().zip(row) {
+                    *current ^= removed;
+                }
+                manifest.count =
+                    manifest
+                        .count
+                        .checked_sub(1)
+                        .ok_or(StoreError::InvalidSearchState(
+                            "search-manifest-count-underflow",
+                        ))?;
             }
-            manifest.count =
-                manifest
-                    .count
-                    .checked_sub(1)
-                    .ok_or(StoreError::InvalidSearchState(
-                        "search-manifest-count-underflow",
-                    ))?;
-        }
-        if let Some(active) = change.active {
-            let row = Self::generation_hash(change.graph, active);
-            for (current, added) in manifest.hash.iter_mut().zip(row) {
-                *current ^= added;
+            if let Some(active) = change.active {
+                let row = Self::generation_hash(change.graph, active);
+                for (current, added) in manifest.hash.iter_mut().zip(row) {
+                    *current ^= added;
+                }
+                manifest.count =
+                    manifest
+                        .count
+                        .checked_add(1)
+                        .ok_or(StoreError::InvalidSearchState(
+                            "search-manifest-count-overflow",
+                        ))?;
             }
-            manifest.count =
-                manifest
-                    .count
-                    .checked_add(1)
-                    .ok_or(StoreError::InvalidSearchState(
-                        "search-manifest-count-overflow",
-                    ))?;
         }
         manifest.epoch = manifest
             .epoch
@@ -11348,71 +11356,72 @@ impl GraphStore {
     }
 
     #[cfg(feature = "search")]
-    pub(crate) fn ensure_search_generation(
+    /// The active generation of each graph. Those without one get it in one commit for all.
+    pub(crate) fn ensure_search_generations(
         &self,
-        req: &GenerationRequest,
-    ) -> Result<GenerationSwitch> {
+        index_id: [u8; 16],
+        graphs: &[GraphId],
+    ) -> Result<Vec<GenerationSwitch>> {
         let _queue = self.fts_queue_guard();
-        if !self.contains_graph(&req.graph)? || self.graph_tombstoned(&req.graph)? {
-            return Err(StoreError::GraphNotFound(req.graph.to_string()));
-        }
-        if let Some(stored) = self.stored_generation(&req.graph)?
-            && stored.format == SEARCH_META_FORMAT
-            && stored.index_id == req.index_id
-            && let Some(active) = stored.generation.active
-        {
-            return Ok(GenerationSwitch {
-                graph: req.graph.clone(),
-                previous: Some(active),
-                active: Some(active),
-                covered: stored.generation.covered,
+        let mut switches = Vec::with_capacity(graphs.len());
+        // What the manifest counts so far for each graph.
+        let mut replaced = Vec::with_capacity(graphs.len());
+        for graph in graphs {
+            if !self.contains_graph(graph)? || self.graph_tombstoned(graph)? {
+                return Err(StoreError::GraphNotFound(graph.to_string()));
+            }
+            let stored = self.stored_generation(graph)?;
+            let listed = stored.as_ref().filter(|stored| stored.index_id == index_id);
+            let known = listed.filter(|stored| stored.format == SEARCH_META_FORMAT);
+            replaced.push(listed.and_then(|stored| stored.generation.active));
+            switches.push(GenerationSwitch {
+                graph: graph.clone(),
+                previous: stored.as_ref().and_then(|stored| stored.generation.active),
+                active: known.and_then(|stored| stored.generation.active),
+                covered: known.map_or(0, |stored| stored.generation.covered),
             });
         }
-        let mut batch = self.buffered_batch();
-        let current = self.stored_generation(&req.graph)?;
-        let previous = current.as_ref().and_then(|stored| stored.generation.active);
-        if let Some(generation) = previous {
-            self.queue_search_cleanup(
-                &mut batch,
-                &CleanupJob {
-                    graph: req.graph.clone(),
-                    generation,
-                },
-            )?;
+        let count = (switches.iter())
+            .filter(|switch| switch.active.is_none())
+            .count();
+        if count == 0 {
+            return Ok(switches);
         }
-        let active = self.next_search_generation(&mut batch)?;
-        let generation = GraphGeneration {
-            graph: req.graph.clone(),
-            active: Some(active),
-            covered: 0,
-        };
-        batch.insert(
-            &self.search_meta,
-            search_generation_key(&req.graph),
-            encode_search_generation(&StoredGeneration {
-                format: SEARCH_META_FORMAT,
-                index_id: req.index_id,
-                generation: generation.clone(),
-            })?,
-        );
-        self.stage_manifest(
-            &mut batch,
-            ManifestChange {
-                index_id: req.index_id,
-                graph: &req.graph,
-                previous: current
-                    .filter(|stored| stored.index_id == req.index_id)
-                    .and_then(|stored| stored.generation.active),
-                active: Some(active),
-            },
-        )?;
+        let mut batch = self.buffered_batch();
+        let first = self.next_search_generation(&mut batch, count)?;
+        let mut changes = Vec::with_capacity(count);
+        let missing = switches.iter_mut().zip(replaced);
+        let missing = missing.filter(|(switch, _)| switch.active.is_none());
+        for ((switch, replaced), active) in missing.zip(first.0..) {
+            if let Some(generation) = switch.previous {
+                let graph = switch.graph.clone();
+                self.queue_search_cleanup(&mut batch, &CleanupJob { graph, generation })?;
+            }
+            switch.active = Some(GenerationId(active));
+            switch.covered = 0;
+            let generation = GraphGeneration {
+                graph: switch.graph.clone(),
+                active: switch.active,
+                covered: 0,
+            };
+            batch.insert(
+                &self.search_meta,
+                search_generation_key(&switch.graph),
+                encode_search_generation(&StoredGeneration {
+                    format: SEARCH_META_FORMAT,
+                    index_id,
+                    generation,
+                })?,
+            );
+            changes.push(ManifestChange {
+                graph: &switch.graph,
+                previous: replaced,
+                active: switch.active,
+            });
+        }
+        self.stage_manifest(&mut batch, (index_id, &changes))?;
         self.commit_fjall_batch(batch)?;
-        Ok(GenerationSwitch {
-            graph: req.graph.clone(),
-            previous,
-            active: Some(active),
-            covered: 0,
-        })
+        Ok(switches)
     }
 
     /// Graph generations of every in-flight search stage of one index.
@@ -11467,7 +11476,7 @@ impl GraphStore {
                 },
             )?;
         }
-        let generation = self.next_search_generation(&mut batch)?;
+        let generation = self.next_search_generation(&mut batch, 1)?;
         let job = StageJob {
             graph: req.graph.clone(),
             target: req.target,
@@ -11600,12 +11609,14 @@ impl GraphStore {
         batch.remove(&self.search_meta, search_stage_key(&job.graph));
         self.stage_manifest(
             &mut batch,
-            ManifestChange {
-                index_id: stored.index_id,
-                graph: &job.graph,
-                previous,
-                active: Some(job.generation),
-            },
+            (
+                stored.index_id,
+                &[ManifestChange {
+                    graph: &job.graph,
+                    previous,
+                    active: Some(job.generation),
+                }],
+            ),
         )?;
         if let Some(previous) = previous.filter(|previous| *previous != job.generation) {
             self.queue_search_cleanup(
@@ -11654,12 +11665,14 @@ impl GraphStore {
         batch.remove(&self.search_meta, search_stage_key(&req.graph));
         self.stage_manifest(
             &mut batch,
-            ManifestChange {
-                index_id: req.index_id,
-                graph: &req.graph,
-                previous,
-                active: None,
-            },
+            (
+                req.index_id,
+                &[ManifestChange {
+                    graph: &req.graph,
+                    previous,
+                    active: None,
+                }],
+            ),
         )?;
         for generation in previous
             .into_iter()
@@ -14138,25 +14151,19 @@ mod tests {
         store.create_graph(&first).unwrap();
         store.create_graph(&second).unwrap();
         let index_id = [7; 16];
-        let first = store
-            .ensure_search_generation(&GenerationRequest {
-                index_id,
-                graph: first,
-            })
-            .unwrap()
-            .active
-            .unwrap();
-        let second = store
-            .ensure_search_generation(&GenerationRequest {
-                index_id,
-                graph: second,
-            })
-            .unwrap()
-            .active
-            .unwrap();
-        assert_ne!(first.0, 0);
-        assert_ne!(second.0, 0);
-        assert_ne!(first, second);
+        let third = GraphId::new("urn:test:search-generation-three");
+        store.create_graph(&third).unwrap();
+        let active = |graphs: &[GraphId]| -> Vec<u64> {
+            let switches = store.ensure_search_generations(index_id, graphs).unwrap();
+            let active = switches.into_iter().map(|switch| switch.active.unwrap().0);
+            active.collect()
+        };
+        let started = store.database().sequence().unwrap();
+        let together = active(&[first.clone(), second.clone()]);
+        assert_eq!(store.database().sequence().unwrap(), started + 1);
+        assert_eq!(together, [1, 2]);
+        assert_eq!(active(&[second, third, first]), [2, 3, 1]);
+        assert_eq!(store.search_manifest_digest(index_id).unwrap().count, 3);
     }
 
     #[test]
