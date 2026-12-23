@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::core::{
     ActorId, Batch, ContextTag, CrateRenderHints, CrateViolation, Dot, EncodedTerm, EventId,
-    GraphDiagnostics, GraphId, GraphReplicaSnapshot, GraphTombstone, MaterializedQuadChange,
-    QuadOp, SnapshotQuadState, TaggedGraphPolicy, TaggedRenderHints,
-    UnsupportedRdfStarTerm as RdfStarError, VectorClock,
+    GraphDiagnostics, GraphId, GraphPolicy, GraphReplicaSnapshot, GraphTombstone,
+    MaterializedQuadChange, PolicyTag, QuadOp, SnapshotQuadState, TaggedGraphPolicy,
+    TaggedRenderHints, UnsupportedRdfStarTerm as RdfStarError, VectorClock,
 };
 #[cfg(feature = "shacl-core")]
 use crate::rdf_read::StoreReadView;
@@ -288,6 +288,8 @@ pub(crate) struct PolicyMutation<'a> {
     pub graph: &'a GraphId,
     pub tagged: TaggedGraphPolicy,
     pub publish: bool,
+    /// Whether the commit itself reaches the configured durability.
+    pub persist: bool,
     #[cfg(test)]
     pub before_apply: Option<fn()>,
 }
@@ -594,6 +596,14 @@ impl ReplicationEngine {
             armed_bind_failure: std::sync::atomic::AtomicBool::new(false),
             #[cfg(all(test, feature = "shacl-core"))]
             settle_failure_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// This engine with other dots for the local writes of its view.
+    pub(crate) fn authored_by(&self, actor: ActorId) -> Self {
+        Self {
+            actor,
+            ..self.within(&self.store)
         }
     }
 
@@ -1146,7 +1156,7 @@ impl ReplicationEngine {
             search_token: None,
             repair_graphs: Vec::new(),
             source: crate::sync::SourceOutcome::Applied,
-            persistence: crate::sync::PersistenceOutcome::Pending,
+            persistence: self.stated_persistence(request.persist),
             repairs: settled_repairs(),
             source_version: digest,
             updated_unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
@@ -1205,6 +1215,56 @@ impl ReplicationEngine {
             )
             .map(Some)
             .map_err(MergeError::Store)
+    }
+
+    /// Stores a policy unless the graph has it already.
+    pub(crate) fn update_policy(
+        &self,
+        write: crate::PolicyWrite<'_>,
+    ) -> Result<Option<crate::sync::MutationReceipt>, UpdateError> {
+        let previous = self.store.graph_tagged_policy(write.graph)?;
+        let policy = write.policy.normalized();
+        if self.store.contains_graph(write.graph)? && previous.policy == policy {
+            return Ok(None);
+        }
+        let tagged = TaggedGraphPolicy {
+            policy,
+            tag: PolicyTag::next_local(previous.tag, self.actor),
+        };
+        self.set_policy(PolicyMutation {
+            graph: write.graph,
+            tagged,
+            publish: write.durability.publishes_irokle(),
+            persist: self.store.is_view() && write.durability.persists_store(),
+            #[cfg(test)]
+            before_apply: Some(crate::stall_publish_apply),
+        })
+    }
+
+    /// What a write of a graph stores with its content: the policy, if it is a new one.
+    pub(crate) fn policy_settings(
+        &self,
+        policy: (&GraphId, &GraphPolicy),
+        persist: bool,
+    ) -> crate::store::Result<CommitSettings> {
+        let (graph, policy) = policy;
+        let previous = self.store.graph_tagged_policy(graph)?;
+        let known = previous.policy == *policy && self.store.contains_graph(graph)?;
+        Ok(CommitSettings {
+            policy: (!known).then(|| TaggedGraphPolicy {
+                policy: policy.clone(),
+                tag: PolicyTag::next_local(previous.tag, self.actor),
+            }),
+            persist,
+        })
+    }
+
+    /// What the receipt of a change states whose commit reaches the configured durability or not.
+    fn stated_persistence(&self, persist: bool) -> crate::sync::PersistenceOutcome {
+        match persist {
+            true => self.store.persistence_outcome(),
+            false => crate::sync::PersistenceOutcome::Pending,
+        }
     }
 
     pub(crate) fn delete_graph(
@@ -1290,7 +1350,7 @@ impl ReplicationEngine {
             search_token: None,
             repair_graphs,
             source: crate::sync::SourceOutcome::Applied,
-            persistence: crate::sync::PersistenceOutcome::Pending,
+            persistence: self.stated_persistence(self.store.is_view()),
             repairs: delete_repairs(),
             source_version: digest,
             updated_unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
@@ -3229,7 +3289,13 @@ impl ReplicationEngine {
         };
 
         #[cfg(feature = "shacl-core")]
-        if applied {
+        if applied && self.store.is_view() {
+            self.store.owe_rules(RuleWork {
+                graph: graph.clone(),
+                receipt: Some(id),
+                concerned: repair_graphs,
+            });
+        } else if applied {
             let settled = self.settle_current_post(graph);
             self.settle_shacl_graphs(&repair_graphs, (!settled).then_some(graph));
             if let Err(error) = self.complete_shacl(id, settled) {
@@ -3397,6 +3463,17 @@ impl ReplicationEngine {
         snapshot: &GraphReplicaSnapshot,
         receipt: Option<&crate::sync::MutationReceipt>,
     ) -> Result<bool, MergeError> {
+        self.in_change(&snapshot.graph, |engine| {
+            engine.stage_join(snapshot, receipt)
+        })
+    }
+
+    /// Stages the join with its diagnostics in the change of this view.
+    fn stage_join(
+        &self,
+        snapshot: &GraphReplicaSnapshot,
+        receipt: Option<&crate::sync::MutationReceipt>,
+    ) -> Result<bool, MergeError> {
         let graph = &snapshot.graph;
         let snapshot = &*canonical_snapshot(snapshot);
         // An absent dot covered by the other pre-merge clock is an observed removal.
@@ -3506,29 +3583,13 @@ impl ReplicationEngine {
         {
             receipt.repairs.search = crate::sync::RepairOutcome::NotRequired;
         }
-        let _receipt_guard = staged_receipt
-            .as_ref()
-            .map(|receipt| self.store.receipt_guard(&receipt.id));
         if let Some(receipt) = &staged_receipt
             && self.store.stage_receipt(&mut batch, receipt)?.is_some()
         {
             return Err(MergeError::Store(crate::store::StoreError::ReceiptConflict));
         }
         self.store.commit(batch)?;
-        drop(_receipt_guard);
-        if let Err(error) = self.recompute_graph_diagnostics(graph) {
-            if let Some(receipt) = staged_receipt
-                .as_ref()
-                .and_then(|receipt| self.store.mutation_receipt(&receipt.id).ok().flatten())
-            {
-                return Err(MergeError::Accepted {
-                    receipt: Box::new(receipt),
-                    error_kind: error.kind(),
-                    reason: error.to_string(),
-                });
-            }
-            return Err(MergeError::Store(error));
-        }
+        self.recompute_graph_diagnostics(graph)?;
         if let Some(receipt) = &staged_receipt {
             self.complete_diagnostics(receipt.id)?;
         }

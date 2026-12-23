@@ -507,22 +507,19 @@ impl RoCrateManager {
             .any(|(predicate, _)| predicate == conforms_to))
     }
 
-    /// Create a new RO-Crate with its base entities.
-    pub(crate) fn create_crate(
+    /// Create the RO-Crate that `request` describes. Its policy comes with the settings.
+    pub(crate) fn create_from(
         &self,
-        graph_id: GraphId,
-        name: &str,
-        description: &str,
-        date_published: &str,
-        license: Option<&str>,
+        request: &crate::CreateCrateRequest,
+        version: RoCrateVersion,
     ) -> Result<Batch, RoCrateError> {
         self.create_crate_version(
-            graph_id,
-            name,
-            description,
-            date_published,
-            license,
-            RoCrateVersion::default(),
+            request.graph.clone(),
+            &request.name,
+            &request.description,
+            &request.date_published,
+            request.license.as_deref(),
+            version,
         )
     }
 

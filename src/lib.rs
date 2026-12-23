@@ -70,6 +70,9 @@ mod auth;
 mod history;
 #[cfg(feature = "shacl-core")]
 pub mod shacl;
+mod staged;
+#[cfg(test)]
+mod staged_tests;
 mod sync;
 
 use std::collections::HashMap;
@@ -151,6 +154,7 @@ pub use history::{
     HistoryPage, HistoryProjection, HistoryRestore, HistoryRestored,
 };
 pub use irokle;
+pub use staged::{ChangeWriter, PublishedChange, QuadWrite, StagedChange};
 
 /// Stable high-level classification for public Craqle failures.
 /// Use [`CraqleError::kind`] for durable control flow.
@@ -392,7 +396,8 @@ type GraphLockHook = Box<dyn FnOnce(&CraqleNode) + Send>;
 /// Request-path durability policy for callers with an external durable WAL.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CraqleRequestDurability {
-    /// Persist Craqle's graph store with its configured mode before returning.
+    /// Persist Craqle's graph store with its configured mode before returning. In a
+    /// [`StagedChange`] the commit of its owner has to do that.
     #[default]
     Durable,
     /// Apply locally but let the caller's already-durable WAL drive recovery.
@@ -941,12 +946,29 @@ impl SearchWorkerMessage {
     allow(dead_code, reason = "flushes need search")
 )]
 struct SearchUpdateWorker {
-    sender: mpsc::SyncSender<SearchWorkerMessage>,
+    waker: SearchWaker,
     store: Arc<GraphStore>,
-    wake_pending: Arc<AtomicBool>,
-    stopping: Arc<AtomicBool>,
     pending: Arc<AtomicUsize>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Tells the search worker about new work, from any thread and without waiting for it.
+#[derive(Clone)]
+struct SearchWaker {
+    sender: mpsc::SyncSender<SearchWorkerMessage>,
+    pending: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl SearchWaker {
+    fn wake(&self) {
+        if self.stopping.load(Ordering::Acquire) || self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.sender.try_send(SearchWorkerMessage::Wake).is_err() {
+            self.pending.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl SearchUpdateWorker {
@@ -967,18 +989,20 @@ impl SearchUpdateWorker {
         };
         let handle = std::thread::spawn(move || run_search_worker(receiver, ctx));
         Self {
-            sender,
+            waker: SearchWaker {
+                sender,
+                pending: wake_pending,
+                stopping,
+            },
             store,
-            wake_pending,
-            stopping,
             pending: Arc::new(AtomicUsize::new(0)),
             handle: Some(handle),
         }
     }
 
     fn stop(&self) {
-        if !self.stopping.swap(true, Ordering::AcqRel) {
-            let _ = self.sender.try_send(SearchWorkerMessage::Stop);
+        if !self.waker.stopping.swap(true, Ordering::AcqRel) {
+            let _ = self.waker.sender.try_send(SearchWorkerMessage::Stop);
         }
     }
 
@@ -1013,15 +1037,6 @@ impl SearchUpdateWorker {
         }
     }
 
-    fn wake(&self) {
-        if self.stopping.load(Ordering::Acquire) || self.wake_pending.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        if self.sender.try_send(SearchWorkerMessage::Wake).is_err() {
-            self.wake_pending.store(false, Ordering::Release);
-        }
-    }
-
     fn flush(&self) -> Result<()> {
         self.flush_with(&SearchFlushOptions::default()).map(|_| ())
     }
@@ -1037,7 +1052,7 @@ impl SearchUpdateWorker {
             self.store.catch_up_index()?;
             let target = self.store.current_dirty_token();
             let failure = |reason| CraqleError::SearchWait { target, reason };
-            if self.stopping.load(Ordering::Acquire) {
+            if self.waker.stopping.load(Ordering::Acquire) {
                 return Err(failure(SearchWaitError::Stopped));
             }
             if options.cancellation.is_cancelled() {
@@ -1052,7 +1067,7 @@ impl SearchUpdateWorker {
                 pending: self.pending.clone(),
                 released: AtomicBool::new(false),
             });
-            let control = search::queue::DrainControl::with_stop(self.stopping.clone());
+            let control = search::queue::DrainControl::with_stop(self.waker.stopping.clone());
             let _waiter = FlushWaiter {
                 control: control.clone(),
                 permit: permit.clone(),
@@ -1066,7 +1081,8 @@ impl SearchUpdateWorker {
                 reply,
                 _permit: Some(permit),
             };
-            self.sender
+            self.waker
+                .sender
                 .try_send(SearchWorkerMessage::Flush(request))
                 .map_err(|error| {
                     failure(match error {
@@ -1506,12 +1522,14 @@ struct BatchFinish<'a> {
     durability: CraqleRequestDurability,
 }
 
-struct CrateBuild<'a> {
-    auth: &'a dyn Authorizer,
-    request: CreateCrateRequest,
-    durability: CraqleRequestDurability,
-    actor: Option<ActorId>,
-    version: RoCrateVersion,
+/// A new RO-Crate for [`ChangeWriter::create_crate`].
+#[derive(Clone, Debug)]
+pub struct CrateWrite {
+    pub request: CreateCrateRequest,
+    pub version: RoCrateVersion,
+    pub durability: CraqleRequestDurability,
+    /// CRDT actor for writes that do not publish.
+    pub actor: Option<ActorId>,
 }
 
 /// Reports that a reindex reached the point between a scan and its clear, then
@@ -3269,13 +3287,13 @@ impl CraqleNode {
         if let Some(license) = options.license {
             request.license = Some(license);
         }
-        self.create_versioned(CrateBuild {
-            auth,
+        let build = CrateWrite {
             request,
+            version: options.version,
             durability: CraqleRequestDurability::Durable,
             actor: None,
-            version: options.version,
-        })
+        };
+        self.create_versioned(auth, build)
     }
 
     /// Create a new RO-Crate graph with an explicit request durability policy.
@@ -3297,51 +3315,27 @@ impl CraqleNode {
         durability: CraqleRequestDurability,
         actor: Option<ActorId>,
     ) -> Result<Batch> {
-        self.create_versioned(CrateBuild {
-            auth,
+        let build = CrateWrite {
             request,
+            version: RoCrateVersion::default(),
             durability,
             actor,
-            version: RoCrateVersion::default(),
-        })
+        };
+        self.create_versioned(auth, build)
     }
 
     #[tracing::instrument(level = "debug", skip_all, fields(graph = %build.request.graph.as_str()))]
-    fn create_versioned(&self, build: CrateBuild<'_>) -> Result<Batch> {
-        let CreateCrateRequest {
-            graph,
-            name,
-            description,
-            date_published,
-            license,
-            policy,
-        } = build.request;
-        let policy = policy.normalized();
+    fn create_versioned(&self, auth: &dyn Authorizer, build: CrateWrite) -> Result<Batch> {
+        let graph = build.request.graph.clone();
+        let policy = build.request.policy.clone().normalized();
         self.reconcile_pending(&graph);
         let _write = self.lock_graph(&graph)?;
-        self.ensure_policy_action(&graph, &policy, build.auth, Action::Write)?;
+        self.ensure_policy_action(&graph, &policy, auth, Action::Write)?;
         let settings = self.commit_settings((&graph, &policy), build.durability)?;
-        let manager = self
+        let batch = self
             .manager_with(build.durability, build.actor)
-            .with_settings(settings);
-        let batch = if build.version == RoCrateVersion::default() {
-            manager.create_crate(
-                graph.clone(),
-                &name,
-                &description,
-                &date_published,
-                license.as_deref(),
-            )?
-        } else {
-            manager.create_crate_version(
-                graph.clone(),
-                &name,
-                &description,
-                &date_published,
-                license.as_deref(),
-                build.version,
-            )?
-        };
+            .with_settings(settings)
+            .create_from(&build.request, build.version)?;
         self.persist_policy(PolicyWrite {
             graph: &graph,
             policy,
@@ -4724,9 +4718,11 @@ impl CraqleNode {
         auth: &dyn Authorizer,
         action: Action,
     ) -> Result<()> {
-        let policy = self.store.graph_policy(graph)?;
-        auth.authorize(graph, &policy, action)?;
-        Ok(())
+        GraphAccess {
+            store: &self.store,
+            auth,
+        }
+        .check(graph, action)
     }
 
     fn ensure_policy_action(
@@ -4736,13 +4732,11 @@ impl CraqleNode {
         auth: &dyn Authorizer,
         action: Action,
     ) -> Result<()> {
-        let policy = if self.store.contains_graph(graph)? {
-            self.store.graph_policy(graph)?
-        } else {
-            next_policy.clone()
-        };
-        auth.authorize(graph, &policy, action)?;
-        Ok(())
+        GraphAccess {
+            store: &self.store,
+            auth,
+        }
+        .check_new((graph, next_policy), action)
     }
 
     fn persist_graph_policy(&self, graph: &GraphId, policy: GraphPolicy) -> Result<()> {
@@ -4780,35 +4774,12 @@ impl CraqleNode {
         policy: (&GraphId, &GraphPolicy),
         durability: CraqleRequestDurability,
     ) -> Result<replication::CommitSettings> {
-        let (graph, policy) = policy;
-        let previous = self.store.graph_tagged_policy(graph)?;
-        let known = previous.policy == *policy && self.store.contains_graph(graph)?;
-        Ok(replication::CommitSettings {
-            policy: (!known).then(|| TaggedGraphPolicy {
-                policy: policy.clone(),
-                tag: PolicyTag::next_local(previous.tag, self.actor),
-            }),
-            persist: durability.persists_store(),
-        })
+        let persist = durability.persists_store();
+        Ok(self.replication.policy_settings(policy, persist)?)
     }
 
     fn persist_policy(&self, request: PolicyWrite<'_>) -> Result<Option<MutationReceipt>> {
-        let previous = self.store.graph_tagged_policy(request.graph)?;
-        let policy = request.policy.normalized();
-        if self.store.contains_graph(request.graph)? && previous.policy == policy {
-            return Ok(None);
-        }
-        let tagged = TaggedGraphPolicy {
-            policy,
-            tag: PolicyTag::next_local(previous.tag, self.actor),
-        };
-        Ok(self.replication.set_policy(replication::PolicyMutation {
-            graph: request.graph,
-            tagged,
-            publish: request.durability.publishes_irokle(),
-            #[cfg(test)]
-            before_apply: Some(stall_publish_apply),
-        })?)
+        Ok(self.replication.update_policy(request)?)
     }
 
     #[cfg(test)]
@@ -4911,7 +4882,7 @@ impl CraqleNode {
     }
 
     fn schedule_search_update(&self) {
-        self.search_worker.wake();
+        self.search_worker.waker.wake();
     }
 
     pub fn persist_store(&self) -> Result<()> {
@@ -5046,6 +5017,28 @@ impl CraqleNode {
 
     fn manager_for_durability(&self, durability: CraqleRequestDurability) -> RoCrateManager {
         self.manager_with(durability, None)
+    }
+}
+
+/// Permissions by the policies that a store shows, or a view of it.
+struct GraphAccess<'a> {
+    store: &'a GraphStore,
+    auth: &'a dyn Authorizer,
+}
+
+impl GraphAccess<'_> {
+    fn check(&self, graph: &GraphId, action: Action) -> Result<()> {
+        let policy = self.store.graph_policy(graph)?;
+        Ok(self.auth.authorize(graph, &policy, action)?)
+    }
+
+    /// Checks a graph that may not exist yet, then by the policy it is going to have.
+    fn check_new(&self, next: (&GraphId, &GraphPolicy), action: Action) -> Result<()> {
+        let (graph, next_policy) = next;
+        if self.store.contains_graph(graph)? {
+            return self.check(graph, action);
+        }
+        Ok(self.auth.authorize(graph, next_policy, action)?)
     }
 }
 
@@ -7488,7 +7481,7 @@ mod tests {
         let deadline = Instant::now() + PROGRESS_TIMEOUT;
         for _ in 0..2 {
             node.schedule_search_update();
-            while node.search_worker.wake_pending.load(Ordering::Acquire) {
+            while node.search_worker.waker.pending.load(Ordering::Acquire) {
                 assert!(Instant::now() < deadline, "the worker took no wake");
                 std::thread::yield_now();
             }
@@ -8306,6 +8299,7 @@ mod tests {
         for _ in 0..10_000 {
             let (reply, waiter) = mpsc::channel();
             if worker
+                .waker
                 .sender
                 .try_send(SearchWorkerMessage::flush_reply(reply, 0))
                 .is_err()
@@ -8343,11 +8337,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let store = Arc::new(GraphStore::open(directory.path()).unwrap());
         let mut worker = SearchUpdateWorker {
-            sender,
+            waker: SearchWaker {
+                sender,
+                pending: Arc::new(AtomicBool::new(false)),
+                stopping: Arc::new(AtomicBool::new(false)),
+            },
             store,
             pending: Arc::new(AtomicUsize::new(0)),
-            wake_pending: Arc::new(AtomicBool::new(false)),
-            stopping: Arc::new(AtomicBool::new(false)),
             handle: Some(handle),
         };
         assert_eq!(

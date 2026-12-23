@@ -9219,7 +9219,8 @@ impl GraphStore {
             tombstone,
             receipt,
         } = *request;
-        let mut batch = self.new_batch();
+        let stated = self.stated_durability(receipt);
+        let mut batch = self.new_batch().durability(stated);
         let name = EncodedTerm::from_named_node(&graph.0);
         let graph_id = match self.lookup_term(&name)? {
             Some(graph_id) => graph_id,
@@ -9545,9 +9546,18 @@ impl GraphStore {
         self.in_change(graph_id, |store| store.stage_policy(graph, &update))
     }
 
+    /// The durability that a commit needs for what its receipt states.
+    fn stated_durability(&self, receipt: Option<&MutationReceipt>) -> Durability {
+        match receipt {
+            Some(receipt) if receipt.persistence == self.persistence_outcome() => self.persist_mode,
+            _ => Durability::Buffer,
+        }
+    }
+
     /// Writes a policy with its receipt in the change of this view.
     fn stage_policy(&self, graph: &GraphId, update: &PolicyReceipt<'_>) -> Result<MutationReceipt> {
-        let mut batch = self.new_batch();
+        let stated = self.stated_durability(Some(update.receipt));
+        let mut batch = self.new_batch().durability(stated);
         let graph_id =
             self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
         let mut meta = self.read_graph_meta(graph_id)?.unwrap_or_default();
@@ -14100,6 +14110,7 @@ mod tests {
         let worker = crate::SearchUpdateWorker::start(Arc::clone(&store), search);
         let (sender, receiver) = std::sync::mpsc::channel();
         worker
+            .waker
             .sender
             .send(crate::SearchWorkerMessage::flush_reply(sender, target))
             .unwrap();

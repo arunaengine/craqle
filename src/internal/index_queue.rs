@@ -178,6 +178,12 @@ impl Follower {
         QueuedRow { number, graph }
     }
 
+    /// Rows that are given out and not settled. Test-only.
+    #[cfg(test)]
+    pub(super) fn open_count(&self) -> usize {
+        self.rows().graphs.len()
+    }
+
     /// Forgets rows that are settled, or that no commit wrote.
     pub(super) fn close_rows(&self, settled: &QueuedRows) {
         let mut rows = self.rows();

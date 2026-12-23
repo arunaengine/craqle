@@ -25,7 +25,7 @@ use crate::sync::MutationId;
 const CONFLICT_TRIES: usize = 32;
 
 /// The transaction of a change while a view of the store reads and writes through it.
-pub(super) struct Lent {
+pub(crate) struct Lent {
     tx: RwLock<WriteTransaction>,
     graphs: BTreeSet<TermId>,
     #[cfg(feature = "shacl-core")]
@@ -431,10 +431,16 @@ impl GraphStore {
         self.commit_rows(batch).unwrap();
     }
 
-    /// Changes that were dropped without an answer and are not settled yet. Test-only.
+    /// Graphs without a usable cache, open rows of the index queue and changes in doubt. Nothing
+    /// is left of them once every change has ended and the worker is done. Test-only.
     #[cfg(test)]
-    pub(crate) fn doubt_count(&self) -> usize {
-        lock(&self.doubts).len()
+    pub(crate) fn unsettled(&self) -> [usize; 3] {
+        let changing = self.indexes_read().changing.len();
+        [
+            changing,
+            self.follower.open_count(),
+            lock(&self.doubts).len(),
+        ]
     }
 }
 
