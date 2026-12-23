@@ -14,7 +14,7 @@ use crate::{
 };
 
 /// Runs `check` on an empty database of every kind that this build has and that keeps its rows.
-fn each_database(check: impl Fn(&Path, DatabaseKind)) {
+pub(crate) fn each_database(check: impl Fn(&Path, DatabaseKind)) {
     let kinds = [
         DatabaseKind::Fjall,
         #[cfg(feature = "sqlite")]
@@ -26,11 +26,11 @@ fn each_database(check: impl Fn(&Path, DatabaseKind)) {
     }
 }
 
-fn open_database(folder: &Path, kind: DatabaseKind) -> Database {
+pub(crate) fn open_database(folder: &Path, kind: DatabaseKind) -> Database {
     Database::open(kind, folder.join("database"), OpenOptions::default()).unwrap()
 }
 
-fn open_node(database: &Database, prefix: &str) -> crate::Result<CraqleNode> {
+pub(crate) fn open_node(database: &Database, prefix: &str) -> crate::Result<CraqleNode> {
     let shared = SharedStore {
         database: database.clone(),
         prefix,

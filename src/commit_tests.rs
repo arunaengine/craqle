@@ -14,14 +14,14 @@ use crate::{
     VectorClock,
 };
 
-const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+pub(crate) const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
 fn open_node(root: &std::path::Path) -> Arc<CraqleNode> {
     let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
     Arc::new(CraqleNode::open_with_options(root, options).unwrap())
 }
 
-fn insert(graph: &GraphId, terms: [&str; 3]) -> MaterializedQuadChange {
+pub(crate) fn insert(graph: &GraphId, terms: [&str; 3]) -> MaterializedQuadChange {
     let [subject, predicate, object] = terms.map(|term| match term.starts_with('"') {
         true => EncodedTerm(term.to_owned()),
         false => EncodedTerm(format!("<{term}>")),
@@ -67,10 +67,10 @@ fn separate_commits_overlap() {
 }
 
 /// A small generator, so that every run makes the same choices.
-struct Choices(u64);
+pub(crate) struct Choices(pub(crate) u64);
 
 impl Choices {
-    fn below(&mut self, limit: u64) -> u64 {
+    pub(crate) fn below(&mut self, limit: u64) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -78,14 +78,14 @@ impl Choices {
     }
 }
 
-const SHARED_GRAPHS: u64 = 3;
+pub(crate) const SHARED_GRAPHS: u64 = 3;
 
-fn shared_graph(index: u64) -> GraphId {
+pub(crate) fn shared_graph(index: u64) -> GraphId {
     GraphId::new(&format!("urn:test:shared:{index}"))
 }
 
 /// The changes of one author to few shared graphs: additions, and removals of what it added.
-fn author_batches(author: u8, count: u64) -> Vec<Batch> {
+pub(crate) fn author_batches(author: u8, count: u64) -> Vec<Batch> {
     let mut choices = Choices(u64::from(author) * 7_919 + 1);
     let actor = ActorId::from_bytes([author; 32]);
     let mut clocks = vec![VectorClock::new(); SHARED_GRAPHS as usize];
@@ -140,7 +140,7 @@ fn author_batches(author: u8, count: u64) -> Vec<Batch> {
         .collect()
 }
 
-fn answers(node: &CraqleNode, sparql: &str) -> Vec<String> {
+pub(crate) fn answers(node: &CraqleNode, sparql: &str) -> Vec<String> {
     let QueryResults::Solutions(rows) = node.query(&AllowAllAuthorizer, sparql).unwrap() else {
         panic!("expected rows");
     };
@@ -153,7 +153,7 @@ fn answers(node: &CraqleNode, sparql: &str) -> Vec<String> {
 }
 
 /// Everything two nodes must agree on after the same changes.
-fn assert_same(left: &CraqleNode, right: &CraqleNode) {
+pub(crate) fn assert_same(left: &CraqleNode, right: &CraqleNode) {
     for index in 0..SHARED_GRAPHS {
         let graph = shared_graph(index);
         assert_eq!(
@@ -452,7 +452,7 @@ fn receipt_awaits_index() {
 }
 
 #[cfg(feature = "shacl-core")]
-mod rules {
+pub(crate) mod rules {
     use super::{TYPE, insert, open_node};
     use crate::{
         AllowAllAuthorizer, CraqleError, GraphId, MaterializedQuadChange, ShaclBinding,
@@ -462,7 +462,7 @@ mod rules {
 
     const SHACL: &str = "http://www.w3.org/ns/shacl#";
 
-    fn shape(graph: &GraphId) -> Vec<MaterializedQuadChange> {
+    pub(crate) fn shape(graph: &GraphId) -> Vec<MaterializedQuadChange> {
         let shacl = |name: &str| format!("{SHACL}{name}");
         let count = "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>";
         vec![
@@ -484,7 +484,7 @@ mod rules {
         ]
     }
 
-    fn binding(data: &GraphId, shapes: &GraphId, imports: bool) -> ShaclBinding {
+    pub(crate) fn binding(data: &GraphId, shapes: &GraphId, imports: bool) -> ShaclBinding {
         ShaclBinding {
             data_graph: data.clone(),
             shapes_graph: shapes.clone(),
