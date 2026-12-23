@@ -60,6 +60,8 @@ mod changes;
 mod index_queue;
 #[path = "reading.rs"]
 mod reading;
+#[path = "small_graphs.rs"]
+mod small_graphs;
 #[path = "turns.rs"]
 mod turns;
 
@@ -71,6 +73,8 @@ use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
 use reading::Role;
 pub(crate) use reading::{Keyspace, Snapshot};
+use small_graphs::GraphRows;
+pub(crate) use small_graphs::SmallGraphs;
 use turns::{GraphTurn, GraphTurns};
 #[cfg(feature = "shacl-core")]
 use {
@@ -581,7 +585,9 @@ enum QuadMutation {
 type QuadKey = [u8; 64];
 type QueryQuadKey = [u8; 32];
 
-const QV_SCHEMA_VERSION: u32 = 5;
+const QV_SCHEMA_VERSION: u32 = 6;
+/// Every graph has graph-first rows, as a graph without the mark of small ones still has them.
+const QV_ORDERED_VERSION: u32 = 5;
 /// Version 2 headers predate atomic source-plus-query-view publication, so a
 /// `Ready` state from one is not evidence of coverage until it is verified.
 const QV_LEGACY_VERSION: u32 = 2;
@@ -755,6 +761,14 @@ impl IndexCounterKey {
             | Self::Predicate(_)
             | Self::PredicateObject(_, _) => None,
         }
+    }
+
+    /// Whether the counter tells parts of one graph apart, which small graphs do without.
+    fn lies_within(self) -> bool {
+        matches!(
+            self,
+            Self::GraphPredicate(_, _) | Self::GraphPredicateObject(_, _, _)
+        )
     }
 
     /// Whether an id of the counter was never given out before `first_new`, so that no row has it.
@@ -976,6 +990,10 @@ struct IndexCounterUpdate {
 }
 
 struct IndexUpdatePlan {
+    /// Graphs of the transitions that have graph-first rows.
+    ordered: HashSet<QueryTermId>,
+    /// Graphs that have not the form that suits their size after the update.
+    unfit: Vec<TermId>,
     slot: IndexSlot,
     transitions: Vec<(QueryQuad, bool)>,
     mappings: Vec<(TermId, QueryTermId)>,
@@ -1598,6 +1616,12 @@ pub struct StoreCore {
     qv_gate: QvCommitGate,
     qv_commit_wait: Duration,
     follower: Follower,
+    /// Graphs whose index rows have not the form that suits their size.
+    unfit: Mutex<BTreeSet<TermId>>,
+    /// The same of an index that is being rebuilt, for the time after it came into use.
+    rebuilt_unfit: Mutex<BTreeSet<TermId>>,
+    #[cfg(test)]
+    small_limit: AtomicU64,
     #[cfg(feature = "shacl-core")]
     rules_turns: Arc<RulesTurns>,
     /// False only while no binding is stored, so commits skip the binding lookups.
@@ -1703,8 +1727,7 @@ pub struct StoreCore {
 
 // Mutation parameter structs.
 
-/// Serializes one graph's read-write cycle before term shard locks.
-/// In a view it is empty, since the change has the turns already.
+/// Serializes one graph's read-write cycle. Empty in a view, whose change has the turns already.
 pub(crate) struct GraphCommitGuard(#[allow(dead_code)] Option<GraphTurn>);
 
 /// Reentrant on its thread, so an entry point can hold the turn across authorization and commit.
@@ -2396,13 +2419,11 @@ fn decode_index_header(bytes: &[u8]) -> IndexHeaderRead {
             .try_into()
             .expect("fixed query-index header slice"),
     );
-    if schema_version != QV_SCHEMA_VERSION
-        && schema_version != QV_ATOMIC_VERSION
-        && schema_version != QV_LEGACY_VERSION
-    {
-        return IndexHeaderRead::Malformed;
-    }
-    let legacy = schema_version != QV_SCHEMA_VERSION;
+    let legacy = match schema_version {
+        QV_SCHEMA_VERSION | QV_ORDERED_VERSION => false,
+        QV_ATOMIC_VERSION | QV_LEGACY_VERSION => true,
+        _ => return IndexHeaderRead::Malformed,
+    };
     let (base_len, offset, active_slot) = if legacy {
         (QV_LEGACY_LEN, 12, 0)
     } else {
@@ -2738,6 +2759,13 @@ pub(crate) enum IndexCursorOrder {
     Gosp,
 }
 
+impl IndexCursorOrder {
+    /// Whether rows of one graph lie together, so that small graphs have none of them.
+    pub(crate) fn begins_with_graph(self) -> bool {
+        matches!(self, Self::Gspo | Self::Gpos | Self::Gosp)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QueryIndexAdmission {
     pub(crate) trusted: bool,
@@ -2762,6 +2790,8 @@ pub(crate) struct StoreReadSnapshot {
     /// The active index slot is fixed for this snapshot's sequence, so the
     /// header is decoded at most once per snapshot.
     active_slot: OnceCell<Option<IndexSlot>>,
+    /// Graph-first keys of small graphs, which the index does not hold.
+    small_graphs: OnceCell<Arc<SmallGraphs>>,
     /// Graph metadata, clock and diagnostics records by key, read at most once per snapshot.
     graph_records: RefCell<HashMap<[u8; 17], Option<ByteView>>>,
     /// Set once `graph_records` holds every graph record, so a missing key means absent.
@@ -2778,6 +2808,7 @@ impl From<&Snapshot> for StoreReadSnapshot {
             lowest_row: 0,
             queue: None,
             active_slot: OnceCell::new(),
+            small_graphs: OnceCell::new(),
             graph_records: RefCell::default(),
             graph_records_complete: Cell::new(false),
             graph_names: RefCell::default(),
@@ -3197,6 +3228,17 @@ impl StoreReadSnapshot {
         self.index.as_ref().unwrap_or(&self.snapshot)
     }
 
+    fn small_graphs(&self, store: &GraphStore) -> Result<Option<Arc<SmallGraphs>>> {
+        if let Some(small) = self.small_graphs.get() {
+            return Ok(Some(Arc::clone(small)));
+        }
+        let Some(spaces) = store.active_query_spaces(self)? else {
+            return Ok(None);
+        };
+        let made = || Arc::new(SmallGraphs::new(store, self, spaces));
+        Ok(Some(Arc::clone(self.small_graphs.get_or_init(made))))
+    }
+
     pub(crate) fn raw_quad_cursor(
         &self,
         store: &GraphStore,
@@ -3237,15 +3279,16 @@ impl StoreReadSnapshot {
         let Some((keyspace, query_to_term, prefix)) = store.query_index_range(self, scan)? else {
             return Ok(crate::query::cursor::RawQuadCursor::empty());
         };
-        Ok(crate::query::cursor::RawQuadCursor::query_index(
+        crate::query::cursor::RawQuadCursor::query_index(
             self.index_ref().clone(),
             crate::query::cursor::QueryIndexScan {
                 keyspace,
                 query_to_term,
                 order: scan.order,
                 prefix,
+                small: self.small_graphs(store)?,
             },
-        ))
+        )
     }
 
     pub(crate) fn index_key_cursor(
@@ -3290,6 +3333,7 @@ impl StoreReadSnapshot {
                     query_to_term,
                     order: scan.order,
                     prefix,
+                    small: self.small_graphs(store)?,
                     pattern: filter,
                     query_id_limit: scan
                         .query_id_limit
@@ -3395,6 +3439,12 @@ impl StoreReadSnapshot {
             }
         };
         read.costs.planner_points(2);
+        if key.lies_within()
+            && let Some(small) = self.small_graphs(store)?
+            && let Some(count) = small.count(key)?
+        {
+            return Ok(Some(count));
+        }
         match store.snapshot_counter(self.index_ref(), key)? {
             IndexCounterRead::Value(count) => Ok(Some(count)),
             IndexCounterRead::Missing if zero_missing => Ok(Some(0)),
@@ -4365,9 +4415,9 @@ impl GraphStore {
         };
         let spaces = self.query_spaces(slot);
         let source_live_quads = self.count_live_rows(&view.snapshot)?;
-        let (indexed_quads, gpos_well_formed) = self.summarize_qv_rows(&snapshot, spaces.gpos)?;
+        let (gpos_quads, gpos_well_formed) = self.summarize_qv_rows(&snapshot, spaces.gpos)?;
         let (gspo_quads, gspo_well_formed) = self.summarize_qv_rows(&snapshot, spaces.gspo)?;
-        let (spog_quads, spog_well_formed) = self.summarize_qv_rows(&snapshot, spaces.spog)?;
+        let (indexed_quads, spog_well_formed) = self.summarize_qv_rows(&snapshot, spaces.spog)?;
         let (posg_quads, posg_well_formed) = self.summarize_qv_rows(&snapshot, spaces.posg)?;
         let (ospg_quads, ospg_well_formed) = self.summarize_qv_rows(&snapshot, spaces.ospg)?;
         let (gosp_quads, gosp_well_formed) = self.summarize_qv_rows(&snapshot, spaces.gosp)?;
@@ -4390,15 +4440,17 @@ impl GraphStore {
                     self.snapshot_counter(&snapshot, IndexCounterKey::Total)?,
                     IndexCounterRead::Value(total) if total == header.indexed_quads
                 );
+                let ordered_quads = self.graph_totals(&snapshot, spaces)?;
+                let ordered_quads = ordered_quads.map(|(ordered, _)| ordered);
                 let ready_matches_snapshot = header.ready_is_coherent()
                     && header.fits_snapshot(snapshot_sequence)
                     && header.source_live_quads == source_live_quads
                     && header.indexed_quads == indexed_quads
-                    && indexed_quads == gspo_quads
-                    && indexed_quads == spog_quads
                     && indexed_quads == posg_quads
                     && indexed_quads == ospg_quads
-                    && indexed_quads == gosp_quads
+                    && ordered_quads == Some(gspo_quads)
+                    && ordered_quads == Some(gpos_quads)
+                    && ordered_quads == Some(gosp_quads)
                     && gspo_well_formed
                     && gpos_well_formed
                     && spog_well_formed
@@ -4611,6 +4663,12 @@ impl GraphStore {
         report: &mut IndexVerifyBuilder,
     ) -> Result<()> {
         let snapshot = view.index_ref();
+        let mut current = None::<(TermId, Option<GraphRows>, u64)>;
+        let count_ends = |ended: Option<(TermId, Option<GraphRows>, u64)>| match ended {
+            Some((_, None, _)) => Some("counter-g-missing"),
+            Some((_, Some(rows), count)) if rows.count != count => Some("counter-g-mismatch"),
+            _ => None,
+        };
         for guard in view.snapshot.iter(&self.quads) {
             let (key, value) = guard.into_inner()?;
             if dots_empty(value.as_ref()) {
@@ -4631,14 +4689,29 @@ impl GraphStore {
                 report.report.checked_source_rows.checked_add(1).ok_or(
                     StoreError::IndexVerificationFailed("source-check-count-overflow"),
                 )?;
+            let name = quad.graph;
             let Some(quad) = self.spaces_query_quad(snapshot, spaces, quad)? else {
                 report.problem("source-query-id-mapping-missing");
                 continue;
             };
-            if !self.qv_row_empty(snapshot, spaces.gspo, gspo_key(quad))? {
+            if current.is_none_or(|(known, ..)| known != name) {
+                let rows = Self::graph_rows(snapshot, spaces, quad.graph)?;
+                let ended = current.replace((name, rows, 0));
+                if let Some(problem) = count_ends(ended).filter(|_| full) {
+                    report.problem(problem);
+                }
+            }
+            let ordered = match &mut current {
+                Some((_, rows, count)) => {
+                    *count += 1;
+                    rows.is_none_or(|rows| rows.ordered)
+                }
+                None => true,
+            };
+            if ordered && !self.qv_row_empty(snapshot, spaces.gspo, gspo_key(quad))? {
                 report.problem("source-gspo-missing-or-nonempty");
             }
-            if !self.qv_row_empty(snapshot, spaces.gpos, gpos_key(quad))? {
+            if ordered && !self.qv_row_empty(snapshot, spaces.gpos, gpos_key(quad))? {
                 report.problem("source-gpos-missing-or-nonempty");
             }
             if !self.qv_row_empty(snapshot, spaces.spog, spog_key(quad))? {
@@ -4650,9 +4723,12 @@ impl GraphStore {
             if !self.qv_row_empty(snapshot, spaces.ospg, ospg_key(quad))? {
                 report.problem("source-ospg-missing-or-nonempty");
             }
-            if !self.qv_row_empty(snapshot, spaces.gosp, gosp_key(quad))? {
+            if ordered && !self.qv_row_empty(snapshot, spaces.gosp, gosp_key(quad))? {
                 report.problem("source-gosp-missing-or-nonempty");
             }
+        }
+        if let Some(problem) = count_ends(current).filter(|_| full) {
+            report.problem(problem);
         }
         Ok(())
     }
@@ -4762,6 +4838,7 @@ impl GraphStore {
         check: CounterCheck<'_>,
         report: &mut IndexVerifyBuilder,
     ) -> Result<()> {
+        // The mark of a small graph makes its count differ, since it has none of these rows.
         match check.snapshot.get(check.spaces.meta, check.key.bytes())? {
             None => report.problem(check.problems.0),
             Some(value) => match decode_index_count(value.as_ref()) {
@@ -4948,13 +5025,54 @@ impl GraphStore {
         }
     }
 
-    fn verify_index_meta(
+    /// Whether the source has quads of a graph that the index knows by `graph`.
+    fn graph_has_quads(
+        &self,
+        view: &StoreReadSnapshot,
+        spaces: IndexSpaces<'_>,
+        graph: QueryTermId,
+    ) -> Result<bool> {
+        let name = view
+            .index_ref()
+            .get(spaces.query_to_term, graph.to_be_bytes())?;
+        let Some(name) = name else {
+            return Ok(false);
+        };
+        for row in view.snapshot.prefix(&self.quads, &name) {
+            if !dots_empty(&row.value()?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Quads of the graphs that have graph-first rows and quads of all graphs, by their state
+    /// rows. `None` if one of these is malformed.
+    fn graph_totals(
         &self,
         snapshot: &Snapshot,
+        spaces: IndexSpaces<'_>,
+    ) -> Result<Option<(u64, u64)>> {
+        let (mut ordered, mut all) = (0, 0);
+        for row in snapshot.prefix(spaces.meta, [QV_GRAPH_TAG]) {
+            let Some(value) = decode_index_count(&row.value()?) else {
+                return Ok(None);
+            };
+            let rows = GraphRows::decode(value);
+            all += rows.count;
+            ordered += if rows.ordered { rows.count } else { 0 };
+        }
+        Ok(Some((ordered, all)))
+    }
+
+    fn verify_index_meta(
+        &self,
+        view: &StoreReadSnapshot,
         spaces: IndexSpaces<'_>,
         header: Option<&IndexHeader>,
         report: &mut IndexVerifyBuilder,
     ) -> Result<()> {
+        let snapshot = view.index_ref();
         let mut headers = 0u64;
         let mut totals = 0u64;
         let mut union_proofs = 0u64;
@@ -5015,10 +5133,17 @@ impl GraphStore {
                             }
                         }
                         _ => {
-                            if value == 0 {
+                            let rows = GraphRows::decode(value);
+                            if rows.count == 0 {
                                 report.problem("meta-counter-zero");
                             }
-                            if !self.counter_has_rows(snapshot, spaces, counter)? {
+                            let found = match counter {
+                                IndexCounterKey::Graph(graph) if !rows.ordered => {
+                                    self.graph_has_quads(view, spaces, graph)?
+                                }
+                                _ => self.counter_has_rows(snapshot, spaces, counter)?,
+                            };
+                            if !found {
                                 report.problem("meta-counter-orphan");
                             }
                         }
@@ -5149,12 +5274,15 @@ impl GraphStore {
             self.verify_qv_rows(view, spaces, IndexKeyOrder::Ospg, full, &mut report)?;
         let gosp_rows =
             self.verify_qv_rows(view, spaces, IndexKeyOrder::Gosp, full, &mut report)?;
-        report.report.indexed_quads = gpos_rows;
-        if gpos_rows != gspo_rows
-            || gpos_rows != spog_rows
-            || gpos_rows != posg_rows
-            || gpos_rows != ospg_rows
-            || gpos_rows != gosp_rows
+        report.report.indexed_quads = spog_rows;
+        let totals = self.graph_totals(snapshot, spaces)?;
+        let (ordered_quads, all_quads) = totals.unwrap_or_default();
+        if spog_rows != posg_rows
+            || spog_rows != ospg_rows
+            || spog_rows != all_quads
+            || ordered_quads != gspo_rows
+            || ordered_quads != gpos_rows
+            || ordered_quads != gosp_rows
         {
             report.problem("qv-row-total-mismatch");
         }
@@ -5207,7 +5335,7 @@ impl GraphStore {
             self.verify_gpos_dimension(snapshot, spaces, 3, &mut report)?;
             self.verify_posg_dimension(snapshot, spaces, 1, &mut report)?;
             self.verify_posg_dimension(snapshot, spaces, 2, &mut report)?;
-            self.verify_index_meta(snapshot, spaces, header, &mut report)?;
+            self.verify_index_meta(view, spaces, header, &mut report)?;
             self.verify_id_mappings(snapshot, spaces, header, &mut report)?;
         }
         Ok(report.finish())
@@ -5513,15 +5641,26 @@ impl GraphStore {
 
     fn build_index_chunk(
         &self,
-        spaces: IndexSpaces<'_>,
+        (spaces, source): (IndexSpaces<'_>, &Snapshot),
         quads: &[EncodedQuad],
         next_query_id: &mut u64,
     ) -> Result<()> {
+        // Every chunk of a graph finds the same form, since all read the same source.
+        let mut forms = HashMap::new();
         let mut increments = BTreeMap::<Vec<u8>, (IndexCounterKey, u64)>::new();
         let mut allocated = HashMap::new();
         let mut revisions = HashSet::new();
+        let mut small = HashSet::new();
         let mut batch = self.buffered_batch();
         for quad in quads {
+            let ordered = match forms.get(&quad.graph) {
+                Some(ordered) => *ordered,
+                None => {
+                    let ordered = self.builds_ordered(source, quad.graph)?;
+                    forms.insert(quad.graph, ordered);
+                    ordered
+                }
+            };
             let quad = QueryQuad {
                 graph: self.rebuild_query_id(
                     spaces,
@@ -5552,17 +5691,25 @@ impl GraphStore {
                     quad.object,
                 )?,
             };
-            for (keyspace, key) in [
-                (spaces.gspo, gspo_key(quad)),
-                (spaces.gpos, gpos_key(quad)),
-                (spaces.spog, spog_key(quad)),
-                (spaces.posg, posg_key(quad)),
-                (spaces.ospg, ospg_key(quad)),
-                (spaces.gosp, gosp_key(quad)),
+            for (keyspace, key, within) in [
+                (spaces.gspo, gspo_key(quad), true),
+                (spaces.gpos, gpos_key(quad), true),
+                (spaces.spog, spog_key(quad), false),
+                (spaces.posg, posg_key(quad), false),
+                (spaces.ospg, ospg_key(quad), false),
+                (spaces.gosp, gosp_key(quad), true),
             ] {
-                batch.insert(keyspace, key, Vec::<u8>::new());
+                if ordered || !within {
+                    batch.insert(keyspace, key, Vec::<u8>::new());
+                }
+            }
+            if !ordered {
+                small.insert(quad.graph);
             }
             for counter in live_counter_keys(quad) {
+                if counter.lies_within() && !ordered {
+                    continue;
+                }
                 let entry = increments.entry(counter.bytes()).or_insert((counter, 0));
                 entry.1 = entry
                     .1
@@ -5580,12 +5727,19 @@ impl GraphStore {
                     StoreError::IndexVerificationFailed("rebuild-counter-malformed"),
                 )?,
             };
-            let next =
-                current
-                    .checked_add(increment)
-                    .ok_or(StoreError::IndexVerificationFailed(
-                        "rebuild-counter-overflow",
-                    ))?;
+            let count = GraphRows::decode(current)
+                .count
+                .checked_add(increment)
+                .ok_or(StoreError::IndexVerificationFailed(
+                    "rebuild-counter-overflow",
+                ))?;
+            let next = match counter {
+                IndexCounterKey::Graph(graph) if small.contains(&graph) => {
+                    let ordered = false;
+                    GraphRows { count, ordered }.encode()
+                }
+                _ => count,
+            };
             batch.insert(spaces.meta, counter.bytes(), next.to_be_bytes());
         }
         for predicate in revisions {
@@ -5628,7 +5782,7 @@ impl GraphStore {
                 StoreError::IndexVerificationFailed("rebuild-source-key-malformed")
             })?);
             if chunk.len() == QV_BUILD_ROWS {
-                self.build_index_chunk(ctx.spaces, &chunk, &mut next_query_id)?;
+                self.build_index_chunk((ctx.spaces, ctx.snapshot), &chunk, &mut next_query_id)?;
                 self.update_build_cursor(ctx.build.scan_cursor)?;
                 #[cfg(test)]
                 self.run_rebuild_hook(RebuildPhase::ScanPage);
@@ -5639,7 +5793,7 @@ impl GraphStore {
             }
         }
         if !chunk.is_empty() {
-            self.build_index_chunk(ctx.spaces, &chunk, &mut next_query_id)?;
+            self.build_index_chunk((ctx.spaces, ctx.snapshot), &chunk, &mut next_query_id)?;
             self.update_build_cursor(ctx.build.scan_cursor)?;
             #[cfg(test)]
             self.run_rebuild_hook(RebuildPhase::ScanPage);
@@ -5817,6 +5971,7 @@ impl GraphStore {
                 .plan_index_update(&snapshot, candidate, delta.transitions)?
                 .ok_or(StoreError::IndexVerificationFailed("delta-replay-failed"))?;
             let next = plan.header.take();
+            self.rebuilt_guard().extend(std::mem::take(&mut plan.unfit));
             let mut batch = self.buffered_batch();
             self.stage_index_plan(&mut batch, plan);
             build.replay_cursor = delta_id;
@@ -5931,6 +6086,7 @@ impl GraphStore {
         };
 
         self.clear_query_slot(inactive, Some(stop))?;
+        self.rebuilt_guard().clear();
 
         let (previous, source_snapshot, mut build) = {
             let owner = self
@@ -6102,6 +6258,7 @@ impl GraphStore {
                 }
                 owner.finish();
                 published?;
+                self.note_unfit(std::mem::take(&mut *self.rebuilt_guard()));
                 self.recover_query_build(Some(stop))
             })();
         if result.is_err() {
@@ -6320,9 +6477,12 @@ impl GraphStore {
     ) -> Result<IndexCounterRead> {
         Ok(match snapshot.get(spaces.meta, key.bytes())? {
             None => IndexCounterRead::Missing,
-            Some(value) => match decode_index_count(value.as_ref()) {
-                Some(value) => IndexCounterRead::Value(value),
-                None => IndexCounterRead::Malformed,
+            Some(value) => match (decode_index_count(value.as_ref()), key) {
+                (Some(value), IndexCounterKey::Graph(_)) => {
+                    IndexCounterRead::Value(GraphRows::decode(value).count)
+                }
+                (Some(value), _) => IndexCounterRead::Value(value),
+                (None, _) => IndexCounterRead::Malformed,
             },
         })
     }
@@ -6495,6 +6655,7 @@ impl GraphStore {
             next_query_id: header.next_query_id,
         };
         let mut query_transitions = Vec::with_capacity(transitions.len());
+        let mut graphs = HashMap::<QueryTermId, (TermId, Option<GraphRows>)>::new();
         for transition in transitions {
             resolver.allow_allocate = transition.is_live;
             let Some(graph) = self.resolve_query_term(transition.quad.graph, &mut resolver)? else {
@@ -6519,6 +6680,13 @@ impl GraphStore {
                 predicate,
                 object,
             };
+            if let std::collections::hash_map::Entry::Vacant(known) = graphs.entry(graph) {
+                let rows = match graph.0 >= header.next_query_id {
+                    true => None,
+                    false => Self::graph_rows(snapshot, spaces, graph)?,
+                };
+                known.insert((transition.quad.graph, rows));
+            }
             if [graph, subject, predicate, object]
                 .iter()
                 .any(|term| term.0 >= header.next_query_id)
@@ -6531,14 +6699,19 @@ impl GraphStore {
             }
             let mut already_desired = true;
             let mut prior_state_all = true;
-            for (keyspace, key) in [
-                (spaces.gspo, gspo_key(quad)),
-                (spaces.gpos, gpos_key(quad)),
+            let ordered = graphs[&graph].1.is_some_and(|rows| rows.ordered);
+            let shared = [
                 (spaces.spog, spog_key(quad)),
                 (spaces.posg, posg_key(quad)),
                 (spaces.ospg, ospg_key(quad)),
+            ];
+            let within = [
+                (spaces.gspo, gspo_key(quad)),
+                (spaces.gpos, gpos_key(quad)),
                 (spaces.gosp, gosp_key(quad)),
-            ] {
+            ];
+            let within = within.into_iter().filter(|_| ordered);
+            for (keyspace, key) in shared.into_iter().chain(within) {
                 let current = snapshot.get(keyspace, key)?;
                 let present = match current {
                     None => false,
@@ -6561,6 +6734,8 @@ impl GraphStore {
 
         if query_transitions.is_empty() {
             return Ok(Some(IndexUpdatePlan {
+                ordered: HashSet::new(),
+                unfit: Vec::new(),
                 slot,
                 transitions: query_transitions,
                 mappings,
@@ -6599,8 +6774,43 @@ impl GraphStore {
             }
         }
 
+        // A new graph gets its form by its size. The others keep theirs until they are unfit.
+        let limit = self.small_graph();
+        let mut ordered = HashSet::new();
+        let mut unfit = Vec::new();
+        for (graph, (name, rows)) in &graphs {
+            let delta = deltas.get(&IndexCounterKey::Graph(*graph).bytes());
+            let delta = delta.map_or(0, |(_, delta)| *delta);
+            let known = rows.unwrap_or(GraphRows {
+                count: 0,
+                ordered: delta > i128::from(limit),
+            });
+            if known.ordered {
+                ordered.insert(*graph);
+            }
+            let Some(count) = Self::adjusted_counter(known.count, delta) else {
+                return Ok(None);
+            };
+            if count > 0 && (GraphRows { count, ..known }).is_unfit(limit) {
+                unfit.push(*name);
+            }
+        }
+
         let mut counters = Vec::with_capacity(deltas.len() + 1);
         for (counter, delta) in deltas.values() {
+            let in_order = counter.graph().is_none_or(|graph| ordered.contains(&graph));
+            if counter.lies_within() && !in_order {
+                continue;
+            }
+            // The row of a graph also tells which form it has.
+            let stated = |count: u64| match counter {
+                IndexCounterKey::Graph(_) => GraphRows {
+                    count,
+                    ordered: in_order,
+                }
+                .encode(),
+                _ => count,
+            };
             let new_graph = |graph: QueryTermId| graph.0 >= header.next_query_id;
             if counter.graph().is_some_and(new_graph) {
                 let Some(value) = Self::adjusted_counter(0, *delta) else {
@@ -6608,13 +6818,19 @@ impl GraphStore {
                 };
                 counters.push(IndexCounterUpdate {
                     key: *counter,
-                    value: (value != 0).then_some(value),
+                    value: (value != 0).then(|| stated(value)),
                 });
                 continue;
             }
-            let has_rows = !matches!(counter, IndexCounterKey::Total)
-                && !counter.names_new(header.next_query_id)
-                && self.counter_has_rows(snapshot, spaces, *counter)?;
+            let has_rows = match counter {
+                IndexCounterKey::Total => false,
+                // Nothing in the index lists the rows of a small graph. Its readers count them.
+                IndexCounterKey::Graph(graph) if !in_order => graphs[graph].1.is_some(),
+                counter => {
+                    !counter.names_new(header.next_query_id)
+                        && self.counter_has_rows(snapshot, spaces, *counter)?
+                }
+            };
             let current = match Self::query_index_counter(snapshot, spaces, *counter)? {
                 IndexCounterRead::Missing if !matches!(counter, IndexCounterKey::Total) => {
                     if has_rows {
@@ -6637,7 +6853,7 @@ impl GraphStore {
             counters.push(IndexCounterUpdate {
                 key: *counter,
                 value: if matches!(counter, IndexCounterKey::Total) || next != 0 {
-                    Some(next)
+                    Some(stated(next))
                 } else {
                     None
                 },
@@ -6695,6 +6911,8 @@ impl GraphStore {
             return Ok(None);
         }
         Ok(Some(IndexUpdatePlan {
+            ordered,
+            unfit,
             slot,
             transitions: query_transitions,
             mappings,
@@ -6729,19 +6947,20 @@ impl GraphStore {
             );
         }
         type OrderKey = fn(QueryQuad) -> QueryQuadKey;
-        let orders: [(&Keyspace, OrderKey); 6] = [
-            (spaces.gspo, gspo_key),
-            (spaces.gpos, gpos_key),
-            (spaces.spog, spog_key),
-            (spaces.posg, posg_key),
-            (spaces.ospg, ospg_key),
-            (spaces.gosp, gosp_key),
+        let orders: [(&Keyspace, OrderKey, bool); 6] = [
+            (spaces.gspo, gspo_key, true),
+            (spaces.gpos, gpos_key, true),
+            (spaces.spog, spog_key, false),
+            (spaces.posg, posg_key, false),
+            (spaces.ospg, ospg_key, false),
+            (spaces.gosp, gosp_key, true),
         ];
-        for (keyspace, order) in orders {
+        for (keyspace, order, within) in orders {
             // Neighbours in the index are written next to each other.
             let mut rows: Vec<_> = plan
                 .transitions
                 .iter()
+                .filter(|(quad, _)| !within || plan.ordered.contains(&quad.graph))
                 .map(|(quad, is_live)| (order(*quad), *is_live))
                 .collect();
             rows.sort_unstable();
@@ -6798,7 +7017,10 @@ impl GraphStore {
                         );
                     } else {
                         match self.plan_index_update(&snapshot, &header, transitions.clone())? {
-                            Some(plan) => self.stage_index_plan(batch, plan),
+                            Some(mut plan) => {
+                                self.note_unfit(std::mem::take(&mut plan.unfit));
+                                self.stage_index_plan(batch, plan);
+                            }
                             None => self.stage_index_failure(
                                 batch,
                                 Some(&header),
@@ -8054,6 +8276,10 @@ impl GraphStore {
             qv_gate: QvCommitGate::new(),
             qv_commit_wait: QV_COMMIT_WAIT,
             follower: Follower::default(),
+            unfit: Mutex::default(),
+            rebuilt_unfit: Mutex::default(),
+            #[cfg(test)]
+            small_limit: AtomicU64::new(small_graphs::SMALL_GRAPH),
             #[cfg(feature = "shacl-core")]
             rules_turns: Arc::default(),
             #[cfg(feature = "shacl-core")]
@@ -12981,9 +13207,11 @@ mod tests {
     use crate::rdf_read::{GraphSelector, QuadPattern, RdfReadView, StoreReadView};
     use std::os::unix::fs::PermissionsExt;
 
+    /// A store that keeps every order for every graph, so that tests see all rows of few quads.
     fn setup_store() -> (tempfile::TempDir, GraphStore) {
         let dir = tempfile::tempdir().unwrap();
         let store = GraphStore::open(dir.path()).unwrap();
+        store.set_small_graph(0);
         (dir, store)
     }
 
@@ -16212,6 +16440,7 @@ mod tests {
         let graph = GraphId::new("urn:test:qv:manual-compact");
         let quad = {
             let store = GraphStore::open(dir.path()).unwrap();
+            store.set_small_graph(0);
             store.create_graph(&graph).unwrap();
             let quad = encode_quad(&store, &graph, ("urn:test:s", "urn:test:p", "urn:test:o"));
             commit_add(&store, &graph, quad);
