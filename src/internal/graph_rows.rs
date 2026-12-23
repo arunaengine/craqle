@@ -870,3 +870,268 @@ fn put_number(out: &mut Vec<u8>, mut number: u64) {
     }
     out.push(number as u8);
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::commit_tests::{
+        Choices, SHARED_GRAPHS, answers, assert_same, author_batches, insert, shared_graph,
+    };
+    use crate::shared_tests::{each_database, open_database, open_node};
+    use crate::store::GraphStore;
+    use crate::{
+        AllowAllAuthorizer, Batch, CraqleNode, CraqleRequestDurability, GraphId, GraphPolicy,
+        MaterializedQuadChange, MutationStatus,
+    };
+
+    const WAL: CraqleRequestDurability = CraqleRequestDurability::WalAlreadyDurable;
+
+    /// Graphs that are one row, and quads that are rows of their own.
+    fn forms(store: &GraphStore) -> [usize; 2] {
+        let quads = store.quads.committed().iter().count();
+        [store.graph_rows.iter().count(), quads]
+    }
+
+    fn assert_agree(nodes: &[CraqleNode], batches: &[&Batch]) {
+        for node in &nodes[1..] {
+            assert_same(node, &nodes[0]);
+            assert_eq!(
+                node.graphs().unwrap().len(),
+                nodes[0].graphs().unwrap().len()
+            );
+            for index in 0..SHARED_GRAPHS {
+                let graph = shared_graph(index);
+                let read = |node: &CraqleNode| {
+                    let store = &node.store;
+                    (
+                        store.graph_version_digest(&graph).unwrap(),
+                        store.graph_tagged_policy(&graph).unwrap(),
+                        store.graph_tombstone(&graph).unwrap(),
+                        store.graph_fingerprint(&graph).unwrap(),
+                    )
+                };
+                assert_eq!(read(node), read(&nodes[0]));
+            }
+            for batch in batches {
+                let receipt = |node: &CraqleNode| match node.store.receipt_for_batch(batch) {
+                    Ok(MutationStatus::Known(receipt)) => (receipt.id, receipt.source),
+                    other => panic!("no receipt: {other:?}"),
+                };
+                assert_eq!(receipt(node), receipt(&nodes[0]));
+            }
+        }
+    }
+
+    /// Merges the events of all authors in an order of its own, some of them twice and some after
+    /// a failed commit. Every author stays in order.
+    fn merge_shuffled(node: &CraqleNode, authors: &[Vec<Batch>], choices: &mut Choices) {
+        let mut next = vec![0; authors.len()];
+        while next
+            .iter()
+            .zip(authors)
+            .any(|(next, own)| *next < own.len())
+        {
+            let author = choices.below(authors.len() as u64) as usize;
+            let Some(batch) = authors[author].get(next[author]) else {
+                continue;
+            };
+            // The upkeep may take the failure instead, and then the event is merged already.
+            let fails = choices.below(8) == 0;
+            if fails {
+                node.store.arm_commit_failure();
+            }
+            if !fails || node.merge_batch(batch).is_err() {
+                assert!(node.merge_batch(batch).unwrap().applied);
+            }
+            if choices.below(8) == 0 {
+                assert!(!node.merge_batch(batch).unwrap().applied);
+            }
+            next[author] += 1;
+        }
+    }
+
+    /// The same changes give the same graphs, clocks, policies, receipts and answers, whether each
+    /// graph is one row, many rows or changes between both, also after the node was opened again.
+    #[test]
+    fn forms_agree() {
+        const LIMITS: [usize; 3] = [0, 12, 128];
+        each_database(|folder, kind| {
+            let database = open_database(folder, kind);
+            let open = |limit: usize| {
+                let node = open_node(&database, &format!("limit{limit}/")).unwrap();
+                node.store.set_row_quads(limit);
+                node
+            };
+            let mut nodes = LIMITS.map(open);
+            let authors: Vec<Vec<Batch>> =
+                (1..=3).map(|author| author_batches(author, 25)).collect();
+            for (seed, node) in nodes.iter().enumerate() {
+                merge_shuffled(node, &authors, &mut Choices(seed as u64 + 5));
+            }
+            let batches: Vec<&Batch> = authors.iter().flatten().collect();
+            assert_agree(&nodes, &batches);
+            let [wide, _, small] = &nodes;
+            assert_eq!(forms(&small.store), [SHARED_GRAPHS as usize, 0]);
+            assert!(forms(&wide.store)[1] > 0);
+
+            let mut choices = Choices(77);
+            let mut seen = std::collections::BTreeSet::new();
+            for round in 0..60_u64 {
+                let graph = shared_graph(choices.below(SHARED_GRAPHS));
+                let grows = round / 12 % 2 == 0;
+                let known = nodes[0].graph_snapshot(&graph).unwrap().quads;
+                let mut changes: Vec<_> = (0..=choices.below(9))
+                    .map(|_| {
+                        let value = format!("urn:test:value:{}", choices.below(6));
+                        let predicate = format!("urn:test:predicate:{}", choices.below(3));
+                        insert(&graph, ["urn:test:subject:1", &predicate, &value])
+                    })
+                    .collect();
+                if !grows {
+                    changes = (known.into_iter().skip(2))
+                        .map(|quad| MaterializedQuadChange::Delete {
+                            graph: graph.clone(),
+                            subject: quad.subject,
+                            predicate: quad.predicate,
+                            object: quad.object,
+                        })
+                        .collect();
+                }
+                let policy = GraphPolicy {
+                    public: round % 2 == 0,
+                    permission_paths: vec![format!("/round/{round}")],
+                };
+                let kind = choices.below(6);
+                for node in &nodes {
+                    match kind {
+                        0 => node.store.set_graph_policy(&graph, &policy).unwrap(),
+                        1 => {
+                            let mut change = node.begin_change([graph.clone()]).unwrap();
+                            let mut tx = database.transaction().unwrap();
+                            for change_of in &changes {
+                                let write = crate::QuadWrite {
+                                    graph: &graph,
+                                    changes: vec![change_of.clone()],
+                                    durability: WAL,
+                                    actor: None,
+                                };
+                                let mut writer = change.stage(&mut tx);
+                                writer.apply_changes(&AllowAllAuthorizer, write).unwrap();
+                            }
+                            tx.commit().unwrap();
+                            change.publish().follow_up().unwrap();
+                        }
+                        _ if changes.is_empty() => {}
+                        _ => drop(node.apply_unchecked(&graph, changes.clone()).unwrap()),
+                    }
+                }
+                seen.insert(forms(&nodes[1].store).map(|count| count > 0));
+                if round % 10 == 9 {
+                    assert_agree(&nodes, &[]);
+                    drop(nodes);
+                    nodes = LIMITS.map(open);
+                    assert_agree(&nodes, &[]);
+                }
+            }
+            assert!(
+                seen.len() > 1,
+                "the graphs never changed their form: {seen:?}"
+            );
+            for node in &nodes {
+                let deleted = shared_graph(0);
+                node.delete_graph(&AllowAllAuthorizer, &deleted).unwrap();
+                let late = batches.iter().find(|batch| batch.graph == deleted);
+                assert!(!node.merge_batch(late.unwrap()).unwrap().applied);
+                assert!(!node.contains_graph(&deleted).unwrap());
+            }
+            assert_agree(&nodes, &[]);
+            assert_eq!(forms(&nodes[2].store)[1], 0);
+        });
+    }
+
+    /// A large graph of the earlier format stays readable, and a graph that a single commit makes
+    /// too large gets rows of its own at once. One of long texts does so with few quads.
+    #[test]
+    fn large_graphs_part() {
+        let folder = tempfile::tempdir().unwrap();
+        let open = |path: &Path| CraqleNode::open(path).unwrap();
+        let node = open(folder.path());
+        let graph = GraphId::new("urn:test:large");
+        let quad = |index: usize| {
+            let value = format!("urn:test:value:{index}");
+            insert(&graph, ["urn:test:subject", "urn:test:predicate", &value])
+        };
+        let write = |node: &CraqleNode, range: std::ops::Range<usize>| {
+            node.apply_unchecked(&graph, range.map(quad).collect())
+                .unwrap();
+        };
+        write(&node, 0..ROW_QUADS);
+        assert_eq!(forms(&node.store), [1, 0]);
+        write(&node, ROW_QUADS..ROW_QUADS + 1);
+        assert_eq!(forms(&node.store), [0, ROW_QUADS + 1]);
+        let remove = |index: usize| match quad(index) {
+            MaterializedQuadChange::Insert {
+                graph,
+                subject,
+                predicate,
+                object,
+            } => MaterializedQuadChange::Delete {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+            delete => delete,
+        };
+        let few = ROW_QUADS / SHRINK_PART;
+        let removed = (few + 1..ROW_QUADS + 1).map(remove).collect();
+        node.apply_unchecked(&graph, removed).unwrap();
+        assert_eq!(forms(&node.store), [0, few + 1]);
+        node.apply_unchecked(&graph, vec![remove(few)]).unwrap();
+        assert_eq!(forms(&node.store), [1, 0]);
+        let context = "x".repeat(ROW_BYTES);
+        let earlier = node.store.graph_context_tag(&graph).unwrap();
+        let tag = super::super::ContextTag::next_local(earlier, ActorId::from_bytes([1; 32]));
+        let hints = (Some(context.as_str()), None, None);
+        (node.store)
+            .set_graph_context(&graph, hints.0, hints.1, hints.2, tag)
+            .unwrap();
+        assert_eq!(forms(&node.store), [0, few]);
+        drop(node);
+        let node = open(folder.path());
+        assert_eq!(node.store.graph_context(&graph).unwrap(), Some(context));
+        let sparql = "SELECT ?o WHERE { GRAPH <urn:test:large> { ?s ?p ?o } }";
+        assert_eq!(answers(&node, sparql).len(), few);
+    }
+
+    /// Damaged rows are errors and never empty graphs.
+    #[test]
+    fn damaged_rows_fail() {
+        let node = open_node(&Database::memory(), "graphs/").unwrap();
+        let graph = GraphId::new("urn:test:damaged");
+        let change = insert(&graph, ["urn:test:s", "urn:test:p", "urn:test:o"]);
+        node.apply_unchecked(&graph, vec![change]).unwrap();
+        let store = &node.store;
+        let (key, whole) = store
+            .graph_rows
+            .iter()
+            .next()
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        let whole = whole.to_vec();
+        for cut in 0..whole.len() {
+            let row = ByteView::from(whole[..cut].to_vec());
+            store.graph_rows.insert(key.clone(), row).unwrap();
+            assert!(node.graph_snapshot(&graph).is_err(), "cut at {cut}");
+        }
+        let mut foreign = whole.clone();
+        foreign[0] = ROW_FORMAT + 1;
+        store.graph_rows.insert(key.clone(), foreign).unwrap();
+        assert!(node.contains_graph(&graph).is_err());
+        store.graph_rows.insert(key, whole).unwrap();
+        assert_eq!(node.graph_snapshot(&graph).unwrap().quads.len(), 1);
+    }
+}
