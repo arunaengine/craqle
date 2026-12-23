@@ -5246,13 +5246,14 @@ mod tests {
         );
         let text = "SELECT ?s WHERE { ?s <urn:test:lookup:p> ?v FILTER(?v = \"same\") }";
         let key = crate::store::hash_term(&alternate).to_be_bytes();
+        let whole = terms.get(key).unwrap().unwrap();
         terms.insert(key, b"<urn:test:lookup:collision>").unwrap();
         let result = engine.query_with_graphs(text, std::slice::from_ref(&graph));
         assert!(matches!(
             result,
             Err(SparqlError::Store(StoreError::TermCollision { .. }))
         ));
-        terms.insert(key, alternate.0.as_bytes()).unwrap();
+        terms.insert(key, whole).unwrap();
         let rows = solution_rows(engine.query_with_graphs(text, &[graph]).unwrap());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["s"].0, "<urn:test:lookup:subject>");

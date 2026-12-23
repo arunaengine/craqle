@@ -238,3 +238,147 @@ fn misshapen() -> Error {
 fn damaged() -> Error {
     Error::new(ErrorKind::Damaged, "a row of the dictionary is damaged")
 }
+
+#[cfg(test)]
+mod tests {
+    use commonstorage::DatabaseKind;
+
+    use super::*;
+    use crate::commit_tests::{answers, insert, stop_search};
+    use crate::shared_tests::{each_database, open_database, open_node};
+    use crate::store::{GraphStore, hash_term};
+    use crate::{CraqleNode, EncodedTerm, GraphId, QuadWrite, StagedChange};
+
+    fn graph(name: &str) -> GraphId {
+        GraphId::new(&format!("urn:test:{name}"))
+    }
+
+    /// Stages one quad with a predicate and an object that all graphs share.
+    fn stage(change: &mut StagedChange, tx: &mut WriteTransaction, graph: &GraphId) {
+        let write = QuadWrite {
+            graph,
+            changes: vec![insert(graph, ["urn:s", "urn:shared", "\"shared text\""])],
+            durability: crate::CraqleRequestDurability::WalAlreadyDurable,
+            actor: None,
+        };
+        let mut writer = change.stage(tx);
+        writer
+            .apply_changes(&crate::AllowAllAuthorizer, write)
+            .unwrap();
+    }
+
+    fn assert_readable(node: &CraqleNode, graph: &GraphId) {
+        let quads = node.graph_snapshot(graph).unwrap().quads;
+        assert_eq!(quads[0].object.0, "\"shared text\"");
+        let sparql = format!("SELECT ?o WHERE {{ GRAPH <{graph}> {{ ?s <urn:shared> ?o }} }}");
+        let found = answers(node, &sparql);
+        assert!(found[0].contains("shared text"), "{found:?}");
+    }
+
+    fn row_of(store: &GraphStore, text: &str) -> Option<TermRow> {
+        let key = hash_term(&EncodedTerm(text.to_owned())).to_be_bytes();
+        let row = store.terms.committed().get(key).unwrap();
+        row.map(|row| TermRow::open(row).unwrap())
+    }
+
+    /// A term reads the same before and after the index wrote its row, also after a hard stop in
+    /// between. The row then holds the text and the id.
+    #[test]
+    fn texts_wait_for_index() {
+        each_database(|folder, kind| {
+            let graph = graph("waits");
+            {
+                let database = open_database(folder, kind);
+                let node = open_node(&database, "graphs/").unwrap();
+                node.store.pause_index_worker(true);
+                stop_search(&node);
+                let mut change = node.begin_change([graph.clone()]).unwrap();
+                let mut tx = database.transaction().unwrap();
+                stage(&mut change, &mut tx, &graph);
+                tx.commit().unwrap();
+                let quads = node.graph_snapshot(&graph).unwrap().quads;
+                assert_eq!(quads[0].object.0, "\"shared text\"");
+                assert!(row_of(&node.store, "\"shared text\"").is_none());
+                // Nobody publishes the change, as if the process ended here.
+                drop(change);
+            }
+            let database = open_database(folder, kind);
+            let node = open_node(&database, "graphs/").unwrap();
+            assert_readable(&node, &graph);
+            let row = row_of(&node.store, "\"shared text\"").unwrap();
+            assert_eq!(&*row.text, b"\"shared text\"");
+            assert!(row.ids[0].is_some());
+            node.wait_query_index().unwrap();
+            assert_eq!(node.store.follower.texts.count(), 0);
+        });
+    }
+
+    /// A change never relies on the text of another one that may still be taken back.
+    #[test]
+    fn taken_back_texts() {
+        each_database(|folder, kind| {
+            let [dropped, kept] = ["dropped", "kept"].map(graph);
+            {
+                let database = open_database(folder, kind);
+                let node = open_node(&database, "graphs/").unwrap();
+                node.store.pause_index_worker(true);
+                stop_search(&node);
+                let mut first = node.begin_change([dropped.clone()]).unwrap();
+                let mut tx = database.transaction().unwrap();
+                stage(&mut first, &mut tx, &dropped);
+                // Others can read what is staged, but no cache may take it for a stored term.
+                let term = EncodedTerm("\"shared text\"".to_owned());
+                assert_eq!(node.store.decode_term(hash_term(&term)).unwrap(), term);
+                let mut second = node.begin_change([kept.clone()]).unwrap();
+                let mut later = database.transaction().unwrap();
+                stage(&mut second, &mut later, &kept);
+                drop((first, tx));
+                later.commit().unwrap();
+                let _ = second.publish();
+                assert_readable(&node, &kept);
+            }
+            let database = open_database(folder, kind);
+            let node = open_node(&database, "graphs/").unwrap();
+            assert_readable(&node, &kept);
+            assert!(!node.contains_graph(&dropped).unwrap());
+        });
+    }
+
+    /// A rebuild of the index gives terms new ids and takes the old ones away, but never a text.
+    #[test]
+    fn rebuild_keeps_texts() {
+        let folder = tempfile::tempdir().unwrap();
+        let database = open_database(folder.path(), DatabaseKind::default());
+        let node = open_node(&database, "graphs/").unwrap();
+        let graph = graph("rebuilt");
+        let mut change = node.begin_change([graph.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        stage(&mut change, &mut tx, &graph);
+        tx.commit().unwrap();
+        let _ = change.publish();
+        for place in [1, 0, 1] {
+            node.rebuild_query_indexes().unwrap();
+            assert_readable(&node, &graph);
+            let row = row_of(&node.store, "\"shared text\"").unwrap();
+            assert!(row.ids[place].is_some() && row.ids[1 - place].is_none());
+            assert!(node.verify_query_indexes(true).unwrap().valid);
+        }
+    }
+
+    /// Rows are read as they were written, and those of earlier releases are only a text.
+    #[test]
+    fn rows_round_trip() {
+        for ids in [
+            [None, None],
+            [Some(0), None],
+            [Some(300), Some(u64::MAX - 1)],
+        ] {
+            let text = ByteView::from(&b"<urn:s>"[..]);
+            let bytes = TermRow { ids, text }.encode();
+            let row = TermRow::open(bytes.clone().into()).unwrap();
+            assert_eq!((row.ids, &*row.text), (ids, &b"<urn:s>"[..]));
+            assert_eq!(bytes == b"<urn:s>", ids == [None, None]);
+        }
+        assert!(TermRow::open(vec![ROW_MARK, 0x80].into()).is_err());
+    }
+}
