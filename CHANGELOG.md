@@ -43,7 +43,7 @@ All notable changes to Craqle are documented here.
   `persist_fjall`. The old names still work and are deprecated.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
-  serde_json to their latest releases. Existing search indexes stay readable.
+  serde_json to their latest releases.
 - Updates blake3 to 1.8.9, Oxigraph to 0.5.14 with its RDF and SPARQL crates, Rudof to
   0.3.49, and the other dependencies to their latest releases. The native SHACL engine rejects
   the new SHACL 1.2 forms `sh:targetWhere` and `sh:nodeByExpression` as unsupported.
@@ -90,6 +90,15 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- Documents no longer stay out of the text search because others came before them. A document
+  that did not fit into the rest of a pass was noted as too large for good, and so were the ones
+  behind it. Now it stays queued, the next pass begins with it, and only a document that is too
+  large for the whole budget is left out, with one warning in the log. What earlier versions noted
+  this way is tried again once after the update.
+- The text search finds a graph only by words of a revision that the caller could read. After a
+  private graph became public, words of its private text found it until the index had caught up.
+  A graph that opens to more readers is indexed again and comes to them with that. The index is
+  built again in the background after the first opening, since it now keeps the policy of a text.
 - Reconciliation no longer fails with an expired cursor after a local topic reset that keeps
   the genesis, once the topic again holds every own record the cursor consumed. It resets the
   cursor to the start of the new epoch and replays the topic; records the graph already holds
