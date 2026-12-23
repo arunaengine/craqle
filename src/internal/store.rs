@@ -123,6 +123,8 @@ pub enum StoreError {
     },
     #[error("replication cursor changed before repair")]
     CursorCompareFailed,
+    #[error("a store with the keyspace prefix `{0}` is open on this database already")]
+    AlreadyOpen(String),
 }
 
 impl StoreError {
@@ -133,6 +135,7 @@ impl StoreError {
             | Self::CursorCompareFailed
             | Self::QueryIndexBusy
             | Self::QueryIndexCapacity
+            | Self::AlreadyOpen(_)
             | Self::ReceiptConflict => CraqleErrorKind::Conflict,
             Self::GraphNotFound(_) | Self::LimitExceeded { .. } => CraqleErrorKind::InvalidInput,
             Self::IndexVerificationFailed(_)
@@ -358,9 +361,36 @@ pub(crate) struct StoreOptions {
     pub(crate) memory: MemoryBudget,
 }
 
-struct OpenMemory {
-    budget: MemoryBudget,
-    lease: MemoryLease,
+/// The rows of a store in a database that others may use too.
+pub(crate) struct SharedRows {
+    pub(crate) database: Database,
+    /// Stands before the name of every keyspace.
+    pub(crate) prefix: String,
+    pub(crate) persist_mode: Durability,
+}
+
+/// Databases and prefixes that a store of this process has open.
+static OPEN_ROWS: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
+
+/// Keeps a second store off the same rows, since locks, numbers and caches belong to one store.
+struct RowsClaim((u64, String));
+
+impl RowsClaim {
+    fn take(shared: &SharedRows) -> Result<Self> {
+        let claim = (shared.database.id(), shared.prefix.clone());
+        let mut open = OPEN_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+        match open.insert(claim.clone()) {
+            true => Ok(Self(claim)),
+            false => Err(StoreError::AlreadyOpen(claim.1)),
+        }
+    }
+}
+
+impl Drop for RowsClaim {
+    fn drop(&mut self) {
+        let mut open = OPEN_ROWS.lock().unwrap_or_else(PoisonError::into_inner);
+        open.remove(&self.0);
+    }
 }
 
 impl CacheBudget {
@@ -1435,6 +1465,7 @@ struct OrphanVocab {
 }
 
 pub struct GraphStore {
+    _claim: RowsClaim,
     _memory_lease: MemoryLease,
     #[cfg(feature = "shacl-core")]
     shacl_cache_bytes: usize,
@@ -7774,15 +7805,19 @@ impl GraphStore {
             .journal_compression(Compression::Never)
             .journal_bytes(MAX_JOURNALING_BYTES)
             .worker_threads(worker_threads);
-        let db = Database::open(options.kind, path, open)?;
-        Self::with_memory(
-            db,
-            options.persist_mode,
-            OpenMemory {
-                budget: memory,
-                lease: memory_lease,
-            },
-        )
+        let shared = SharedRows {
+            database: Database::open(options.kind, path, open)?,
+            prefix: String::new(),
+            persist_mode: options.persist_mode,
+        };
+        Self::with_memory(shared, memory_lease)
+    }
+
+    /// Opens the store beside the rows of others. The owner of the database chose its settings.
+    pub(crate) fn open_shared(shared: SharedRows, memory: MemoryBudget) -> Result<Self> {
+        // A database without transactions cannot find conflicts, and says so here.
+        shared.database.transaction()?.rollback();
+        Self::with_memory(shared, memory.reserve()?)
     }
 
     /// Reports the budget this store actually reserved.
@@ -7797,13 +7832,23 @@ impl GraphStore {
     /// Build a store on an already-open database with an explicit durability
     /// mode; [`GraphStore::open_with_mode`] opens the database first.
     pub fn with_persist_mode(db: Database, persist_mode: Durability) -> Result<Self> {
-        let lease = MemoryBudget::default().reserve()?;
-        let budget = lease.budget();
-        Self::with_memory(db, persist_mode, OpenMemory { budget, lease })
+        let shared = SharedRows {
+            database: db,
+            prefix: String::new(),
+            persist_mode,
+        };
+        Self::with_memory(shared, MemoryBudget::default().reserve()?)
     }
 
-    fn with_memory(db: Database, persist_mode: Durability, memory: OpenMemory) -> Result<Self> {
-        let budget = CacheBudget::from_budget(memory.budget);
+    fn with_memory(shared: SharedRows, lease: MemoryLease) -> Result<Self> {
+        let budget = CacheBudget::from_budget(lease.budget());
+        let claim = RowsClaim::take(&shared)?;
+        let SharedRows {
+            database: db,
+            prefix,
+            persist_mode,
+        } = shared;
+        let open = |name: &str, options| db.keyspace(&format!("{prefix}{name}"), options);
         let point_read_heavy = KeyspaceOptions::default()
             .access(AccessPattern::PresentKeys)
             .buffer_bytes(READ_MEMTABLE_BYTES);
@@ -7818,37 +7863,38 @@ impl GraphStore {
         let small_rows = write_heavy.small_rows(true);
 
         let store = Self {
-            _memory_lease: memory.lease,
+            _claim: claim,
+            _memory_lease: lease,
             #[cfg(feature = "shacl-core")]
             shacl_cache_bytes: budget.shacl,
-            terms: db.keyspace("terms", point_read_heavy)?,
-            quads: db.keyspace("quads", small_rows)?,
-            graphs: db.keyspace("graphs", point_read_heavy)?,
-            log: db.keyspace("log", write_heavy)?,
-            qv2_gspo: db.keyspace("qv2_gspo", small_rows)?,
-            qv2_gpos: db.keyspace("qv2_gpos", small_rows)?,
-            qv2_spog: db.keyspace("qv2_spog", small_rows)?,
-            qv2_posg: db.keyspace("qv2_posg", small_rows)?,
-            qv2_ospg: db.keyspace("qv2_ospg", small_rows)?,
-            qv2_gosp: db.keyspace("qv2_gosp", small_rows)?,
-            primary_term_map: db.keyspace(PRIMARY_TERM_MAP, point_read_heavy)?,
-            primary_query_map: db.keyspace(PRIMARY_QUERY_MAP, point_read_heavy)?,
-            qv2_meta: db.keyspace("qv2_meta", point_read_heavy)?,
-            qv3_gspo: db.keyspace("qv3_gspo", small_rows)?,
-            qv3_gpos: db.keyspace("qv3_gpos", small_rows)?,
-            qv3_spog: db.keyspace("qv3_spog", small_rows)?,
-            qv3_posg: db.keyspace("qv3_posg", small_rows)?,
-            qv3_ospg: db.keyspace("qv3_ospg", small_rows)?,
-            qv3_gosp: db.keyspace("qv3_gosp", small_rows)?,
-            secondary_term_map: db.keyspace(SECONDARY_TERM_MAP, point_read_heavy)?,
-            secondary_query_map: db.keyspace(SECONDARY_QUERY_MAP, point_read_heavy)?,
-            qv3_meta: db.keyspace("qv3_meta", point_read_heavy)?,
-            search_queue: db.keyspace("search_queue_v1", write_heavy)?,
-            search_meta: db.keyspace("search_meta_v1", point_read_heavy)?,
-            receipts: db.keyspace("mutation_receipts_v1", point_read_heavy)?,
-            receipt_order: db.keyspace("mutation_receipt_order_v1", point_read_heavy)?,
-            repair_audits: db.keyspace("repair_audits_v1", point_read_heavy)?,
-            repair_backups: db.keyspace("repair_backups_v1", write_heavy)?,
+            terms: open("terms", point_read_heavy)?,
+            quads: open("quads", small_rows)?,
+            graphs: open("graphs", point_read_heavy)?,
+            log: open("log", write_heavy)?,
+            qv2_gspo: open("qv2_gspo", small_rows)?,
+            qv2_gpos: open("qv2_gpos", small_rows)?,
+            qv2_spog: open("qv2_spog", small_rows)?,
+            qv2_posg: open("qv2_posg", small_rows)?,
+            qv2_ospg: open("qv2_ospg", small_rows)?,
+            qv2_gosp: open("qv2_gosp", small_rows)?,
+            primary_term_map: open(PRIMARY_TERM_MAP, point_read_heavy)?,
+            primary_query_map: open(PRIMARY_QUERY_MAP, point_read_heavy)?,
+            qv2_meta: open("qv2_meta", point_read_heavy)?,
+            qv3_gspo: open("qv3_gspo", small_rows)?,
+            qv3_gpos: open("qv3_gpos", small_rows)?,
+            qv3_spog: open("qv3_spog", small_rows)?,
+            qv3_posg: open("qv3_posg", small_rows)?,
+            qv3_ospg: open("qv3_ospg", small_rows)?,
+            qv3_gosp: open("qv3_gosp", small_rows)?,
+            secondary_term_map: open(SECONDARY_TERM_MAP, point_read_heavy)?,
+            secondary_query_map: open(SECONDARY_QUERY_MAP, point_read_heavy)?,
+            qv3_meta: open("qv3_meta", point_read_heavy)?,
+            search_queue: open("search_queue_v1", write_heavy)?,
+            search_meta: open("search_meta_v1", point_read_heavy)?,
+            receipts: open("mutation_receipts_v1", point_read_heavy)?,
+            receipt_order: open("mutation_receipt_order_v1", point_read_heavy)?,
+            repair_audits: open("repair_audits_v1", point_read_heavy)?,
+            repair_backups: open("repair_backups_v1", write_heavy)?,
             db,
             persist_mode,
             term_locks: (0..TERM_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),

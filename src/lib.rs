@@ -54,6 +54,9 @@ mod search;
 #[cfg(feature = "shacl-core")]
 #[path = "internal/shacl/mod.rs"]
 mod shacl_impl;
+#[cfg(test)]
+#[path = "shared_tests.rs"]
+mod shared_tests;
 #[path = "internal/sparql.rs"]
 mod sparql;
 #[path = "internal/sparql_fast_path.rs"]
@@ -1532,6 +1535,17 @@ pub struct CraqleOptions {
     pending_replay_policy: PendingReplayPolicy,
 }
 
+/// A database that its owner opened, for [`CraqleNode::open_shared`].
+#[derive(Clone, Debug)]
+pub struct SharedStore<'a> {
+    /// Opened with transactions. It stays open at least as long as the node.
+    pub database: commonstorage::Database,
+    /// Stands before the name of every keyspace of the node, so that nobody else uses them.
+    pub prefix: &'a str,
+    /// Holds the files of the search index, unless [`SearchStorage::Memory`] is chosen.
+    pub search_folder: &'a Path,
+}
+
 /// Storage backend used for the full-text search index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 pub enum SearchStorage {
@@ -1676,22 +1690,36 @@ impl CraqleNode {
             .map_err(store::StoreError::from)?;
         let root = path.as_ref();
         std::fs::create_dir_all(root)?;
-        let search_storage = options.search_storage;
-        let store_mode = options.store_mode;
-        #[cfg(feature = "shacl-core")]
-        let pending_replay_policy = options.pending_replay_policy;
-
-        let store = Arc::new(GraphStore::open_with_budget(
+        let store = GraphStore::open_with_budget(
             root.join("store"),
             StoreOptions {
                 kind: options.database,
-                persist_mode: store_mode.into_store_mode(),
+                persist_mode: options.store_mode.into_store_mode(),
                 memory: options.memory_budget,
             },
-        )?);
+        )?;
+        Self::open_store(store, &root.join("search"), options)
+    }
+
+    /// Opens a node in a database whose owner keeps other rows there too, one per prefix at a time.
+    /// The options still choose the persist mode of the node, but not the database.
+    pub fn open_shared(shared: SharedStore<'_>, options: CraqleOptions) -> Result<Self> {
+        let rows = store::SharedRows {
+            database: shared.database,
+            prefix: shared.prefix.to_owned(),
+            persist_mode: options.store_mode.into_store_mode(),
+        };
+        let store = GraphStore::open_shared(rows, options.memory_budget)?;
+        Self::open_store(store, shared.search_folder, options)
+    }
+
+    fn open_store(store: GraphStore, search_folder: &Path, options: CraqleOptions) -> Result<Self> {
+        let store = Arc::new(store);
+        #[cfg(feature = "shacl-core")]
+        let pending_replay_policy = options.pending_replay_policy;
         let budget = store.memory_budget();
-        let search = Arc::new(match search_storage {
-            SearchStorage::Disk => SearchIndex::open_with_budget(root.join("search"), budget)?,
+        let search = Arc::new(match options.search_storage {
+            SearchStorage::Disk => SearchIndex::open_with_budget(search_folder, budget)?,
             SearchStorage::Memory => SearchIndex::memory_with_budget(budget)?,
         });
         let search_needs_rebuild = search.bind_store(&store)?.is_some();

@@ -21,6 +21,8 @@ All notable changes to Craqle are documented here.
   backups.
 - `CraqleOptions::with_database` chooses the database of the graph store. The feature `sqlite`
   adds SQLite. The default stays the same and existing stores open unchanged.
+- `CraqleNode::open_shared` opens a node in a database that its owner opened and uses for other
+  rows too. A prefix keeps the keyspaces apart, and the search index has a folder of its own.
 - `CraqleNode::wait_query_index` waits until the query index covers every finished commit, and
   `CraqleNode::query_index_position` tells how far it is.
 - `CraqleNode::merge_batch_with` takes a `BatchWrite` that stores the graph policy in the same
