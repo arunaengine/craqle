@@ -25,8 +25,8 @@ use tantivy::query::{
     EnableScoring, Explanation, Occur, Query, QueryParser, Scorer, TermQuery, TermSetQuery, Weight,
 };
 use tantivy::schema::{
-    FAST, Field, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing,
-    Value,
+    FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder, TEXT,
+    TextFieldIndexing, Value,
 };
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream,
@@ -67,13 +67,17 @@ const PREFIX_CHARS: usize = 3;
 /// Prefix matches add no score, so they rank after every exact match, whose BM25 score is
 /// positive, and leave the order of exact matches unchanged.
 const PREFIX_BOOST: Score = 0.0;
-const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v6";
+const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v7";
 const INDEX_ID_FILE: &str = ".craqle-index-id";
 #[cfg(test)]
 const DIRECT_GENERATION: GenerationId = GenerationId(1);
 const GENERATION_FIELD: &str = "doc_generation";
 const GENERATION_SCOPE_FIELD: &str = "generation_scope";
 const STABLE_KEY_FIELD: &str = "stable_key";
+const SUBJECT_KEY_FIELD: &str = "subject_key";
+/// Bytes of a hash that stands for a graph or a subject, and for a subject of one graph.
+const NAME_BYTES: usize = 12;
+const WITHIN_BYTES: usize = 8;
 type SchemaFields = (Field, Field, Field, Field, Field, Field, Field, Field);
 
 struct OpenIndex {
@@ -390,6 +394,63 @@ struct SortedDocs {
     score: Score,
 }
 
+/// The documents whose key begins with one of these prefixes.
+#[derive(Clone, Debug)]
+struct KeyedDocs {
+    field: Field,
+    prefixes: Arc<Vec<Vec<u8>>>,
+}
+
+impl KeyedDocs {
+    fn new(field: Field, prefixes: Vec<Vec<u8>>) -> Box<Self> {
+        let prefixes = Arc::new(prefixes);
+        Box::new(Self { field, prefixes })
+    }
+
+    fn docs(&self, reader: &SegmentReader) -> tantivy::Result<Vec<DocId>> {
+        let index = reader.inverted_index(self.field)?;
+        let mut docs = Vec::new();
+        for prefix in self.prefixes.iter() {
+            let mut keys = index.terms().range().ge(prefix).into_stream()?;
+            while keys.advance() && keys.key().starts_with(prefix) {
+                let kind = IndexRecordOption::Basic;
+                let mut found = index.read_postings_from_terminfo(keys.value(), kind)?;
+                while found.doc() != TERMINATED {
+                    docs.push(found.doc());
+                    found.advance();
+                }
+            }
+        }
+        docs.sort_unstable();
+        Ok(docs)
+    }
+}
+
+impl Query for KeyedDocs {
+    fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Weight for KeyedDocs {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(Box::new(SortedDocs {
+            docs: Arc::new(self.docs(reader)?),
+            cursor: 0,
+            score: boost,
+        }))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        match self.docs(reader)?.binary_search(&doc) {
+            Ok(_) => Ok(Explanation::new("KeyedDocs", 1.0)),
+            Err(_) => Err(TantivyError::InvalidArgument(format!(
+                "document {doc} has no such key"
+            ))),
+        }
+    }
+}
+
 impl DocSet for SortedDocs {
     fn advance(&mut self) -> DocId {
         self.cursor = (self.cursor + 1).min(self.docs.len());
@@ -651,7 +712,7 @@ pub struct SearchIndex {
     f_graph_id: Field,
     f_subject_iri: Field,
     f_all_text: Field,
-    f_generation_key: Field,
+    f_subject_key: Field,
     f_doc_generation: Field,
     f_generation_scope: Field,
     f_stable_key: Field,
@@ -982,10 +1043,11 @@ impl StoreSyncCaches {
 
 fn build_schema() -> Schema {
     let mut builder = SchemaBuilder::default();
-    builder.add_text_field("doc_key", STRING | STORED);
-    builder.add_text_field("graph_id", STRING | STORED);
-    builder.add_text_field("subject_iri", STRING | STORED);
-    builder.add_text_field("generation_key", STRING);
+    // Names are long and mostly unique, so the index lists short hashes of them.
+    builder.add_bytes_field("doc_key", INDEXED);
+    builder.add_text_field("graph_id", STORED);
+    builder.add_text_field("subject_iri", STORED);
+    builder.add_bytes_field(SUBJECT_KEY_FIELD, INDEXED);
     builder.add_u64_field(GENERATION_FIELD, FAST | STORED);
     builder.add_bytes_field(GENERATION_SCOPE_FIELD, FAST);
     builder.add_bytes_field(STABLE_KEY_FIELD, FAST);
@@ -1008,7 +1070,7 @@ fn schema_fields(schema: &Schema) -> tantivy::Result<SchemaFields> {
         schema.get_field("graph_id")?,
         schema.get_field("subject_iri")?,
         schema.get_field("all_text")?,
-        schema.get_field("generation_key")?,
+        schema.get_field(SUBJECT_KEY_FIELD)?,
         schema.get_field(GENERATION_FIELD)?,
         schema.get_field(GENERATION_SCOPE_FIELD)?,
         schema.get_field(STABLE_KEY_FIELD)?,
@@ -1164,7 +1226,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1212,7 +1274,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1232,7 +1294,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1283,7 +1345,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1623,22 +1685,16 @@ impl SearchIndex {
     /// Deletes documents outside published and staged generations after a whole rebuild,
     /// including damage cleanup cannot address. The caller holds `work_lock`.
     fn sweep_unaddressed(&self, store: &GraphStore, active: &GenerationView) -> Result<()> {
-        let key = |graph: &str, generation| {
-            Term::from_field_text(
-                self.f_generation_key,
-                &generation_key(self.index_id, graph, generation),
-            )
-        };
         let generations = active.parts.iter().flat_map(|part| part.iter());
-        let mut keep: Vec<Term> = generations
-            .map(|(graph, generation)| key(graph, *generation))
+        let mut keep: Vec<_> = generations
+            .map(|(graph, generation)| generation_key(graph, *generation))
             .collect();
         for (graph, generation) in store.staged_search_generations(self.index_id)? {
-            keep.push(key(graph.as_str(), generation));
+            keep.push(generation_key(graph.as_str(), generation));
         }
         let unaddressed = BooleanQuery::new(vec![
             (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
-            (Occur::MustNot, Box::new(TermSetQuery::new(keep))),
+            (Occur::MustNot, KeyedDocs::new(self.f_doc_key, keep)),
         ]);
         self.writer()?.delete_query(Box::new(unaddressed))?;
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
@@ -2037,7 +2093,7 @@ impl SearchIndex {
     fn add_document(&self, writer: &mut IndexWriter, doc: ResourceDoc<'_>) -> Result<()> {
         let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
         if doc.delete_existing {
-            writer.delete_term(Term::from_field_text(self.f_doc_key, &key));
+            writer.delete_term(Term::from_field_bytes(self.f_doc_key, &key));
         }
 
         let mut all_text_parts: Vec<&str> = vec![doc.graph_id, doc.subject_iri];
@@ -2047,13 +2103,10 @@ impl SearchIndex {
         let all_text = all_text_parts.join(" ");
 
         let mut document = TantivyDocument::default();
-        document.add_text(self.f_doc_key, key);
+        document.add_bytes(self.f_doc_key, &key);
         document.add_text(self.f_graph_id, doc.graph_id);
         document.add_text(self.f_subject_iri, doc.subject_iri);
-        document.add_text(
-            self.f_generation_key,
-            generation_key(self.index_id, doc.graph_id, doc.generation),
-        );
+        document.add_bytes(self.f_subject_key, &name_hash(doc.subject_iri));
         document.add_u64(self.f_doc_generation, doc.generation.0);
         let mut scope = generation_scope(self.index_id, doc.graph_id, doc.generation);
         let policy = [&[0], doc.policy].concat();
@@ -2164,7 +2217,7 @@ impl SearchIndex {
                 (
                     Occur::Must,
                     Box::new(TermQuery::new(
-                        Term::from_field_text(self.f_subject_iri, subject),
+                        Term::from_field_bytes(self.f_subject_key, &name_hash(subject)),
                         IndexRecordOption::Basic,
                     )),
                 ),
@@ -2195,7 +2248,7 @@ impl SearchIndex {
                     (
                         Occur::Must,
                         Box::new(TermSetQuery::new(subjects.iter().map(|subject| {
-                            Term::from_field_text(self.f_subject_iri, subject)
+                            Term::from_field_bytes(self.f_subject_key, &name_hash(subject))
                         }))),
                     ),
                 ]));
@@ -2755,10 +2808,8 @@ impl SearchIndex {
             let writer = self.writer()?;
             for job in &page.entries {
                 self.check_cancel(&pass.control)?;
-                writer.delete_term(Term::from_field_text(
-                    self.f_generation_key,
-                    &generation_key(self.index_id, job.graph.as_str(), job.generation),
-                ));
+                let key = generation_key(job.graph.as_str(), job.generation);
+                writer.delete_query(KeyedDocs::new(self.f_doc_key, vec![key]))?;
                 self.write_epoch.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -3688,20 +3739,14 @@ impl SearchIndex {
     fn doc_to_hit(&self, doc: TantivyDocument, score: f32) -> Result<SearchHit> {
         let graph_id = first_text(&doc, self.f_graph_id);
         let subject_iri = first_text(&doc, self.f_subject_iri);
-        let (graph_id, subject_iri) = match (graph_id, subject_iri) {
-            (Some(graph_id), Some(subject_iri)) => (graph_id, subject_iri),
-            _ => first_text(&doc, self.f_doc_key)
-                .as_deref()
-                .and_then(split_doc_key)
-                .ok_or(SearchError::Damaged {
-                    detail: "stored identity",
-                })?,
-        };
-        if graph_id.is_empty() || subject_iri.is_empty() {
+        let names = graph_id.zip(subject_iri);
+        let Some((graph_id, subject_iri)) =
+            names.filter(|(graph, subject)| !graph.is_empty() && !subject.is_empty())
+        else {
             return Err(SearchError::Damaged {
                 detail: "stored identity",
             });
-        }
+        };
         Ok(SearchHit {
             graph_id,
             subject_iri,
@@ -4038,7 +4083,7 @@ impl SearchIndex {
     }
 
     fn delete_doc(&self, writer: &mut IndexWriter, doc: &DocIdentity) {
-        writer.delete_term(Term::from_field_text(
+        writer.delete_term(Term::from_field_bytes(
             self.f_doc_key,
             &doc_key(&doc.graph_iri, doc.generation, &doc.subject_iri),
         ));
@@ -4049,7 +4094,8 @@ impl SearchIndex {
     /// The caller MUST hold this graph's rebuild shard.
     fn delete_documents_locked(&self, graph_id: &str) -> Result<()> {
         let writer = self.writer()?;
-        writer.delete_term(Term::from_field_text(self.f_graph_id, graph_id));
+        let key = name_hash(graph_id).to_vec();
+        writer.delete_query(KeyedDocs::new(self.f_doc_key, vec![key]))?;
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -4177,22 +4223,28 @@ fn first_text(doc: &TantivyDocument, field: Field) -> Option<String> {
         .and_then(|value| value.as_str().map(str::to_string))
 }
 
-fn doc_key(graph_id: &str, generation: GenerationId, subject_iri: &str) -> String {
-    format!("{graph_id}\u{1f}{}\u{1f}{subject_iri}", generation.0)
+/// What the index lists for a graph or a subject.
+fn name_hash(name: &str) -> [u8; NAME_BYTES] {
+    let hash = blake3::hash(name.as_bytes());
+    std::array::from_fn(|place| hash.as_bytes()[place])
 }
 
-fn split_doc_key(doc_key: &str) -> Option<(String, String)> {
-    let (graph_id, remainder) = doc_key.split_once('\u{1f}')?;
-    let (_, subject_iri) = remainder.split_once('\u{1f}')?;
-    Some((graph_id.to_string(), subject_iri.to_string()))
+/// The key of a document. It begins with that of its generation, and that with its graph.
+fn doc_key(graph_id: &str, generation: GenerationId, subject_iri: &str) -> Vec<u8> {
+    let mut key = generation_key(graph_id, generation);
+    key.extend(&name_hash(subject_iri)[..WITHIN_BYTES]);
+    key
 }
 
-fn generation_key(index_id: [u8; 16], graph_id: &str, generation: GenerationId) -> String {
-    format!(
-        "{}\u{1f}{graph_id}\u{1f}{}",
-        uuid::Uuid::from_bytes(index_id),
-        generation.0
-    )
+/// The size of the number comes first, so that no generation begins like another one.
+fn generation_key(graph_id: &str, generation: GenerationId) -> Vec<u8> {
+    let number = generation.0.to_be_bytes();
+    let number = &number[generation.0.leading_zeros() as usize / 8..];
+    let mut key = Vec::with_capacity(NAME_BYTES + 1 + number.len() + WITHIN_BYTES);
+    key.extend(name_hash(graph_id));
+    key.push(number.len() as u8);
+    key.extend(number);
+    key
 }
 
 fn generation_scope(index_id: [u8; 16], graph_id: &str, generation: GenerationId) -> Vec<u8> {
@@ -5448,8 +5500,8 @@ mod tests {
         pub(super) scope: Option<Vec<u8>>,
         pub(super) stable: Option<Vec<u8>>,
         pub(super) identity: Option<(&'a str, &'a str)>,
-        /// Indexed generation key that ordinary cleanup deletes by.
-        pub(super) key: Option<String>,
+        /// Indexed key that ordinary cleanup deletes by.
+        pub(super) key: Option<Vec<u8>>,
     }
 
     pub(super) const RAW_GRAPH: &str = "urn:test:raw-graph";
@@ -5465,16 +5517,15 @@ mod tests {
                 )),
                 stable: Some(stable_hit_key(RAW_GRAPH, RAW_SUBJECT).to_vec()),
                 identity: Some((RAW_GRAPH, RAW_SUBJECT)),
-                key: Some(generation_key(index.index_id, RAW_GRAPH, DIRECT_GENERATION)),
+                key: Some(doc_key(RAW_GRAPH, DIRECT_GENERATION, RAW_SUBJECT)),
             }
         }
     }
 
     pub(super) fn write_raw(index: &SearchIndex, raw: RawDoc<'_>) {
         let mut document = TantivyDocument::default();
-        document.add_text(index.f_doc_key, "unsplittable");
         if let Some(key) = raw.key {
-            document.add_text(index.f_generation_key, &key);
+            document.add_bytes(index.f_doc_key, &key);
         }
         if let Some((graph, subject)) = raw.identity {
             document.add_text(index.f_graph_id, graph);
@@ -5490,6 +5541,39 @@ mod tests {
         index.writer().unwrap().add_document(document).unwrap();
         index.write_epoch.fetch_add(1, Ordering::SeqCst);
         index.commit().unwrap();
+    }
+
+    /// A key finds the documents of one generation, or of one graph, and nobody else's.
+    #[test]
+    fn keys_find_theirs() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let docs = [("a", 1), ("a", 257), ("a", u64::MAX), ("b", 1)];
+        for (graph, generation) in docs {
+            for subject in ["urn:one", "urn:two"] {
+                let doc = ResourceDoc {
+                    graph_id: graph,
+                    subject_iri: subject,
+                    generation: GenerationId(generation),
+                    all_text: None,
+                    policy: &[],
+                    delete_existing: true,
+                };
+                index
+                    .add_document(&mut index.writer().unwrap(), doc)
+                    .unwrap();
+            }
+        }
+        index.commit().unwrap();
+        let count = || index.pin_view().searcher.num_docs();
+        assert_eq!(count(), 8);
+        let one = generation_key("a", GenerationId(1));
+        for (key, left) in [(one, 6), (name_hash("a").to_vec(), 2)] {
+            let query = KeyedDocs::new(index.f_doc_key, vec![key]);
+            index.writer().unwrap().delete_query(query).unwrap();
+            index.write_epoch.fetch_add(1, Ordering::SeqCst);
+            index.commit().unwrap();
+            assert_eq!(count(), left);
+        }
     }
 
     pub(super) fn raw_search(index: &SearchIndex) -> Result<Vec<SearchHit>> {
@@ -6418,10 +6502,9 @@ mod tests {
         assert_eq!(1, index.search("newneedle", 10).unwrap().len());
         {
             let writer = index.writer().unwrap();
-            writer.delete_term(Term::from_field_text(
-                index.f_generation_key,
-                &generation_key(index.index_id, graph.as_str(), DIRECT_GENERATION),
-            ));
+            let key = generation_key(graph.as_str(), DIRECT_GENERATION);
+            let old = KeyedDocs::new(index.f_doc_key, vec![key]);
+            writer.delete_query(old).unwrap();
             index.write_epoch.fetch_add(1, Ordering::SeqCst);
         }
         index.commit().unwrap();

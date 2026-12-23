@@ -995,17 +995,13 @@ fn sweep_removes_unaddressed() {
     let active = index.active_generation(RAW_GRAPH).unwrap();
     let malformed = RawDoc {
         scope: Some(vec![0; 8]),
-        key: Some("not a generation key".to_owned()),
+        key: Some(b"no key of a generation".to_vec()),
         ..RawDoc::valid(&index)
     };
     let orphan_scope = generation_scope(index.index_id, "urn:test:orphan", GenerationId(77));
     let orphan = RawDoc {
         scope: Some(orphan_scope),
-        key: Some(generation_key(
-            index.index_id,
-            "urn:test:orphan",
-            GenerationId(77),
-        )),
+        key: Some(generation_key("urn:test:orphan", GenerationId(77))),
         ..RawDoc::valid(&index)
     };
     let missing = RawDoc {
@@ -1041,7 +1037,7 @@ fn overflow_repair_completes() {
             RawDoc {
                 scope: Some(scope.clone()),
                 stable: None,
-                key: Some(generation_key(index.index_id, &graph, DIRECT_GENERATION)),
+                key: Some(generation_key(&graph, DIRECT_GENERATION)),
                 ..RawDoc::valid(&index)
             },
         );
@@ -1074,11 +1070,7 @@ fn sweep_keeps_staged() {
                 staged.as_str(),
                 job.generation,
             )),
-            key: Some(generation_key(
-                index.index_id,
-                staged.as_str(),
-                job.generation,
-            )),
+            key: Some(generation_key(staged.as_str(), job.generation)),
             ..RawDoc::valid(&index)
         },
     );
