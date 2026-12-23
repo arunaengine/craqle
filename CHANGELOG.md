@@ -21,6 +21,10 @@ All notable changes to Craqle are documented here.
   backups.
 - `CraqleOptions::with_database` chooses the database of the graph store. The feature `sqlite`
   adds SQLite. The default stays the same and existing stores open unchanged.
+- `CraqleNode::wait_query_index` waits until the query index covers every finished commit, and
+  `CraqleNode::query_index_position` tells how far it is.
+- `CraqleNode::merge_batch_with` takes a `BatchWrite` that stores the graph policy in the same
+  commit as the merged content and lets the caller choose the durability.
 - `CraqleNode::plan_remove_data` plans removing one root-linked `File` entity (also typed
   `MediaObject`): the triples it holds and the root's `hasPart` link to it, without side
   effects. Other subjects stay, also their references to it; other entities are refused.
@@ -44,6 +48,17 @@ All notable changes to Craqle are documented here.
   second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
   rest at once, and none follows a flush.
 - A search rebuild commits the index once per pass instead of once per subject.
+- Commits of graphs without a SHACL binding no longer wait for each other. Bindings, their data
+  graphs and their shapes graphs keep the exclusion they had.
+- The query index and the search queue follow a commit instead of being part of it. One worker
+  applies the changes of many commits at once. Queries wait for it, so they still see every
+  commit that ended before them; after about a second they read the source rows or fail. Status
+  calls and SHACL validation wait the same way, and the status is `Building` if the index is
+  still behind. A commit of many changes, or one that finds the index half a second behind,
+  brings it up to date itself. A receipt states the query view as pending until the index covers
+  it, and new receipts carry no search token.
+- Content, policy, diagnostics and the receipt of one document are one commit. With
+  `CraqleRequestDurability::Durable` that commit itself reaches the configured durability.
 
 ### Fixed
 

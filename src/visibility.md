@@ -9,6 +9,12 @@ Craqle has several read boundaries. They are not one transaction across indexes.
 - A SPARQL query reads one store snapshot. Graph policy for default-union
   visibility comes from the same snapshot. The query returns complete rows or an
   error, including when required policy cannot be read.
+- The query index follows each commit within about a second. A query waits until the
+  index covers every commit that ended before the query began. If that takes longer,
+  it reads the source rows, or fails when only the index can answer it. Reads, exports
+  and validation of one graph never use an index that is behind.
+- [`CraqleNode::wait_query_index`] does the same wait and returns the covered database
+  sequence. [`CraqleNode::query_index_position`] returns that sequence without waiting.
 - Text search reads the last published search view, which can lag behind
   durable writes. Hits are rechecked against a store snapshot before they return.
 - [`CraqleNode::flush_search`] waits until search covers every write accepted
