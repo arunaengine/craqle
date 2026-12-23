@@ -77,28 +77,6 @@ fn stage_receipt(store: &GraphStore, value: &MutationReceipt) -> Option<Mutation
     existing
 }
 
-fn lock_shard(store: &GraphStore, graph: &GraphId) -> usize {
-    let hash = blake3::hash(graph.as_str().as_bytes());
-    let value = u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()) as usize;
-    value % store.write_locks.len()
-}
-
-fn colliding_graph(store: &GraphStore, first: &GraphId) -> GraphId {
-    let target = lock_shard(store, first);
-    (0usize..)
-        .map(|index| GraphId::new(&format!("urn:bench:collision:{index}")))
-        .find(|graph| graph != first && lock_shard(store, graph) == target)
-        .unwrap()
-}
-
-fn distinct_graph(store: &GraphStore, first: &GraphId) -> GraphId {
-    let target = lock_shard(store, first);
-    (0usize..)
-        .map(|index| GraphId::new(&format!("urn:bench:distinct:{index}")))
-        .find(|graph| lock_shard(store, graph) != target)
-        .unwrap()
-}
-
 #[test]
 #[ignore = "release-only B14 private lock workload"]
 fn catalog_b14() {
@@ -109,9 +87,9 @@ fn catalog_b14() {
     let graph = GraphId::new("urn:bench:shared-lock");
     let collision_mode = case["collision"].as_bool().unwrap_or(true);
     let collision = if collision_mode {
-        colliding_graph(&primary, &graph)
+        graph.clone()
     } else {
-        distinct_graph(&primary, &graph)
+        GraphId::new("urn:bench:distinct")
     };
     let held = primary.graph_write_guard(&graph);
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -137,7 +115,7 @@ fn catalog_b14() {
     let blocked_ns = if collision_mode {
         assert!(
             done_rx.try_recv().is_err(),
-            "a colliding shard acquired while its guard was held"
+            "two changes had the turn of a graph at once"
         );
         drop(held);
         done_rx.recv().unwrap()
@@ -182,7 +160,7 @@ fn catalog_b14() {
             "case": case,
             "result": {
                 "completed": stores.max(1),
-                "collision_shard": lock_shard(&primary, &collision),
+                "same_graph": collision_mode,
                 "blocked_ns": blocked_ns,
                 "independent_ns": independent_ns,
                 "work_ns": started.elapsed().as_nanos(),

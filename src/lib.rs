@@ -1735,7 +1735,7 @@ impl CraqleNode {
             let mut outcome = PendingReplayOutcome::default();
             if node.store.shacl_repair_needed()? {
                 let repair = {
-                    let _binding_guard = node.store.binding_guard();
+                    let _binding_guard = node.store.binding_guard()?;
                     node.store.repair_shacl_queue()?
                 };
                 node.persist_store()?;
@@ -1985,7 +1985,7 @@ impl CraqleNode {
         mode: PreparedCommitMode,
     ) -> Result<PreparedRoCrateCommitOutcome> {
         self.reconcile_pending(&document.graph);
-        let _write = self.lock_graph(&document.graph);
+        let _write = self.lock_graph(&document.graph)?;
         self.authorize_prepared_document(auth, &document, Action::Write)?;
         if !document.structural_findings.is_empty() {
             return Err(CraqleError::RoCrate(RoCrateError::Update(
@@ -2075,7 +2075,7 @@ impl CraqleNode {
         auth: &dyn Authorizer,
         binding: &ShaclBinding,
     ) -> Result<ShaclBindingStatus> {
-        let _commit_guard = self.store.graph_commit_guard(&binding.data_graph);
+        let _commit_guard = self.store.graph_commit_guard(&binding.data_graph)?;
         self.ensure_graph_action(&binding.data_graph, auth, Action::Write)?;
         if binding.policy != ShaclWritePolicy::Disabled {
             self.ensure_graph_action(&binding.data_graph, auth, Action::Read)?;
@@ -2131,7 +2131,7 @@ impl CraqleNode {
                     shape_versions: schema.shape_versions().to_vec(),
                 }
             };
-            let binding_guard = self.store.binding_guard();
+            let binding_guard = self.store.binding_guard()?;
             if self.store.graph_version_digest(&binding.data_graph)? == data_version
                 && self.store.graph_version_digest(&binding.shapes_graph)? == shapes_version
                 && self.shacl.versions_are_current(&status.shape_versions)?
@@ -2158,9 +2158,9 @@ impl CraqleNode {
         data_graph: &GraphId,
         shapes_graph: &GraphId,
     ) -> Result<()> {
-        let _commit_guard = self.store.graph_commit_guard(data_graph);
+        let _commit_guard = self.store.graph_commit_guard(data_graph)?;
         self.ensure_graph_action(data_graph, auth, Action::Write)?;
-        let _binding_guard = self.store.binding_guard();
+        let _binding_guard = self.store.binding_guard()?;
         let mut batch = self.store.new_batch();
         self.store
             .stage_binding_remove(&mut batch, data_graph, shapes_graph)?;
@@ -2190,7 +2190,7 @@ impl CraqleNode {
     ) -> Result<Vec<ShaclBindingStatus>> {
         self.ensure_graph_action(data_graph, auth, Action::Read)?;
         let mut statuses = {
-            let _binding_guard = self.store.binding_read();
+            let _binding_guard = self.store.binding_read()?;
             self.store.shacl_binding_statuses(data_graph)?
         };
         let mut version_checks = 0u64;
@@ -2269,7 +2269,7 @@ impl CraqleNode {
     pub fn repair_pending_shacl_queue(&self) -> Result<PendingReplayStatistics> {
         let started = Instant::now();
         let repair = {
-            let _binding_guard = self.store.binding_guard();
+            let _binding_guard = self.store.binding_guard()?;
             self.store.repair_shacl_queue()?
         };
         self.persist_store()?;
@@ -2557,7 +2557,7 @@ impl CraqleNode {
         request: MutationRequest,
     ) -> Result<MutationReceipt> {
         self.reconcile_pending(&request.graph);
-        let _write = self.lock_graph(&request.graph);
+        let _write = self.lock_graph(&request.graph)?;
         self.ensure_graph_action(&request.graph, auth, Action::Write)?;
         let receipt = self.replication.apply_mutation(request, None)?;
         self.finish_mutation(receipt)
@@ -2572,7 +2572,7 @@ impl CraqleNode {
     ) -> Result<MutationReceipt> {
         let MutationCommit { request, commit } = request;
         self.reconcile_pending(&request.graph);
-        let _write = self.lock_graph(&request.graph);
+        let _write = self.lock_graph(&request.graph)?;
         self.ensure_graph_action(&request.graph, auth, Action::Write)?;
         let receipt = self.replication.apply_mutation(request, Some(commit))?;
         self.finish_mutation(receipt)
@@ -2771,7 +2771,7 @@ impl CraqleNode {
 
     /// Holds the graph write lock, under which reconciliation applies records, from the
     /// authorization after it through the commit.
-    fn lock_graph(&self, graph: &GraphId) -> store::GraphWriteGuard<'_> {
+    fn lock_graph(&self, graph: &GraphId) -> Result<store::GraphWriteGuard> {
         #[cfg(test)]
         if let Some(hook) = self
             .before_graph_lock
@@ -2781,7 +2781,7 @@ impl CraqleNode {
         {
             hook(self);
         }
-        self.store.graph_write_guard(graph)
+        Ok(self.store.graph_write_guard(graph)?)
     }
 
     /// Reconciles the graph's topic when this node published records the store does not cover.
@@ -2973,7 +2973,7 @@ impl CraqleNode {
             None => sync.bind_graph_topic(&self.store, graph, topic_id)?,
         }
         let local_record = sync.is_local_record(topic_id, record);
-        let _write_guard = self.store.graph_write_guard(graph);
+        let _write_guard = self.store.graph_write_guard(graph)?;
         Ok(self
             .apply_record_locked(record, local_record)?
             .then(|| graph.clone()))
@@ -3318,7 +3318,7 @@ impl CraqleNode {
         } = build.request;
         let policy = policy.normalized();
         self.reconcile_pending(&graph);
-        let _write = self.lock_graph(&graph);
+        let _write = self.lock_graph(&graph)?;
         self.ensure_policy_action(&graph, &policy, build.auth, Action::Write)?;
         let settings = self.commit_settings((&graph, &policy), build.durability)?;
         let manager = self
@@ -3409,7 +3409,7 @@ impl CraqleNode {
         } = request;
         let graph = entity.graph;
         self.reconcile_pending(&graph);
-        let _write = self.lock_graph(&graph);
+        let _write = self.lock_graph(&graph)?;
         self.ensure_graph_action(&graph, auth, Action::Write)?;
         let batch = self.manager_with(durability, actor).patch_data_entity(
             &graph,
@@ -3449,7 +3449,7 @@ impl CraqleNode {
         additional_triples: Vec<(NamedNode, Term)>,
     ) -> Result<Batch> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let batch = self.manager().add_data_entity(
             graph,
@@ -3469,7 +3469,7 @@ impl CraqleNode {
         entities: Vec<NewDataEntity>,
     ) -> Result<AppendDataEntitiesReport> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let report = self.manager().append_root_entities(graph, entities)?;
         self.finish_report(graph, report)
@@ -3484,7 +3484,7 @@ impl CraqleNode {
         entities: Vec<NewDataEntity>,
     ) -> Result<AppendDataEntitiesReport> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let report = self
             .manager()
@@ -3522,7 +3522,7 @@ impl CraqleNode {
         } = request;
         let graph = entity.graph;
         self.reconcile_pending(&graph);
-        let _write = self.lock_graph(&graph);
+        let _write = self.lock_graph(&graph)?;
         self.ensure_graph_action(&graph, auth, Action::Write)?;
         let batch = self
             .manager_with(durability, actor)
@@ -3571,7 +3571,7 @@ impl CraqleNode {
         additional_triples: Vec<(NamedNode, Term)>,
     ) -> Result<Batch> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let batch = self.manager().add_contextual_entity(
             graph,
@@ -3660,7 +3660,7 @@ impl CraqleNode {
         jsonld: &str,
     ) -> Result<Batch> {
         self.reconcile_pending(&graph);
-        let _write = self.lock_graph(&graph);
+        let _write = self.lock_graph(&graph)?;
         self.ensure_graph_action(&graph, auth, Action::Write)?;
         let batch = self.manager().import_jsonld(graph.clone(), jsonld)?;
         self.finish_batch(&graph, batch)
@@ -3695,7 +3695,7 @@ impl CraqleNode {
     ) -> Result<Batch> {
         let policy = policy.normalized();
         self.reconcile_pending(&graph);
-        let _write = self.lock_graph(&graph);
+        let _write = self.lock_graph(&graph)?;
         self.ensure_policy_action(&graph, &policy, auth, Action::Write)?;
         let settings = self.commit_settings((&graph, &policy), durability)?;
         let batch = self
@@ -3754,7 +3754,7 @@ impl CraqleNode {
     ) -> Result<Batch> {
         let policy = write.policy.normalized();
         self.reconcile_pending(&write.graph);
-        let _write = self.lock_graph(&write.graph);
+        let _write = self.lock_graph(&write.graph)?;
         self.ensure_policy_action(&write.graph, &policy, auth, Action::Write)?;
         let settings = self.commit_settings((&write.graph, &policy), write.durability)?;
         let batch = self
@@ -3941,7 +3941,7 @@ impl CraqleNode {
         quads: Vec<(CoreEncodedTerm, CoreEncodedTerm, CoreEncodedTerm)>,
     ) -> Result<Batch> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let batch = self.replication.local_insert_quads(graph, quads)?;
         self.finish_batch(graph, batch)
@@ -3955,7 +3955,7 @@ impl CraqleNode {
         changes: Vec<CoreChange>,
     ) -> Result<Batch> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let batch = self.replication.local_apply_changes(graph, changes)?;
         self.finish_batch(graph, batch)
@@ -3988,7 +3988,7 @@ impl CraqleNode {
         new_value: &str,
     ) -> Result<Batch> {
         self.reconcile_pending(graph);
-        let _write = self.lock_graph(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         let batch = self.manager().update_property(
             graph,
@@ -4620,7 +4620,7 @@ impl CraqleNode {
             durability,
         } = write;
         let merged = {
-            let _write_guard = self.store.graph_write_guard(&batch.graph);
+            let _write_guard = self.store.graph_write_guard(&batch.graph)?;
             let settings = match policy.map(GraphPolicy::normalized) {
                 Some(policy) => self.received_settings((&batch.graph, &policy), durability)?,
                 None => replication::CommitSettings {
@@ -4663,7 +4663,7 @@ impl CraqleNode {
     /// Join a replica snapshot without resurrecting covered removals.
     /// Repeated, covered, tombstoned, and invalid input does not alter state.
     pub fn install_graph_snapshot(&self, snapshot: &GraphReplicaSnapshot) -> Result<MergeResult> {
-        let _write_guard = self.store.graph_write_guard(&snapshot.graph);
+        let _write_guard = self.store.graph_write_guard(&snapshot.graph)?;
         let outcome = self.replication.install_with_receipt(snapshot)?;
         drop(_write_guard);
         if outcome.result.applied
@@ -4938,7 +4938,7 @@ impl CraqleNode {
     ) -> Result<bool> {
         // Orders this apply against every other write to the same graph; see
         // `replication::GRAPH_WRITE_LOCKS`.
-        let _write_guard = self.store.graph_write_guard(record.event.graph());
+        let _write_guard = self.store.graph_write_guard(record.event.graph())?;
         self.apply_record_locked(record, false)
     }
 

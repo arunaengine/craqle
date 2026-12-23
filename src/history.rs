@@ -318,7 +318,7 @@ impl CraqleNode {
         if let Some(error) = pass.stalled {
             return Err(error);
         }
-        let write_guard = self.store.graph_write_guard(&request.graph);
+        let write_guard = self.store.graph_write_guard(&request.graph)?;
         // Reconcile may have applied a policy that removes the caller's access.
         let policy = self.history_policy(&request.graph)?;
         auth.authorize(&request.graph, &policy, Action::Read)?;
@@ -548,7 +548,7 @@ impl CraqleNode {
         let mut operations = Vec::with_capacity(entries.len());
         for entry in entries {
             if let Some(record) = entry.record.filter(|_| !entry.rejected) {
-                let _guard = node.store.graph_write_guard(record.event.graph());
+                let _guard = node.store.graph_write_guard(record.event.graph())?;
                 match node.apply_record_locked(&record, sync.is_local_record(topic, &record)) {
                     Err(error) if !error.rejects_record() => return Err(error),
                     Ok(_) | Err(_) => {}

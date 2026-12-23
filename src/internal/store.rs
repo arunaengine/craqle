@@ -58,10 +58,15 @@ use commonstorage::{
 mod index_queue;
 #[path = "reading.rs"]
 mod reading;
+#[path = "turns.rs"]
+mod turns;
 
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
 pub(crate) use reading::{Keyspace, Snapshot};
+use turns::{GraphTurn, GraphTurns};
+#[cfg(feature = "shacl-core")]
+use turns::{RulesTurn, RulesTurns};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -126,6 +131,8 @@ pub enum StoreError {
     },
     #[error("replication cursor changed before repair")]
     CursorCompareFailed,
+    #[error("another change holds the graph for too long; nothing was applied")]
+    GraphBusy,
     #[error("a store with the keyspace prefix `{0}` is open on this database already")]
     AlreadyOpen(String),
 }
@@ -139,6 +146,7 @@ impl StoreError {
             | Self::QueryIndexBusy
             | Self::QueryIndexCapacity
             | Self::AlreadyOpen(_)
+            | Self::GraphBusy
             | Self::ReceiptConflict => CraqleErrorKind::Conflict,
             Self::GraphNotFound(_) | Self::LimitExceeded { .. } => CraqleErrorKind::InvalidInput,
             Self::IndexVerificationFailed(_)
@@ -279,7 +287,6 @@ const SHACL_QUEUE_KEY: &[u8] = b"vshacl-pending-queue";
 const SHACL_QUEUE_VERSION: u8 = 1;
 const TERM_LOCK_SHARDS: usize = 64;
 const COMMIT_LOCK_SHARDS: usize = 64;
-const GRAPH_LOCK_SHARDS: usize = 32;
 const INDEX_EPOCH_SHARDS: usize = 256;
 /// Maximum wait for query-view maintenance ownership before reporting busy.
 const QV_COMMIT_WAIT: Duration = Duration::from_secs(120);
@@ -1519,9 +1526,9 @@ pub struct StoreCore {
     term_locks: Vec<Mutex<()>>,
     /// Guards whole read→write→commit cycles of one graph's CRDT state; see
     /// [`GraphStore::graph_commit_guard`].
-    commit_locks: Vec<Mutex<()>>,
+    commit_turns: Arc<GraphTurns>,
     /// Orders publication and local apply for one graph within this store.
-    write_locks: Vec<Mutex<()>>,
+    write_turns: Arc<GraphTurns>,
     receipt_locks: Vec<Mutex<()>>,
     receipt_next: AtomicU64,
     retention: Mutex<RetentionState>,
@@ -1537,7 +1544,7 @@ pub struct StoreCore {
     qv_commit_wait: Duration,
     follower: Follower,
     #[cfg(feature = "shacl-core")]
-    binding_lock: RwLock<()>,
+    rules_turns: Arc<RulesTurns>,
     /// False only while no binding is stored, so commits skip the binding lookups.
     #[cfg(feature = "shacl-core")]
     rules_present: AtomicBool,
@@ -1642,56 +1649,50 @@ pub struct StoreCore {
 // Mutation parameter structs.
 
 /// Serializes one graph's read-write cycle before term shard locks.
-pub(crate) struct GraphCommitGuard<'a>(#[allow(dead_code)] MutexGuard<'a, ()>);
+pub(crate) struct GraphCommitGuard(#[allow(dead_code)] GraphTurn);
 
-/// Reentrant on its thread, so an entry point can hold the lock across authorization and commit.
-pub(crate) struct GraphWriteGuard<'a> {
-    guard: Option<MutexGuard<'a, ()>>,
-    lock: usize,
+/// Reentrant on its thread, so an entry point can hold the turn across authorization and commit.
+pub(crate) struct GraphWriteGuard {
+    turn: Option<GraphTurn>,
+    place: (usize, TermId),
 }
 
 thread_local! {
-    /// The write lock shards this thread holds, by address.
-    static HELD_WRITE_LOCKS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// The write turns this thread holds, by the address of their store and by graph.
+    static HELD_WRITE_TURNS: RefCell<Vec<(usize, TermId)>> = const { RefCell::new(Vec::new()) };
 }
 
-impl Drop for GraphWriteGuard<'_> {
+impl Drop for GraphWriteGuard {
     fn drop(&mut self) {
-        if let Some(guard) = self.guard.take() {
-            HELD_WRITE_LOCKS.with(|held| held.borrow_mut().retain(|lock| *lock != self.lock));
-            drop(guard);
+        if let Some(turn) = self.turn.take() {
+            HELD_WRITE_TURNS.with(|held| held.borrow_mut().retain(|held| *held != self.place));
+            drop(turn);
         }
     }
 }
 
 pub(crate) struct ReceiptGuard<'a>(#[allow(dead_code)] MutexGuard<'a, ()>);
 
+/// Commits of graphs without rules share the rules. Whoever changes a binding has them alone.
 #[cfg(feature = "shacl-core")]
-pub(crate) struct BindingGuard<'a> {
-    hold: BindingHold<'a>,
+pub(crate) struct BindingGuard {
+    turn: RulesTurn,
     hold_started: Instant,
-    hold_ns: &'a AtomicU64,
-}
-
-/// Commits of graphs without rules share the lock. Whoever changes a binding holds it alone.
-#[cfg(feature = "shacl-core")]
-enum BindingHold<'a> {
-    Shared(#[allow(dead_code)] ReadGuard<'a, ()>),
-    Alone(#[allow(dead_code)] WriteGuard<'a, ()>),
+    core: Arc<StoreCore>,
 }
 
 #[cfg(feature = "shacl-core")]
-impl BindingGuard<'_> {
+impl BindingGuard {
     pub(crate) fn is_shared(&self) -> bool {
-        matches!(self.hold, BindingHold::Shared(_))
+        !self.turn.is_alone()
     }
 }
 
 #[cfg(feature = "shacl-core")]
-impl Drop for BindingGuard<'_> {
+impl Drop for BindingGuard {
     fn drop(&mut self) {
-        self.hold_ns
-            .fetch_add(elapsed_ns(self.hold_started.elapsed()), Ordering::Relaxed);
+        let held = elapsed_ns(self.hold_started.elapsed());
+        self.core.binding_hold_ns.fetch_add(held, Ordering::Relaxed);
     }
 }
 
@@ -3601,40 +3602,34 @@ impl GraphStore {
     // Locking.
 
     /// Serializes the complete read-write-commit cycle for one graph.
-    pub(crate) fn graph_commit_guard(&self, graph: &GraphId) -> GraphCommitGuard<'_> {
+    pub(crate) fn graph_commit_guard(&self, graph: &GraphId) -> Result<GraphCommitGuard> {
         self.graph_id_guard(hash_term(&EncodedTerm::from_named_node(&graph.0)))
     }
 
-    /// Id-keyed twin of [`GraphStore::graph_commit_guard`]. The shard is chosen
-    /// from the graph term id, so both entry points map to the same lock.
-    pub(crate) fn graph_id_guard(&self, graph_id: TermId) -> GraphCommitGuard<'_> {
-        let shard = (graph_id.0 as usize) % self.commit_locks.len();
+    /// Id-keyed twin of [`GraphStore::graph_commit_guard`], which takes the same turn.
+    pub(crate) fn graph_id_guard(&self, graph_id: TermId) -> Result<GraphCommitGuard> {
         #[cfg(feature = "shacl-core")]
         let wait_started = Instant::now();
-        let guard = self.commit_locks[shard]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let turn = self.commit_turns.take([graph_id].into())?;
         #[cfg(feature = "shacl-core")]
         self.graph_lock_wait
             .fetch_add(elapsed_ns(wait_started.elapsed()), Ordering::Relaxed);
-        GraphCommitGuard(guard)
+        Ok(GraphCommitGuard(turn))
     }
 
     /// Order publication and local apply without coupling independent stores.
-    pub(crate) fn graph_write_guard(&self, graph: &GraphId) -> GraphWriteGuard<'_> {
-        let hash = blake3::hash(graph.as_str().as_bytes());
-        let shard = u64::from_be_bytes(hash.as_bytes()[..8].try_into().unwrap()) as usize;
-        let mutex = &self.write_locks[shard % self.write_locks.len()];
-        let lock = std::ptr::from_ref(mutex) as usize;
-        if HELD_WRITE_LOCKS.with(|held| held.borrow().contains(&lock)) {
-            return GraphWriteGuard { guard: None, lock };
+    pub(crate) fn graph_write_guard(&self, graph: &GraphId) -> Result<GraphWriteGuard> {
+        let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let place = (Arc::as_ptr(&self.core).addr(), graph);
+        if HELD_WRITE_TURNS.with(|held| held.borrow().contains(&place)) {
+            return Ok(GraphWriteGuard { turn: None, place });
         }
-        let guard = mutex.lock().unwrap_or_else(PoisonError::into_inner);
-        HELD_WRITE_LOCKS.with(|held| held.borrow_mut().push(lock));
-        GraphWriteGuard {
-            guard: Some(guard),
-            lock,
-        }
+        let turn = self.write_turns.take([graph].into())?;
+        HELD_WRITE_TURNS.with(|held| held.borrow_mut().push(place));
+        Ok(GraphWriteGuard {
+            turn: Some(turn),
+            place,
+        })
     }
 
     /// Hold through receipt staging and source commit for one stable identity.
@@ -3648,46 +3643,42 @@ impl GraphStore {
     }
 
     #[cfg(feature = "shacl-core")]
-    pub(crate) fn binding_guard(&self) -> BindingGuard<'_> {
-        self.hold_bindings(|lock| {
-            BindingHold::Alone(lock.write().unwrap_or_else(PoisonError::into_inner))
-        })
+    pub(crate) fn binding_guard(&self) -> Result<BindingGuard> {
+        self.hold_bindings(RulesTurns::take_alone)
     }
 
     /// Keeps bindings as they are without holding up commits of graphs that have none.
     #[cfg(feature = "shacl-core")]
-    pub(crate) fn binding_read(&self) -> BindingGuard<'_> {
-        self.hold_bindings(|lock| {
-            BindingHold::Shared(lock.read().unwrap_or_else(PoisonError::into_inner))
-        })
+    pub(crate) fn binding_read(&self) -> Result<BindingGuard> {
+        self.hold_bindings(RulesTurns::share)
     }
 
     /// Guard for a commit of `graph`: shared only if no binding names the graph. This is decided
-    /// under the lock, so a binding added at the same time waits for the commit and sees it.
+    /// under the turn, so a binding added at the same time waits for the commit and sees it.
     #[cfg(feature = "shacl-core")]
-    pub(crate) fn rules_guard(&self, graph: &GraphId) -> Result<BindingGuard<'_>> {
-        let shared = self.binding_read();
+    pub(crate) fn rules_guard(&self, graph: &GraphId) -> Result<BindingGuard> {
+        let shared = self.binding_read()?;
         if !self.graph_has_rules(graph)? {
             return Ok(shared);
         }
         drop(shared);
-        Ok(self.binding_guard())
+        self.binding_guard()
     }
 
     #[cfg(feature = "shacl-core")]
-    fn hold_bindings<'a>(
-        &'a self,
-        acquire: impl FnOnce(&'a RwLock<()>) -> BindingHold<'a>,
-    ) -> BindingGuard<'a> {
+    fn hold_bindings(
+        &self,
+        acquire: impl FnOnce(&Arc<RulesTurns>) -> Result<RulesTurn>,
+    ) -> Result<BindingGuard> {
         let wait_started = Instant::now();
-        let hold = acquire(&self.binding_lock);
+        let turn = acquire(&self.rules_turns)?;
         self.binding_wait_ns
             .fetch_add(elapsed_ns(wait_started.elapsed()), Ordering::Relaxed);
-        BindingGuard {
-            hold,
+        Ok(BindingGuard {
+            turn,
             hold_started: Instant::now(),
-            hold_ns: &self.binding_hold_ns,
-        }
+            core: Arc::clone(&self.core),
+        })
     }
 
     /// Whether a binding uses the graph as its data, its shapes or an import of them.
@@ -7922,8 +7913,8 @@ impl GraphStore {
             db,
             persist_mode,
             term_locks: (0..TERM_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
-            commit_locks: (0..COMMIT_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
-            write_locks: (0..GRAPH_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
+            commit_turns: Arc::default(),
+            write_turns: Arc::default(),
             receipt_locks: (0..COMMIT_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
             receipt_next: AtomicU64::new(1),
             retention: Mutex::new(RetentionState::default()),
@@ -7938,7 +7929,7 @@ impl GraphStore {
             qv_commit_wait: QV_COMMIT_WAIT,
             follower: Follower::default(),
             #[cfg(feature = "shacl-core")]
-            binding_lock: RwLock::new(()),
+            rules_turns: Arc::default(),
             #[cfg(feature = "shacl-core")]
             rules_present: AtomicBool::new(true),
             #[cfg(feature = "shacl-core")]
@@ -8499,7 +8490,7 @@ impl GraphStore {
     /// Self-guarding: takes the graph commit guard itself. Must NOT be called
     /// while a commit guard is held (see [`GraphCommitGuard`]).
     pub fn create_graph(&self, graph: &GraphId) -> Result<()> {
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         let mut batch = self.new_batch();
         let graph_id =
             self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
@@ -9076,7 +9067,7 @@ impl GraphStore {
             tombstone,
             receipt,
         } = request;
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         #[cfg(feature = "shacl-core")]
         let _binding_guard = self.rules_guard(graph)?;
         let mut batch = self.new_batch();
@@ -9384,7 +9375,7 @@ impl GraphStore {
     /// Self-guarding: takes the graph commit guard itself. Must NOT be called
     /// while a commit guard is held (see [`GraphCommitGuard`]).
     pub fn set_tagged_policy(&self, graph: &GraphId, tagged: &TaggedGraphPolicy) -> Result<()> {
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         #[cfg(feature = "shacl-core")]
         let _binding_guard = self.rules_guard(graph)?;
         let mut batch = self.new_batch();
@@ -9406,7 +9397,7 @@ impl GraphStore {
         graph: &GraphId,
         update: PolicyReceipt<'_>,
     ) -> Result<MutationReceipt> {
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         #[cfg(feature = "shacl-core")]
         let _binding_guard = self.rules_guard(graph)?;
         let _receipt_guard = self.receipt_guard(&update.receipt.id);
@@ -9484,7 +9475,7 @@ impl GraphStore {
     /// Self-guarding: takes the graph commit guard itself. Must NOT be called
     /// while a commit guard is held (see [`GraphCommitGuard`]).
     pub fn set_topic_id(&self, graph: &GraphId, topic_id: [u8; 32]) -> Result<()> {
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         self.set_topic_guarded(graph, topic_id)
     }
 
@@ -9550,7 +9541,7 @@ impl GraphStore {
         license_digest: Option<[u8; 32]>,
         tag: ContextTag,
     ) -> Result<()> {
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         let mut batch = self.new_batch();
         let state = self.load_graph(graph)?;
         let hints = TaggedRenderHints {
@@ -9733,7 +9724,7 @@ impl GraphStore {
             delete_actor: actor,
             delete_clock: clock,
         };
-        let _commit_guard = self.graph_commit_guard(graph);
+        let _commit_guard = self.graph_commit_guard(graph)?;
         let graph_id = self.encode_term(&EncodedTerm::from_named_node(&graph.0))?;
         let mut batch = self.buffered_batch();
         batch.insert(
@@ -9881,8 +9872,8 @@ impl GraphStore {
 
     /// Persist an exact, digest-addressed graph backup before authoritative repair.
     pub(crate) fn backup_snapshot(&self, graph: &GraphId) -> Result<BackupProof> {
-        let _write = self.graph_write_guard(graph);
-        let _commit = self.graph_commit_guard(graph);
+        let _write = self.graph_write_guard(graph)?;
+        let _commit = self.graph_commit_guard(graph)?;
         let snapshot = self.graph_snapshot_bounded(
             graph,
             SnapshotLimits {
@@ -9916,8 +9907,8 @@ impl GraphStore {
         snapshot: &GraphReplicaSnapshot,
         audit: &RepairAudit,
     ) -> Result<()> {
-        let _write = self.graph_write_guard(&snapshot.graph);
-        let _commit = self.graph_commit_guard(&snapshot.graph);
+        let _write = self.graph_write_guard(&snapshot.graph)?;
+        let _commit = self.graph_commit_guard(&snapshot.graph)?;
         if self.graph_tombstoned(&snapshot.graph)? {
             return Err(StoreError::ReceiptConflict);
         }

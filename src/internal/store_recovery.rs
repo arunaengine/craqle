@@ -121,7 +121,7 @@ fn encode_quad(store: &GraphStore, graph: &GraphId, suffix: &str) -> EncodedQuad
 }
 
 fn try_commit(store: &GraphStore, graph: &GraphId, quad: EncodedQuad) -> Result<Dot> {
-    let _commit = store.graph_commit_guard(graph);
+    let _commit = store.graph_commit_guard(graph)?;
     let actor = ActorId::random();
     let mut batch = store.new_batch();
     let counter = store.next_counter(

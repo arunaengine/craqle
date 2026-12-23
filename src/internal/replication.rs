@@ -576,8 +576,8 @@ impl ReplicationEngine {
             receipt.repairs.diagnostics,
             crate::sync::RepairOutcome::Pending | crate::sync::RepairOutcome::Failed(_)
         ) {
-            let _write = self.store.graph_write_guard(&receipt.graph);
-            let _commit = self.store.graph_commit_guard(&receipt.graph);
+            let _write = self.store.graph_write_guard(&receipt.graph)?;
+            let _commit = self.store.graph_commit_guard(&receipt.graph)?;
             if self.recompute_graph_diagnostics(&receipt.graph).is_ok() {
                 receipt.repairs.diagnostics = crate::sync::RepairOutcome::Complete;
             }
@@ -888,7 +888,7 @@ impl ReplicationEngine {
             if receipt.source != crate::sync::SourceOutcome::Prepared {
                 return Ok(receipt);
             }
-            retry_guard = Some(self.store.graph_write_guard(&request.graph));
+            retry_guard = Some(self.store.graph_write_guard(&request.graph)?);
             if let Some(sync) = &self.sync
                 && let Some(record) = sync
                     .find_mutation(&receipt)
@@ -938,11 +938,11 @@ impl ReplicationEngine {
         &self,
         request: &crate::sync::MutationRequest,
     ) -> Result<crate::sync::MutationReceipt, UpdateError> {
-        let _write_guard = self.store.graph_write_guard(&request.graph);
+        let _write_guard = self.store.graph_write_guard(&request.graph)?;
         if let Some(tombstone) = self.store.graph_tombstone(&request.graph)? {
             return Err(UpdateError::GraphDeleted { tombstone });
         }
-        let _commit_guard = self.store.graph_commit_guard(&request.graph);
+        let _commit_guard = self.store.graph_commit_guard(&request.graph)?;
         self.validate(&request.graph, &request.changes)?;
         #[cfg(feature = "shacl-core")]
         let (_binding_guard, _) =
@@ -998,7 +998,7 @@ impl ReplicationEngine {
         &self,
         request: PolicyMutation<'_>,
     ) -> Result<Option<crate::sync::MutationReceipt>, UpdateError> {
-        let _write = self.store.graph_write_guard(request.graph);
+        let _write = self.store.graph_write_guard(request.graph)?;
         if let Some(tombstone) = self.store.graph_tombstone(request.graph)? {
             return Err(UpdateError::GraphDeleted { tombstone });
         }
@@ -1139,7 +1139,7 @@ impl ReplicationEngine {
         graph: &GraphId,
         publish: bool,
     ) -> Result<Option<crate::sync::MutationReceipt>, UpdateError> {
-        let _write = self.store.graph_write_guard(graph);
+        let _write = self.store.graph_write_guard(graph)?;
         if self.store.graph_tombstoned(graph)? && !self.store.contains_graph(graph)? {
             return Ok(None);
         }
@@ -1424,7 +1424,7 @@ impl ReplicationEngine {
     pub(crate) fn rebuild_graph_diagnostics(&self, graph: &GraphId) -> Result<(), UpdateError> {
         // Guards the recompute→persist cycle so the record cannot be tagged with
         // a clock newer than the state it describes.
-        let _commit_guard = self.store.graph_commit_guard(graph);
+        let _commit_guard = self.store.graph_commit_guard(graph)?;
         self.recompute_graph_diagnostics(graph)
             .map_err(UpdateError::Store)
     }
@@ -1539,7 +1539,7 @@ impl ReplicationEngine {
         enforce_shacl: bool,
     ) -> Result<PreparedShaclWrite<'_>, UpdateError> {
         let (data_version, statuses) = {
-            let _binding_guard = self.store.binding_read();
+            let _binding_guard = self.store.binding_read()?;
             (
                 self.store.graph_version_digest(graph)?,
                 self.store.shacl_binding_statuses(graph)?,
@@ -1615,7 +1615,7 @@ impl ReplicationEngine {
         graph: &GraphId,
         changes: &[MaterializedQuadChange],
         enforce_shacl: bool,
-    ) -> Result<(BindingGuard<'_>, PreparedShaclWrite<'_>), UpdateError> {
+    ) -> Result<(BindingGuard, PreparedShaclWrite<'_>), UpdateError> {
         let shared = self.store.rules_guard(graph)?;
         if shared.is_shared() {
             return Ok((shared, PreparedShaclWrite::default()));
@@ -1623,7 +1623,7 @@ impl ReplicationEngine {
         drop(shared);
         for _ in 0..SHACL_WRITE_RETRIES {
             let prepared = self.prepare_shacl_write(graph, changes, enforce_shacl)?;
-            let binding_guard = self.store.binding_guard();
+            let binding_guard = self.store.binding_guard()?;
             if self.prepared_shacl_current(graph, &prepared)? {
                 return Ok((binding_guard, prepared));
             }
@@ -1735,7 +1735,7 @@ impl ReplicationEngine {
         graph: &GraphId,
     ) -> crate::store::Result<Vec<ShaclEvaluation>> {
         let statuses = {
-            let _binding_guard = self.store.binding_read();
+            let _binding_guard = self.store.binding_read()?;
             self.store.shacl_binding_statuses(graph)?
         };
         let data_version = Some(self.store.graph_version_digest(graph)?);
@@ -1964,7 +1964,7 @@ impl ReplicationEngine {
                 Ok((evaluation, refreshed_versions))
             })
             .collect::<crate::store::Result<Vec<_>>>()?;
-        let _binding_guard = self.store.binding_guard();
+        let _binding_guard = self.store.binding_guard()?;
         let data_version = self.store.graph_version_digest(graph)?;
         let mut current = self.store.shacl_binding_statuses(graph)?;
         let mut batch = self.store.new_batch();
@@ -2144,10 +2144,10 @@ impl ReplicationEngine {
         error: &crate::store::StoreError,
     ) -> crate::PendingReplayFailure {
         self.store.record_settlement_failure();
-        let statuses = {
-            let _binding_guard = self.store.binding_read();
-            self.store.shacl_binding_statuses(graph)
-        };
+        let statuses = self
+            .store
+            .binding_read()
+            .and_then(|_guard| self.store.shacl_binding_statuses(graph));
         let statuses = match statuses {
             Ok(statuses) => statuses
                 .into_iter()
@@ -2342,14 +2342,17 @@ impl ReplicationEngine {
 
         // Serializes the permanent tombstone check with every local write and
         // graph delete, regardless of whether replication is configured.
-        let _write_guard = (!write_locked).then(|| self.store.graph_write_guard(graph));
+        let _write_guard = match write_locked {
+            true => None,
+            false => Some(self.store.graph_write_guard(graph)?),
+        };
         if let Some(tombstone) = self.store.graph_tombstone(graph)? {
             return Err(UpdateError::GraphDeleted { tombstone });
         }
 
         if let Some(sync) = &self.sync {
             // The store-local graph guard serializes validation, publication, and apply.
-            let _commit_guard = self.store.graph_commit_guard(graph);
+            let _commit_guard = self.store.graph_commit_guard(graph)?;
             if let Some(fence) = prepared_fence.as_ref() {
                 self.ensure_data_current(graph, fence)?;
             }
@@ -2525,7 +2528,7 @@ impl ReplicationEngine {
         }
 
         // Guard the complete CRDT read, mutation, commit, and diagnostics cycle.
-        let _commit_guard = self.store.graph_commit_guard(graph);
+        let _commit_guard = self.store.graph_commit_guard(graph)?;
         let mut writes = self.store.new_batch();
         let state = self.store.load_graph(graph)?;
 
@@ -2772,7 +2775,7 @@ impl ReplicationEngine {
         // Keep dedup, clock advancement, and diagnostics under one commit guard.
         #[cfg(feature = "shacl-core")]
         let (merged, binding_work, binding_changes, data_version, pending_graphs) = {
-            let _commit_guard = self.store.graph_commit_guard(graph);
+            let _commit_guard = self.store.graph_commit_guard(graph)?;
             let binding_guard = self.store.rules_guard(graph)?;
             if binding_guard.is_shared() {
                 return self.apply_irokle_guarded(incoming, plan);
@@ -2807,7 +2810,7 @@ impl ReplicationEngine {
         };
         #[cfg(not(feature = "shacl-core"))]
         let merged = {
-            let _commit_guard = self.store.graph_commit_guard(graph);
+            let _commit_guard = self.store.graph_commit_guard(graph)?;
             self.apply_irokle_guarded(incoming, plan)?
         };
         #[cfg(feature = "shacl-core")]
@@ -3091,7 +3094,7 @@ impl ReplicationEngine {
             updated_unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
         };
         let applied = {
-            let _commit_guard = self.store.graph_commit_guard(graph);
+            let _commit_guard = self.store.graph_commit_guard(graph)?;
             self.join_snapshot(snapshot, Some(&source_receipt))?
         };
 
@@ -3204,8 +3207,8 @@ impl ReplicationEngine {
             let authoritative = canonical_snapshot(&request.authoritative);
             report.audit.after_digest = Some(snapshot_digest(&authoritative)?);
             self.store.replace_snapshot(&authoritative, &report.audit)?;
-            let _write = self.store.graph_write_guard(&report.audit.graph);
-            let _commit = self.store.graph_commit_guard(&report.audit.graph);
+            let _write = self.store.graph_write_guard(&report.audit.graph)?;
+            let _commit = self.store.graph_commit_guard(&report.audit.graph)?;
             self.recompute_graph_diagnostics(&report.audit.graph)?;
             return Ok(report);
         }
