@@ -4931,7 +4931,7 @@ impl GraphStore {
                         ))?;
                     if !matches!(
                         decode_index_header(value.as_ref()),
-                        IndexHeaderRead::Valid(_) | IndexHeaderRead::Legacy(_)
+                        IndexHeaderRead::Valid(_)
                     ) {
                         report.problem("meta-header-malformed");
                     }
@@ -5093,31 +5093,40 @@ impl GraphStore {
     ) -> Result<QueryIndexVerification> {
         #[cfg(test)]
         self.index_verification_runs.fetch_add(1, Ordering::Relaxed);
+        let mut report = IndexVerifyBuilder::new(full);
+        let choice = (expected_state, slot, header_override);
+        match self.verify_index_rows((view, full), choice, &mut report) {
+            Err(error) if is_damage(&error) => report.problem("index-block-damaged"),
+            verified => verified?,
+        }
+        Ok(report.finish())
+    }
+
+    fn verify_index_rows(
+        &self,
+        (view, full): (&StoreReadSnapshot, bool),
+        choice: (IndexVerifyState, Option<IndexSlot>, Option<&IndexHeader>),
+        report: &mut IndexVerifyBuilder,
+    ) -> Result<()> {
+        let (expected_state, slot, header_override) = choice;
         let snapshot = view.index_ref();
         let header_read = self.snapshot_index_header(snapshot)?;
         let snapshot_sequence = snapshot.sequence();
         let decoded_header = match &header_read {
-            IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
+            IndexHeaderRead::Valid(header) => Some(header),
             IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
         };
         let header = header_override.or(decoded_header);
         let selected =
             slot.or_else(|| header.and_then(|header| IndexSlot::decode(header.active_slot)));
         let spaces = self.query_spaces(selected.unwrap_or(IndexSlot::Primary));
-        let mut report = IndexVerifyBuilder::new(full);
-        self.verify_source_rows(view, spaces, full, &mut report)?;
-        let gspo_rows =
-            self.verify_qv_rows(view, spaces, IndexKeyOrder::Gspo, full, &mut report)?;
-        let gpos_rows =
-            self.verify_qv_rows(view, spaces, IndexKeyOrder::Gpos, full, &mut report)?;
-        let spog_rows =
-            self.verify_qv_rows(view, spaces, IndexKeyOrder::Spog, full, &mut report)?;
-        let posg_rows =
-            self.verify_qv_rows(view, spaces, IndexKeyOrder::Posg, full, &mut report)?;
-        let ospg_rows =
-            self.verify_qv_rows(view, spaces, IndexKeyOrder::Ospg, full, &mut report)?;
-        let gosp_rows =
-            self.verify_qv_rows(view, spaces, IndexKeyOrder::Gosp, full, &mut report)?;
+        self.verify_source_rows(view, spaces, full, report)?;
+        let gspo_rows = self.verify_qv_rows(view, spaces, IndexKeyOrder::Gspo, full, report)?;
+        let gpos_rows = self.verify_qv_rows(view, spaces, IndexKeyOrder::Gpos, full, report)?;
+        let spog_rows = self.verify_qv_rows(view, spaces, IndexKeyOrder::Spog, full, report)?;
+        let posg_rows = self.verify_qv_rows(view, spaces, IndexKeyOrder::Posg, full, report)?;
+        let ospg_rows = self.verify_qv_rows(view, spaces, IndexKeyOrder::Ospg, full, report)?;
+        let gosp_rows = self.verify_qv_rows(view, spaces, IndexKeyOrder::Gosp, full, report)?;
         report.report.indexed_quads = spog_rows;
         let totals = self.graph_totals(snapshot, spaces)?;
         let (ordered_quads, all_quads) = totals.unwrap_or_default();
@@ -5135,7 +5144,7 @@ impl GraphStore {
             None => match header_read {
                 IndexHeaderRead::Absent => report.problem("meta-header-missing"),
                 IndexHeaderRead::Malformed => report.problem("meta-header-malformed"),
-                IndexHeaderRead::Valid(_) | IndexHeaderRead::Legacy(_) => {
+                IndexHeaderRead::Valid(_) => {
                     unreachable!("decoded header was retained")
                 }
             },
@@ -5174,15 +5183,15 @@ impl GraphStore {
         }
 
         if full {
-            self.verify_gpos_dimension(snapshot, spaces, 1, &mut report)?;
-            self.verify_gpos_dimension(snapshot, spaces, 2, &mut report)?;
-            self.verify_gpos_dimension(snapshot, spaces, 3, &mut report)?;
-            self.verify_posg_dimension(snapshot, spaces, 1, &mut report)?;
-            self.verify_posg_dimension(snapshot, spaces, 2, &mut report)?;
-            self.verify_index_meta(view, spaces, header, &mut report)?;
-            self.verify_id_mappings(snapshot, spaces, header, &mut report)?;
+            self.verify_gpos_dimension(snapshot, spaces, 1, report)?;
+            self.verify_gpos_dimension(snapshot, spaces, 2, report)?;
+            self.verify_gpos_dimension(snapshot, spaces, 3, report)?;
+            self.verify_posg_dimension(snapshot, spaces, 1, report)?;
+            self.verify_posg_dimension(snapshot, spaces, 2, report)?;
+            self.verify_index_meta(view, spaces, header, report)?;
+            self.verify_id_mappings(snapshot, spaces, header, report)?;
         }
-        Ok(report.finish())
+        Ok(())
     }
 
     fn pending_batch_term<'a>(&self, batch: Option<&'a WriteBatch>, id: TermId) -> Option<&'a str> {
@@ -5349,19 +5358,34 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Removes the stored rows of a keyspace page by page, whatever they hold.
     fn clear_query_space(&self, clear: QueryClear<'_>) -> Result<()> {
+        for keyspace in clear.keyspace.plain() {
+            self.clear_rows((&keyspace, &|_| true), clear.stop)?;
+        }
+        Ok(())
+    }
+
+    fn clear_rows(
+        &self,
+        (keyspace, removes): (&Keyspace, &dyn Fn(&[u8]) -> bool),
+        stop: Option<&AtomicBool>,
+    ) -> Result<()> {
         let snapshot = self.snapshot();
         let mut batch = self.buffered_batch();
         let mut pending = 0usize;
-        for guard in snapshot.iter(clear.keyspace) {
-            let (key, _) = guard.into_inner()?;
-            batch.remove(clear.keyspace, key);
+        for guard in snapshot.iter(keyspace) {
+            let key = guard.key()?;
+            if !removes(&key) {
+                continue;
+            }
+            batch.remove(keyspace, key);
             pending += 1;
             if pending == QV_BUILD_ROWS {
                 self.commit_fjall_batch(batch)?;
                 #[cfg(test)]
                 self.run_rebuild_hook(RebuildPhase::CleanupPage);
-                if clear.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+                if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                     return Err(StoreError::Cancelled);
                 }
                 batch = self.buffered_batch();
@@ -5376,39 +5400,21 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Removes the counters of a slot. The first one also holds the rows that steer the index.
     fn clear_query_meta(&self, slot: IndexSlot, stop: Option<&AtomicBool>) -> Result<()> {
-        let spaces = self.query_spaces(slot);
-        let snapshot = self.snapshot();
-        let mut batch = self.buffered_batch();
-        let mut pending = 0usize;
-        for guard in snapshot.iter(spaces.meta) {
-            let (key, _) = guard.into_inner()?;
-            let remove = match slot {
-                IndexSlot::Secondary => true,
-                IndexSlot::Primary => matches!(
-                    decode_counter_key(key.as_ref()),
+        let counts = |key: &[u8]| {
+            slot == IndexSlot::Secondary
+                || matches!(
+                    decode_counter_key(key),
                     CounterKeyRead::Counter(_)
                         | CounterKeyRead::Revision
                         | CounterKeyRead::UnknownTag
                         | CounterKeyRead::InvalidLength
-                ),
-            };
-            if !remove {
-                continue;
-            }
-            batch.remove(spaces.meta, key);
-            pending += 1;
-            if pending == QV_BUILD_ROWS {
-                self.commit_fjall_batch(batch)?;
-                if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
-                    return Err(StoreError::Cancelled);
-                }
-                batch = self.buffered_batch();
-                pending = 0;
-            }
-        }
-        if pending != 0 {
-            self.commit_fjall_batch(batch)?;
+                )
+        };
+        for (place, keyspace) in self.query_spaces(slot).meta.plain().iter().enumerate() {
+            let removes: &dyn Fn(&[u8]) -> bool = if place == 0 { &counts } else { &|_| true };
+            self.clear_rows((keyspace, removes), stop)?;
         }
         Ok(())
     }
@@ -5433,7 +5439,7 @@ impl GraphStore {
     fn rebuild_query_id(
         &self,
         spaces: IndexSpaces<'_>,
-        batch: &mut commonstorage::WriteBatch,
+        batch: &mut RowBatch,
         allocated: &mut HashMap<TermId, QueryTermId>,
         next_query_id: &mut u64,
         term: TermId,
@@ -5691,7 +5697,6 @@ impl GraphStore {
         let snapshot = self.snapshot();
         let active = match self.snapshot_index_header(&snapshot)? {
             IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot),
-            IndexHeaderRead::Legacy(_) => Some(IndexSlot::Primary),
             IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
         };
         if let Some(build) = self.query_build(&snapshot)? {
@@ -5746,7 +5751,6 @@ impl GraphStore {
                 .ok_or(StoreError::IndexVerificationFailed("cleanup-slot-invalid"))?;
             let current = match self.snapshot_index_header(&self.snapshot())? {
                 IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot),
-                IndexHeaderRead::Legacy(_) => Some(IndexSlot::Primary),
                 IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
             };
             if Some(slot) != current {
@@ -5898,10 +5902,8 @@ impl GraphStore {
                 ));
             }
             let active = match self.snapshot_index_header(&snapshot)? {
-                IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => {
-                    IndexSlot::decode(header.active_slot)
-                        .ok_or(StoreError::IndexVerificationFailed("active-slot-invalid"))?
-                }
+                IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot)
+                    .ok_or(StoreError::IndexVerificationFailed("active-slot-invalid"))?,
                 IndexHeaderRead::Absent | IndexHeaderRead::Malformed => IndexSlot::Primary,
             };
             let inactive = active.other();
@@ -5953,7 +5955,7 @@ impl GraphStore {
             }
             let header_read = self.snapshot_index_header(&capture)?;
             let previous = match &header_read {
-                IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => header.clone(),
+                IndexHeaderRead::Valid(header) => header.clone(),
                 IndexHeaderRead::Absent | IndexHeaderRead::Malformed => IndexHeader::empty_ready(),
             };
             if IndexSlot::decode(previous.active_slot) != Some(active) {
@@ -6066,9 +6068,7 @@ impl GraphStore {
                                 && candidate.source_epoch == current.source_epoch
                                 && candidate.source_live_quads == current.source_live_quads
                         }
-                        IndexHeaderRead::Absent
-                        | IndexHeaderRead::Legacy(_)
-                        | IndexHeaderRead::Malformed => false,
+                        IndexHeaderRead::Absent | IndexHeaderRead::Malformed => false,
                     }
                 } else {
                     self.query_header_digest(&final_snapshot)? == build.control_digest
@@ -6319,7 +6319,14 @@ impl GraphStore {
         spaces: IndexSpaces<'_>,
         key: IndexCounterKey,
     ) -> Result<IndexCounterRead> {
-        Ok(match snapshot.get(spaces.meta, key.bytes())? {
+        let value = match snapshot
+            .get(spaces.meta, key.bytes())
+            .map_err(StoreError::from)
+        {
+            Err(error) if is_damage(&error) => return Ok(IndexCounterRead::Malformed),
+            value => value?,
+        };
+        Ok(match value {
             None => IndexCounterRead::Missing,
             Some(value) => match (decode_index_count(value.as_ref()), key) {
                 (Some(value), IndexCounterKey::Graph(_)) => {
@@ -6776,7 +6783,7 @@ impl GraphStore {
         }))
     }
 
-    fn stage_index_plan(&self, batch: &mut commonstorage::WriteBatch, plan: IndexUpdatePlan) {
+    fn stage_index_plan(&self, batch: &mut RowBatch, plan: IndexUpdatePlan) {
         let spaces = self.query_spaces(plan.slot);
         for (term, query) in plan.mappings {
             batch.insert(
@@ -6836,7 +6843,7 @@ impl GraphStore {
 
     fn stage_index_update(
         &self,
-        batch: &mut commonstorage::WriteBatch,
+        batch: &mut RowBatch,
         transitions: Vec<NetQuadTransition>,
     ) -> Result<()> {
         if transitions.is_empty() {
@@ -6845,7 +6852,7 @@ impl GraphStore {
         let snapshot = self.snapshot();
         let build_active = self.query_build(&snapshot)?.is_some();
         match self.snapshot_index_header(&snapshot)? {
-            IndexHeaderRead::Absent | IndexHeaderRead::Legacy(_) => {}
+            IndexHeaderRead::Absent => {}
             IndexHeaderRead::Malformed if !build_active => {
                 self.stage_index_failure(batch, None, "metadata-malformed");
             }
@@ -6915,7 +6922,7 @@ impl GraphStore {
 
     fn stage_query_delta(
         &self,
-        batch: &mut commonstorage::WriteBatch,
+        batch: &mut RowBatch,
         snapshot: &Snapshot,
         transitions: Vec<NetQuadTransition>,
     ) -> Result<()> {
@@ -7006,7 +7013,7 @@ impl GraphStore {
     pub(crate) fn fail_test_indexes(&self) {
         let snapshot = self.snapshot();
         let previous = match self.snapshot_index_header(&snapshot).unwrap() {
-            IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
+            IndexHeaderRead::Valid(header) => Some(header),
             IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
         };
         let mut batch = self.buffered_batch();
@@ -8051,6 +8058,7 @@ impl GraphStore {
         };
         let open = |name: &str, options| space(name, options, Role::Derived);
         let source = |name: &str, options| space(name, options, Role::Source);
+        let rows = |name: &str, options| db.keyspace(&format!("{prefix}{name}"), options);
         let point_read_heavy = KeyspaceOptions::default()
             .access(AccessPattern::PresentKeys)
             .buffer_bytes(READ_MEMTABLE_BYTES);
@@ -8064,21 +8072,32 @@ impl GraphStore {
             .buffer_bytes(WRITE_MEMTABLE_BYTES);
         let small_rows = write_heavy.small_rows(true);
 
+        // Blocks are read by range alone, and each one is written again and again.
+        let blocks = KeyspaceOptions::default().buffer_bytes(WRITE_MEMTABLE_BYTES);
+        let in_blocks =
+            |name: &str, shape| rows(name, blocks).map(|rows| Keyspace::of_blocks(rows, shape));
+        let order = |name: &str| in_blocks(name, Shape::Order);
+        let names = |name: &str| in_blocks(name, Shape::Name);
+        let counters = |slot: &str| -> Result<Keyspace> {
+            let meta = rows(&format!("{slot}_meta"), point_read_heavy)?;
+            let counts = rows(&format!("{slot}_counts"), blocks)?;
+            Ok(Keyspace::with_counters(meta, counts))
+        };
+
         let terms = space("terms", point_read_heavy, Role::Dictionary)?;
-        let rows = |name: &str, options| db.keyspace(&format!("{prefix}{name}"), options);
         let graph_rows = KeyspaceOptions::default().buffer_bytes(WRITE_MEMTABLE_BYTES);
         let spaces = Arc::new(GraphSpaces {
             rows: rows("graph_rows", graph_rows)?,
             state: rows("graphs", point_read_heavy)?,
             heads: rows("log", write_heavy)?,
             quads: rows("quads", small_rows)?,
+            dirty: rows("search_dirty", blocks)?,
             database: db.clone(),
         });
         let quads = Keyspace::of_graphs(spaces.quads.clone(), Part::Quads, &spaces);
         let graphs = Keyspace::of_graphs(spaces.state.clone(), Part::State, &spaces);
         let log = Keyspace::of_graphs(spaces.heads.clone(), Part::Heads, &spaces);
-        let receipts = source("mutation_receipts_v1", point_read_heavy)?;
-        let receipt_order = source("mutation_receipt_order_v1", point_read_heavy)?;
+        let receipts = Keyspace::of_slots(rows("receipts_v2", KeyspaceOptions::default())?);
         let repair_audits = source("repair_audits_v1", point_read_heavy)?;
         let repair_backups = source("repair_backups_v1", write_heavy)?;
         let core = StoreCore {
@@ -8086,25 +8105,25 @@ impl GraphStore {
             _memory_lease: lease,
             #[cfg(feature = "shacl-core")]
             shacl_cache_bytes: budget.shacl,
-            qv2_gspo: open("qv2_gspo", small_rows)?,
-            qv2_gpos: open("qv2_gpos", small_rows)?,
-            qv2_spog: open("qv2_spog", small_rows)?,
-            qv2_posg: open("qv2_posg", small_rows)?,
-            qv2_ospg: open("qv2_ospg", small_rows)?,
-            qv2_gosp: open("qv2_gosp", small_rows)?,
+            qv2_gspo: order("qv2_gspo")?,
+            qv2_gpos: order("qv2_gpos")?,
+            qv2_spog: order("qv2_spog")?,
+            qv2_posg: order("qv2_posg")?,
+            qv2_ospg: order("qv2_ospg")?,
+            qv2_gosp: order("qv2_gosp")?,
             primary_term_map: open(PRIMARY_TERM_MAP, point_read_heavy)?,
-            primary_query_map: open(PRIMARY_QUERY_MAP, point_read_heavy)?,
-            qv2_meta: open("qv2_meta", point_read_heavy)?,
-            qv3_gspo: open("qv3_gspo", small_rows)?,
-            qv3_gpos: open("qv3_gpos", small_rows)?,
-            qv3_spog: open("qv3_spog", small_rows)?,
-            qv3_posg: open("qv3_posg", small_rows)?,
-            qv3_ospg: open("qv3_ospg", small_rows)?,
-            qv3_gosp: open("qv3_gosp", small_rows)?,
+            primary_query_map: names(PRIMARY_QUERY_MAP)?,
+            qv2_meta: counters("qv2")?,
+            qv3_gspo: order("qv3_gspo")?,
+            qv3_gpos: order("qv3_gpos")?,
+            qv3_spog: order("qv3_spog")?,
+            qv3_posg: order("qv3_posg")?,
+            qv3_ospg: order("qv3_ospg")?,
+            qv3_gosp: order("qv3_gosp")?,
             secondary_term_map: open(SECONDARY_TERM_MAP, point_read_heavy)?,
-            secondary_query_map: open(SECONDARY_QUERY_MAP, point_read_heavy)?,
-            qv3_meta: open("qv3_meta", point_read_heavy)?,
-            search_queue: open("search_queue_v1", write_heavy)?,
+            secondary_query_map: names(SECONDARY_QUERY_MAP)?,
+            qv3_meta: counters("qv3")?,
+            search_queue: Keyspace::of_queue(rows("search_queue_v1", blocks)?),
             search_meta: open("search_meta_v1", point_read_heavy)?,
             db,
             spare_rows: spare.keyspace("spare", KeyspaceOptions::default())?,
@@ -8113,13 +8132,13 @@ impl GraphStore {
             next_fence: AtomicU64::new(0),
             persist_mode,
             graph_rows: Keyspace::new(spaces.rows.clone(), Role::Source),
+            search_dirty: Keyspace::new(spaces.dirty.clone(), Role::Source),
             term_locks: (0..TERM_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
             commit_turns: Arc::default(),
             write_turns: Arc::default(),
             receipt_locks: (0..COMMIT_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
             receipt_next: AtomicU64::new(1),
-            retention: Mutex::new(RetentionState::default()),
-            fresh_receipts: Mutex::default(),
+            receipt_names: Mutex::default(),
             #[cfg(test)]
             receipt_lookups: AtomicU64::new(0),
             #[cfg(test)]
@@ -8224,7 +8243,6 @@ impl GraphStore {
             graphs,
             log,
             receipts,
-            receipt_order,
             repair_audits,
             repair_backups,
             lent: None,
@@ -8236,10 +8254,15 @@ impl GraphStore {
             store.graphs.prefix([SHACL_BINDING_PREFIX]).has_row()?,
             Ordering::Release,
         );
+        let had_older = store.retire_old_index()?;
         store.recover_query_build(None)?;
         store.initialize_indexes()?;
+        if had_older {
+            tracing::info!("building the query index of an earlier release again");
+            store.rebuild_query_indexes()?;
+        }
         store.migrate_search_meta()?;
-        store.restore_receipt_next()?;
+        store.restore_receipts(&prefix)?;
         store.restore_dirty_counter()?;
         store.rebuild_search_order()?;
         store.repair_literal_aliases()?;
@@ -8262,7 +8285,8 @@ impl GraphStore {
                     });
                 }
                 if found.minor < DISK_FORMAT_VERSION.minor {
-                    // Its graphs stay as they are. Only older releases must not open it any more.
+                    // Its graphs stay as they are, but older releases must not open it any more.
+                    self.convert_dirty_rows()?;
                     self.write_disk_format()?;
                 }
                 Ok(())
@@ -8270,6 +8294,29 @@ impl GraphStore {
             None if self.authority_spaces_empty()? => self.write_disk_format(),
             None => Err(StoreError::MissingAuthoritativeFormat),
         }
+    }
+
+    /// Moves the search work that an earlier release queued into blocks.
+    fn convert_dirty_rows(&self) -> Result<()> {
+        for stored in self.graphs.plain() {
+            for prefix in [
+                graph_dirty_prefix(),
+                graph_reindex_prefix(),
+                graph_delete_prefix(),
+            ] {
+                let mut rows = stored.prefix(prefix).peekable();
+                while rows.peek().is_some() {
+                    let mut batch = self.buffered_batch();
+                    for row in rows.by_ref().take(QV_BUILD_ROWS) {
+                        let (key, value) = row.into_inner()?;
+                        batch.insert(&self.graphs, key.clone(), value);
+                        batch.remove(&stored, key);
+                    }
+                    self.commit_fjall_batch(batch)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write_disk_format(&self) -> Result<()> {
@@ -8330,16 +8377,7 @@ impl GraphStore {
                 highest = highest.max(rebuild);
             }
         }
-        for guard in self.receipts.iter() {
-            let (key, value) = guard.into_inner()?;
-            if key.len() != 32 {
-                continue;
-            }
-            let receipt: MutationReceipt = postcard::from_bytes(value.as_ref())?;
-            if let Some(token) = receipt.search_token {
-                highest = highest.max(token);
-            }
-        }
+        highest = highest.max(self.receipt_token()?.unwrap_or(0));
         if stored_head != Some(highest) {
             let mut batch = self.buffered_batch();
             batch.insert(&self.search_meta, SEARCH_HEAD_KEY, highest.to_be_bytes());
@@ -8393,52 +8431,6 @@ impl GraphStore {
         }
     }
 
-    /// Restores the admission counter and orders receipts that older versions left untracked.
-    fn restore_receipt_next(&self) -> Result<()> {
-        let mut highest = self
-            .receipt_order
-            .get(RECEIPT_EXPIRED_KEY)?
-            .and_then(|value| decode_index_count(value.as_ref()))
-            .unwrap_or(0);
-        let mut batch = self.buffered_batch();
-        let mut staged = 0usize;
-        let mut live = 0usize;
-        for guard in self.receipts.iter() {
-            let (key, value) = guard.into_inner()?;
-            if key.len() != 32 {
-                continue;
-            }
-            live += 1;
-            let receipt: MutationReceipt = postcard::from_bytes(value.as_ref())?;
-            highest = highest.max(receipt.admission_sequence);
-            let order = receipt_order_key(&receipt);
-            if !self.receipt_order.contains_key(order)? {
-                batch.insert(&self.receipt_order, order, receipt.id.0);
-                staged += 1;
-            }
-            if staged == QV_BUILD_ROWS {
-                self.commit_fjall_batch(std::mem::replace(&mut batch, self.buffered_batch()))?;
-                staged = 0;
-            }
-        }
-        if staged > 0 {
-            self.commit_fjall_batch(batch)?;
-        }
-        self.receipt_next
-            .store(highest.saturating_add(1).max(1), Ordering::SeqCst);
-        let mut batches = 0usize;
-        for guard in self.receipt_order.prefix(BATCH_ORDER_PREFIX) {
-            guard.into_inner()?;
-            batches += 1;
-        }
-        *self.retention_guard() = RetentionState {
-            receipts: live,
-            batches,
-            ..RetentionState::default()
-        };
-        Ok(())
-    }
-
     /// Rebuild the disposable token ordering from durable queue identities.
     fn rebuild_search_order(&self) -> Result<()> {
         let mut migration = match self.search_meta.get(SEARCH_ORDER_KEY)? {
@@ -8454,6 +8446,14 @@ impl GraphStore {
                 found: migration.format,
                 supported: SEARCH_ORDER_FORMAT,
             });
+        }
+        if migration.format < SEARCH_ORDER_FORMAT {
+            self.search_queue.clear()?;
+            migration = SearchOrderMigration {
+                format: SEARCH_ORDER_FORMAT,
+                stage: SearchOrderStage::Delete,
+                after: Vec::new(),
+            };
         }
         while !matches!(migration.stage, SearchOrderStage::Done) {
             let mut batch = self.buffered_batch();
@@ -8581,6 +8581,7 @@ impl GraphStore {
         for keyspace in [
             &self.terms,
             &self.graph_rows,
+            &self.search_dirty,
             &self.quads,
             &self.graphs,
             &self.log,
@@ -8605,7 +8606,6 @@ impl GraphStore {
             &self.search_queue,
             &self.search_meta,
             &self.receipts,
-            &self.receipt_order,
             &self.repair_audits,
             &self.repair_backups,
         ] {
@@ -10889,11 +10889,7 @@ impl GraphStore {
     }
 
     #[cfg(feature = "search")]
-    fn next_search_generation(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        count: usize,
-    ) -> Result<GenerationId> {
+    fn next_search_generation(&self, batch: &mut RowBatch, count: usize) -> Result<GenerationId> {
         let next = self
             .search_meta
             .get(SEARCH_NEXT_KEY)?
@@ -10930,7 +10926,7 @@ impl GraphStore {
     #[cfg(feature = "search")]
     fn stage_manifest(
         &self,
-        batch: &mut commonstorage::WriteBatch,
+        batch: &mut RowBatch,
         (index_id, changes): ([u8; 16], &[ManifestChange<'_>]),
     ) -> Result<()> {
         let stored = self
@@ -11013,11 +11009,7 @@ impl GraphStore {
     }
 
     #[cfg(feature = "search")]
-    fn queue_search_cleanup(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        job: &CleanupJob,
-    ) -> Result<()> {
+    fn queue_search_cleanup(&self, batch: &mut RowBatch, job: &CleanupJob) -> Result<()> {
         batch.insert(
             &self.search_meta,
             search_cleanup_key(job.generation),
