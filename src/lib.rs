@@ -1452,6 +1452,7 @@ pub struct CraqleNode {
     store: Arc<GraphStore>,
     search: Arc<SearchIndex>,
     search_worker: SearchUpdateWorker,
+    index_worker: store::IndexWorker,
     sparql: Arc<SparqlEngine>,
     #[cfg(feature = "shacl-core")]
     shacl: Arc<ShaclCompiler>,
@@ -1756,6 +1757,7 @@ impl CraqleNode {
         options: CraqleOptions,
     ) -> Self {
         let (actor, sync, remote_policy_authorizer) = options.into_parts();
+        let index_worker = store::IndexWorker::start(store.clone());
         let search_worker = SearchUpdateWorker::start(store.clone(), search.clone());
         let sparql = Arc::new(SparqlEngine::new(store.clone(), search.clone()));
         #[cfg(feature = "shacl-core")]
@@ -1794,6 +1796,7 @@ impl CraqleNode {
             store,
             search,
             search_worker,
+            index_worker,
             sparql,
             #[cfg(feature = "shacl-core")]
             shacl,
@@ -4373,6 +4376,7 @@ impl CraqleNode {
 
     /// Wait for maintenance to stop without discarding a still-running worker.
     pub fn shutdown(&mut self, timeout: Duration) -> Result<ShutdownState> {
+        self.index_worker.stop();
         self.search_worker.shutdown_within(timeout)
     }
 

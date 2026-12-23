@@ -214,6 +214,391 @@ impl Follower {
     }
 }
 
+impl GraphStore {
+    /// Stages one queue row per changed graph.
+    pub(super) fn stage_index_queue(&self, batch: &mut WriteBatch) -> QueuedRows {
+        let owed = owed_changes(&batch.publish.quad_mutations, &batch.pending_fts);
+        let mut queued = QueuedRows::default();
+        for (graph, owed) in owed {
+            let number = self.follower.open_row(graph);
+            queued.numbers.push(number);
+            queued.changes += 1 + owed.transitions.len();
+            batch.insert(&self.qv2_meta, queue_key(number, graph), owed.encode());
+        }
+        queued
+    }
+
+    /// Has the rows of a commit settled by the worker. The commit does it itself if there is no
+    /// worker, if the changes are many or if the worker cannot keep up.
+    pub(super) fn follow_commit(&self, queued: &QueuedRows) {
+        let age = self.follower.fall_behind();
+        self.follower.wake();
+        if self.follower.is_attached() && queued.changes < LARGE_CHANGE && age < LAG_LIMIT {
+            return;
+        }
+        if let Err(error) = self.catch_up_index() {
+            tracing::warn!(%error, "query index stays behind until the next pass");
+        }
+    }
+
+    /// The last commit up to which the index is complete, as its rows state it.
+    pub(crate) fn index_position(&self) -> Result<u64> {
+        let newest = self.read_snapshot();
+        if !self.queue_waits(&newest)? {
+            return Ok(newest.sequence());
+        }
+        let row = newest.snapshot.get(&self.qv2_meta, QV_POSITION_KEY)?;
+        Ok(row.map_or(0, |row| decode_position(&row).0))
+    }
+
+    /// Brings the query index and the search queue up to every commit that has ended, and returns
+    /// the database sequence they cover. After an error the owed work stays queued.
+    pub(crate) fn catch_up_index(&self) -> Result<u64> {
+        let target = self.db.sequence()?;
+        let deadline = Instant::now() + self.qv_commit_wait;
+        loop {
+            if let Some(covered) = self.index_covers(target)? {
+                return Ok(covered);
+            }
+            match self.qv_gate.acquire_timeout(WAIT_SLICE) {
+                Some(_owner) => {
+                    if self.index_covers(target)?.is_none() {
+                        self.settle_index_queue()?;
+                    }
+                }
+                None if Instant::now() >= deadline => return Err(StoreError::QueryIndexBusy),
+                None => {}
+            }
+        }
+    }
+
+    /// The covered sequence, if it is not below `target`.
+    fn index_covers(&self, target: u64) -> Result<Option<u64>> {
+        let newest = self.read_snapshot();
+        if !self.queue_waits(&newest)? {
+            self.follower.catch_up(None);
+            return Ok(Some(newest.sequence()));
+        }
+        let covered = self.follower.covered().map(|state| state.source.sequence());
+        Ok(covered.filter(|covered| *covered >= target))
+    }
+
+    /// Source and index rows of the same commits, with every commit that ended before the call.
+    /// If the index does not catch up in time, admission refuses the index of the newest state.
+    pub(crate) fn query_snapshot<E: From<StoreError>>(
+        &self,
+        check: impl Fn() -> std::result::Result<(), E>,
+    ) -> std::result::Result<StoreReadSnapshot, E> {
+        let target = self.db.sequence().map_err(StoreError::from)?;
+        let deadline = Instant::now() + QUERY_WAIT.min(self.qv_commit_wait);
+        loop {
+            let newest = self.read_snapshot();
+            if !self.queue_waits(&newest)? {
+                return Ok(newest);
+            }
+            let covered = self.follower.covered();
+            let covered = covered.filter(|state| state.source.sequence() >= target);
+            if let Some(CoveredState { source, index }) = covered {
+                return Ok(StoreReadSnapshot::covered(source, index));
+            }
+            check()?;
+            let settled = match self.qv_gate.acquire_timeout(WAIT_SLICE) {
+                Some(_owner) => self.settle_index_queue().map(drop),
+                None if Instant::now() >= deadline => Err(StoreError::QueryIndexBusy),
+                None => Ok(()),
+            };
+            if let Err(error) = settled {
+                tracing::warn!(%error, "query reads the source because the index is behind");
+                return Ok(self.read_snapshot());
+            }
+        }
+    }
+
+    /// Whether a query with this view cannot use the index because commits wait for it.
+    pub(super) fn index_behind(&self, view: &StoreReadSnapshot) -> Result<bool> {
+        Ok(view.index.is_none() && self.queue_waits(view)?)
+    }
+
+    /// Whether commits of this snapshot wait for the index.
+    pub(super) fn queue_waits(&self, view: &StoreReadSnapshot) -> Result<bool> {
+        let rows = view
+            .snapshot
+            .range(&self.qv2_meta, rows_from(view.lowest_row));
+        Ok(rows.has_row()?)
+    }
+
+    /// The newest state, which knows whether commits of one graph wait for the index.
+    pub(crate) fn graph_view(&self, graph: TermId) -> StoreReadSnapshot {
+        let queue = self.follower.graph_queue(graph);
+        StoreReadSnapshot {
+            queue: Some(queue),
+            ..self.read_snapshot()
+        }
+    }
+
+    /// Whether commits of the graph of this view, or of any graph, wait for the index.
+    pub(super) fn view_waits(&self, view: &StoreReadSnapshot) -> Result<bool> {
+        let Some(queue) = view.queue else {
+            return self.queue_waits(view);
+        };
+        if queue.waits {
+            return Ok(true);
+        }
+        for row in view
+            .snapshot
+            .range(&self.qv2_meta, rows_from(queue.last + 1))
+        {
+            if queue_graph(&row.key()?) == Some(queue.graph) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// How many queue rows wait for the index. Test-only.
+    #[cfg(test)]
+    pub(crate) fn waiting_rows(&self) -> usize {
+        self.qv2_meta.prefix([QV_DEBT_TAG]).count()
+    }
+
+    /// Settles every queue row of one snapshot and returns that snapshot, which the index covers
+    /// then. The caller owns index maintenance.
+    pub(super) fn settle_index_queue(&self) -> Result<Snapshot> {
+        let started = Instant::now();
+        let view = self.read_snapshot();
+        let source = view.snapshot.clone();
+        let mut pass = IndexPass::default();
+        let mut settled = false;
+        for row in source.range(&self.qv2_meta, rows_from(view.lowest_row)) {
+            let (key, value) = row.into_inner()?;
+            pass.add(key, &value);
+            settled = true;
+            if pass.changes >= self.follower.pass_changes() {
+                self.commit_index_pass(std::mem::take(&mut pass))?;
+            }
+        }
+        if settled {
+            // Only the last commit completes the index up to this state.
+            pass.position = Some(source.sequence());
+            self.commit_index_pass(pass)?;
+        }
+        let newest = self.read_snapshot();
+        let covered = self.queue_waits(&newest)?.then(|| CoveredState {
+            source: source.clone(),
+            index: newest.snapshot,
+        });
+        self.follower.catch_up(covered.is_some().then_some(started));
+        self.follower.cover(covered);
+        Ok(source)
+    }
+
+    /// Writes the index changes and removes their queue rows in the same commit.
+    fn commit_index_pass(&self, pass: IndexPass) -> Result<()> {
+        let mut batch = self.buffered_batch();
+        if pass.unreadable {
+            let previous = match self.snapshot_index_header(&self.db.snapshot())? {
+                IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
+                IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
+            };
+            self.stage_index_failure(&mut batch, previous.as_ref(), "projection-debt-unrepaired");
+        } else {
+            let transitions = pass.transitions.into_values();
+            let transitions = transitions.filter(|change| change.was_live != change.is_live);
+            self.stage_index_update(&mut batch, transitions.collect())?;
+        }
+        let settled = QueuedRows {
+            numbers: pass.keys.iter().filter_map(|key| row_number(key)).collect(),
+            changes: pass.changes,
+        };
+        for key in pass.keys {
+            batch.remove(&self.qv2_meta, key);
+        }
+        if let Some(position) = pass.position {
+            let last = self.follower.rows().last;
+            batch.insert(
+                &self.qv2_meta,
+                QV_POSITION_KEY,
+                [position, last].map(u64::to_be_bytes).concat(),
+            );
+        }
+        // Tokens rise in the order of commits only while the lock spans this one.
+        let queue = (!pass.search.is_empty()).then(|| self.fts_queue_guard());
+        let token = self.stage_search_work(&mut batch, &pass.search)?;
+        #[cfg(test)]
+        if self.follower.takes_failure() {
+            return Err(StoreError::Database(
+                std::io::Error::other("injected index commit failure").into(),
+            ));
+        }
+        batch.commit()?;
+        self.follower.close_rows(&settled);
+        if let Some(token) = token {
+            self.dirty_committed.fetch_max(token, Ordering::SeqCst);
+        }
+        drop(queue);
+        // Caches change with the commit itself; this repairs them if it never told so.
+        self.indexes_write().change_graphs(&pass.graphs);
+        Ok(())
+    }
+
+    /// Queues the search work of a pass under fresh tokens and returns the highest of them.
+    fn stage_search_work(
+        &self,
+        batch: &mut commonstorage::WriteBatch,
+        search: &BTreeMap<TermId, SearchWork>,
+    ) -> Result<Option<u64>> {
+        let mut highest = None;
+        for (graph, work) in search {
+            if work.deleted {
+                self.stage_delete_queue(batch, *graph)?;
+            }
+            let deleted = work.deleted.then_some(FtsQueueKey::Delete(*graph));
+            let reindex = work.reindex.then_some(FtsQueueKey::Reindex(*graph));
+            let subjects = work.subjects.iter().map(|subject| FtsQueueKey::Subject {
+                graph: *graph,
+                subject: *subject,
+            });
+            // A reindex reads the whole graph, so its token comes last and covers the subjects.
+            for key in deleted.into_iter().chain(subjects).chain(reindex) {
+                // The deletion takes the older entries of the graph along.
+                let token = match work.deleted && !matches!(key, FtsQueueKey::Delete(_)) {
+                    true => self.stage_fts_tokens(batch, (key, None))?,
+                    false => self.stage_fts_entry(batch, key)?,
+                };
+                highest = highest.max(Some(token));
+            }
+        }
+        if let Some(highest) = highest {
+            batch.insert(
+                &self.search_meta,
+                super::SEARCH_HEAD_KEY,
+                highest.to_be_bytes(),
+            );
+        }
+        Ok(highest)
+    }
+
+    /// Takes over the queue rows that an earlier process left.
+    pub(super) fn restore_index_queue(&self) -> Result<()> {
+        if let Some(row) = self.qv2_meta.get(QV_POSITION_KEY)? {
+            // Settled rows below this number may still slow down a scan.
+            self.follower.rows().last = decode_position(&row).1;
+        }
+        for row in self.qv2_meta.prefix([QV_DEBT_TAG]) {
+            let key = row.key()?;
+            // An earlier version named no graph, and its rows settle for all graphs at once.
+            let graph = queue_graph(&key).unwrap_or(TermId(0));
+            if let Some(number) = row_number(&key) {
+                let mut rows = self.follower.rows();
+                rows.last = rows.last.max(number);
+                rows.graphs.insert(number, graph);
+            }
+        }
+        Ok(())
+    }
+
+    /// Make one index commit fail after `commits` more succeeded. Test-only.
+    #[cfg(test)]
+    pub(crate) fn arm_index_failure(&self, commits: usize) {
+        self.follower.failure_after.store(commits, Ordering::SeqCst);
+    }
+
+    /// Keep the worker idle while `paused`, so that queue rows pile up. Test-only.
+    #[cfg(test)]
+    pub(crate) fn pause_index_worker(&self, paused: bool) {
+        self.follower.paused.store(paused, Ordering::SeqCst);
+    }
+}
+
+/// A thread that settles the queue soon after each commit.
+pub(crate) struct IndexWorker {
+    store: Arc<GraphStore>,
+    stopping: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IndexWorker {
+    pub(crate) fn start(store: Arc<GraphStore>) -> Self {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker = Attached::new(store.clone(), stopping.clone());
+        let handle = std::thread::Builder::new()
+            .name("craqle-index".to_owned())
+            .spawn(move || worker.run())
+            .map_err(|error| tracing::warn!(%error, "commits settle the query index themselves"))
+            .ok();
+        Self {
+            store,
+            stopping,
+            handle,
+        }
+    }
+
+    /// Ends the thread after its current pass. Later commits settle the queue themselves.
+    pub(crate) fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.store.follower.wake();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for IndexWorker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Tells commits that a worker runs, until it ends for whatever reason.
+struct Attached {
+    store: Arc<GraphStore>,
+    stopping: Arc<AtomicBool>,
+}
+
+impl Attached {
+    fn new(store: Arc<GraphStore>, stopping: Arc<AtomicBool>) -> Self {
+        store.follower.attached.store(true, Ordering::Release);
+        Self { store, stopping }
+    }
+
+    fn run(self) {
+        while !self.stopping.load(Ordering::Acquire) {
+            #[cfg(test)]
+            if self.store.follower.paused.load(Ordering::SeqCst) {
+                self.store.follower.wait_woken();
+                continue;
+            }
+            match self.settle() {
+                Ok(true) => {}
+                Ok(false) => self.store.follower.wait_woken(),
+                Err(error) => {
+                    tracing::warn!(%error, "query index stays behind until the next pass");
+                    self.store.follower.wait_woken();
+                }
+            }
+        }
+    }
+
+    /// Settles what waits now and tells whether anything did.
+    fn settle(&self) -> Result<bool> {
+        if !self.store.queue_waits(&self.store.read_snapshot())? {
+            // The commit that woke this thread may have been settled before it noted its age.
+            self.store.follower.catch_up(None);
+            return Ok(false);
+        }
+        if let Some(_owner) = self.store.qv_gate.acquire_timeout(IDLE_POLL) {
+            self.store.settle_index_queue()?;
+        }
+        Ok(true)
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        self.store.follower.attached.store(false, Ordering::Release);
+    }
+}
+
 /// What one commit owes for one graph.
 #[derive(Default)]
 struct OwedChange {
