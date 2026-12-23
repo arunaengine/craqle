@@ -5,8 +5,9 @@
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
-use commonstorage::{ByteView, Database, Error, Readable, Result, prefix_end};
+use commonstorage::{ByteView, Database, Error, ErrorKind, Readable, Result, prefix_end};
 
+use super::blocks::{BlockRows, Shape, find};
 use super::changes::Lent;
 use super::graph_rows::{Bounds, GraphKey, GraphRow, GraphSpaces, Pair, Part, RowCache, RowScan};
 
@@ -25,9 +26,23 @@ pub(super) enum Role {
 pub struct Keyspace {
     rows: commonstorage::Keyspace,
     role: Role,
-    /// Set if it holds a part of each graph, which lies elsewhere for a small one.
-    graphs: Option<(Part, Arc<GraphSpaces>)>,
+    layout: Layout,
     lent: Option<Arc<Lent>>,
+}
+
+/// How the rows of a keyspace are stored.
+#[derive(Clone)]
+enum Layout {
+    Plain,
+    /// It holds a part of each graph, which lies elsewhere for a small one.
+    Graphs(Part, Arc<GraphSpaces>),
+    Blocks(Shape),
+    /// Its counters lie in blocks elsewhere.
+    Counters(commonstorage::Keyspace),
+    /// Each row takes the place of an earlier one, and never of a later one.
+    Slots,
+    /// The search work in the order of its tokens, in blocks.
+    Queue,
 }
 
 /// The state of all keyspaces that a reader keeps.
@@ -37,6 +52,9 @@ pub(crate) enum Snapshot {
     /// What a change sees, with the rows that it staged before.
     Within(Arc<Lent>),
 }
+
+/// The last commit. Rows of two reads may belong to different commits.
+struct Newest;
 
 /// A snapshot of the database with the rows of graphs that were read from it last.
 pub(crate) struct Committed {
@@ -64,17 +82,18 @@ pub(crate) struct Rows(Source);
 enum Source {
     Stored(commonstorage::Rows),
     Graph(Box<RowScan>),
+    Small(Box<SmallScan>),
+    Blocks(Box<BlockRows>),
+    Queue(Box<BlockRows<6>>),
     Merged(Box<Merged>),
     Failed(Option<Error>),
 }
 
-/// The rows of large and small graphs in the order of their keys.
+/// Rows of several sources in the order of their keys.
 struct Merged {
-    stored: commonstorage::Rows,
-    small: Vec<SmallScan>,
-    /// The next row of `stored` and of each of `small`.
+    sources: Vec<Rows>,
+    /// The next row of each source.
     heads: Vec<Option<Pair>>,
-    started: bool,
 }
 
 /// One kind of key of all small graphs in a range.
@@ -96,8 +115,84 @@ impl Keyspace {
         Self {
             rows,
             role,
-            graphs: None,
+            layout: Layout::Plain,
             lent: None,
+        }
+    }
+
+    /// A keyspace of the query index whose rows all have one shape.
+    pub(super) fn of_blocks(rows: commonstorage::Keyspace, shape: Shape) -> Self {
+        Self {
+            layout: Layout::Blocks(shape),
+            ..Self::new(rows, Role::Derived)
+        }
+    }
+
+    /// A keyspace of the query index whose counters lie in the blocks of `counts`.
+    pub(super) fn with_counters(
+        rows: commonstorage::Keyspace,
+        counts: commonstorage::Keyspace,
+    ) -> Self {
+        Self {
+            layout: Layout::Counters(counts),
+            ..Self::new(rows, Role::Derived)
+        }
+    }
+
+    /// The keyspace of the receipts.
+    pub(super) fn of_slots(rows: commonstorage::Keyspace) -> Self {
+        Self {
+            layout: Layout::Slots,
+            ..Self::new(rows, Role::Source)
+        }
+    }
+
+    /// The keyspace of the search work in its order.
+    pub(super) fn of_queue(rows: commonstorage::Keyspace) -> Self {
+        Self {
+            layout: Layout::Queue,
+            ..Self::new(rows, Role::Derived)
+        }
+    }
+
+    pub(super) fn is_queue(&self) -> bool {
+        matches!(self.layout, Layout::Queue)
+    }
+
+    pub(super) fn has_slots(&self) -> bool {
+        matches!(self.layout, Layout::Slots)
+    }
+
+    /// The stored rows themselves, whatever they mean, in all keyspaces that belong to this one.
+    pub(super) fn plain(&self) -> Vec<Self> {
+        let counts = match &self.layout {
+            Layout::Counters(counts) => Some(counts),
+            _ => None,
+        };
+        let rows = [&self.rows].into_iter().chain(counts);
+        rows.map(|rows| Self::new(rows.clone(), self.role))
+            .collect()
+    }
+
+    /// Whether the store writes the row itself and not a larger one that holds it.
+    pub(super) fn writes_plain(&self, key: &[u8]) -> bool {
+        let is_part = self.graph_of(key).is_some() || self.blocks_of(key).is_some();
+        !is_part && !self.has_slots() && !self.is_queue()
+    }
+
+    /// The keyspace and shape of the block that holds a row with this key.
+    pub(super) fn blocks_of(&self, key: &[u8]) -> Option<(&commonstorage::Keyspace, Shape)> {
+        match &self.layout {
+            Layout::Blocks(shape) => Some((&self.rows, *shape)),
+            Layout::Counters(counts) => {
+                let shape = Shape::Counter;
+                shape.key::<4>(key).map(|_| (counts, shape))
+            }
+            Layout::Graphs(Part::State, spaces) => {
+                let shape = Shape::Dirty;
+                shape.key::<4>(key).map(|_| (&spaces.dirty, shape))
+            }
+            _ => None,
         }
     }
 
@@ -108,26 +203,35 @@ impl Keyspace {
         spaces: &Arc<GraphSpaces>,
     ) -> Self {
         Self {
-            graphs: Some((part, Arc::clone(spaces))),
+            layout: Layout::Graphs(part, Arc::clone(spaces)),
             ..Self::new(rows, Role::Source)
         }
     }
 
     /// The graph whose one row may hold `key`.
     pub(super) fn graph_of(&self, key: &[u8]) -> Option<(GraphKey, &Arc<GraphSpaces>)> {
-        let (part, spaces) = self.graphs.as_ref()?;
+        let Layout::Graphs(part, spaces) = &self.layout else {
+            return None;
+        };
         Some((part.split(key)?.0, spaces))
     }
 
     pub(super) fn part(&self) -> Option<Part> {
-        self.graphs.as_ref().map(|(part, _)| *part)
+        match &self.layout {
+            Layout::Graphs(part, _) => Some(*part),
+            _ => None,
+        }
+    }
+
+    fn is_plain(&self) -> bool {
+        matches!(self.layout, Layout::Plain | Layout::Slots)
     }
 
     /// Reads a row of the last commit. The form of a graph may change between two reads, so a
     /// row that seems to be missing is looked for again in one state.
     fn newest(&self, key: &[u8]) -> Result<Option<ByteView>> {
         let Some((graph, spaces)) = self.graph_of(key) else {
-            return self.rows.get(key);
+            return self.read(&Newest, key);
         };
         if spaces.rows.get(graph)?.is_none()
             && let Some(value) = self.rows.get(key)?
@@ -138,11 +242,25 @@ impl Keyspace {
     }
 
     pub(super) fn read(&self, state: &impl State, key: &[u8]) -> Result<Option<ByteView>> {
-        if let Some((part, spaces)) = &self.graphs
+        let find_in = |space, shape: Shape| {
+            let Some(key) = shape.key::<4>(key) else {
+                return Ok(None);
+            };
+            let range = shape.stored_from(&key);
+            find((state.stored_range(space, as_slices(&range)), shape), &key)
+        };
+        if let Some((space, shape)) = self.blocks_of(key) {
+            return find_in(space, shape);
+        }
+        if let Layout::Graphs(part, spaces) = &self.layout
             && let Some((graph, rest)) = part.split(key)
             && let Some(row) = state.graph_row(spaces, graph)?
         {
             return row.get(*part, rest);
+        }
+        if self.is_queue() {
+            let mut rows = self.read_range(state, (Bound::Included(key), Bound::Included(key)));
+            return rows.next().map(Row::value).transpose();
         }
         state.stored(&self.rows, key)
     }
@@ -152,8 +270,32 @@ impl Keyspace {
         state: &impl State,
         range: (Bound<&[u8]>, Bound<&[u8]>),
     ) -> Rows {
-        let Some((part, spaces)) = &self.graphs else {
-            return Rows(Source::Stored(state.stored_range(&self.rows, range)));
+        let blocks = |space, shape: Shape| {
+            let keys = shape.range(range);
+            let stored = state.stored_range(space, as_slices(&keys.stored(shape)));
+            Rows(Source::Blocks(Box::new(BlockRows::new(
+                stored, shape, keys,
+            ))))
+        };
+        let (part, spaces) = match &self.layout {
+            Layout::Graphs(part, spaces) => (part, spaces),
+            Layout::Plain | Layout::Slots => {
+                return Rows(Source::Stored(state.stored_range(&self.rows, range)));
+            }
+            Layout::Queue => {
+                let keys = Shape::Queue.range(range);
+                let stored = state.stored_range(&self.rows, as_slices(&keys.stored(Shape::Queue)));
+                let rows = BlockRows::new(stored, Shape::Queue, keys);
+                return Rows(Source::Queue(Box::new(rows)));
+            }
+            Layout::Blocks(shape) => return blocks(&self.rows, *shape),
+            Layout::Counters(counts) => {
+                let stored = Rows(Source::Stored(state.stored_range(&self.rows, range)));
+                return match Shape::Counter.covers(range) {
+                    Some(false) => stored,
+                    _ => Rows::merged(vec![stored, blocks(counts, Shape::Counter)]),
+                };
+            }
         };
         let bounds = Bounds::of(range);
         if let Some(graph) = part.single(range) {
@@ -168,24 +310,20 @@ impl Keyspace {
         }
         let small = part.kinds().iter().filter_map(|kind| {
             let graphs = bounds.graphs(*kind)?;
-            Some(SmallScan {
+            Some(Rows(Source::Small(Box::new(SmallScan {
                 graphs: state.stored_range(&spaces.rows, graphs.borrow()),
                 part: (*part, *kind),
                 bounds: bounds.clone(),
                 open: None,
-            })
+            }))))
         });
-        let small: Vec<_> = small.collect();
-        let stored = state.stored_range(&self.rows, range);
-        if small.is_empty() {
-            return Rows(Source::Stored(stored));
-        }
-        Rows(Source::Merged(Box::new(Merged {
-            stored,
-            small,
-            heads: Vec::new(),
-            started: false,
-        })))
+        let dirty = match (part, Shape::Dirty.covers(range)) {
+            (Part::State, Some(true)) => return blocks(&spaces.dirty, Shape::Dirty),
+            (Part::State, None) => Some(blocks(&spaces.dirty, Shape::Dirty)),
+            _ => None,
+        };
+        let stored = Rows(Source::Stored(state.stored_range(&self.rows, range)));
+        Rows::merged([stored].into_iter().chain(small).chain(dirty).collect())
     }
 
     /// The same rows as the change of `lent` sees them.
@@ -215,7 +353,7 @@ impl Keyspace {
     #[inline]
     pub(crate) fn contains_key<K: AsRef<[u8]>>(&self, key: K) -> Result<bool> {
         match &self.lent {
-            None if self.graphs.is_none() => self.rows.contains_key(key),
+            None if self.is_plain() => self.rows.contains_key(key),
             None => Ok(self.newest(key.as_ref())?.is_some()),
             Some(lent) => Ok(lent.get(self, key.as_ref())?.is_some()),
         }
@@ -223,12 +361,12 @@ impl Keyspace {
 
     pub(crate) fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Rows {
         let range = as_slices(&range);
-        match (&self.lent, &self.graphs) {
+        match (&self.lent, &self.layout) {
             (Some(lent), _) => self.read_range(&**lent, range),
-            (None, None) => Rows(Source::Stored(self.rows.range::<&[u8], _>(range))),
-            (None, Some((_, spaces))) => {
+            (None, Layout::Graphs(_, spaces)) => {
                 self.read_range(&Committed::newest(&spaces.database), range)
             }
+            (None, _) => self.read_range(&Newest, range),
         }
     }
 
@@ -266,6 +404,25 @@ impl Committed {
             snapshot: database.snapshot(),
             rows: RowCache::default(),
         }
+    }
+}
+
+impl State for Newest {
+    #[inline]
+    fn stored(&self, space: &commonstorage::Keyspace, key: &[u8]) -> Result<Option<ByteView>> {
+        space.get(key)
+    }
+
+    fn stored_range(
+        &self,
+        space: &commonstorage::Keyspace,
+        range: (Bound<&[u8]>, Bound<&[u8]>),
+    ) -> commonstorage::Rows {
+        space.range::<&[u8], _>(range)
+    }
+
+    fn graph_row(&self, spaces: &GraphSpaces, graph: GraphKey) -> Result<Option<GraphRow>> {
+        spaces.rows.get(graph)?.map(GraphRow::open).transpose()
     }
 }
 
@@ -331,7 +488,7 @@ impl Snapshot {
             (Some((graph, spaces)), Self::Committed(state)) => state.graph_row(spaces, graph)?,
             (Some((graph, spaces)), Self::Within(lent)) => lent.graph_row(spaces, graph)?,
         };
-        if row.is_some() {
+        if row.is_some() || matches!(space.layout, Layout::Blocks(_) | Layout::Counters(_)) {
             return keys.iter().map(|key| self.get(space, key)).collect();
         }
         match self {
@@ -343,9 +500,7 @@ impl Snapshot {
     #[inline]
     pub(crate) fn contains_key<K: AsRef<[u8]>>(&self, space: &Keyspace, key: K) -> Result<bool> {
         match self {
-            Self::Committed(state) if space.graphs.is_none() => {
-                state.snapshot.contains_key(space, key)
-            }
+            Self::Committed(state) if space.is_plain() => state.snapshot.contains_key(space, key),
             Self::Committed(state) => Ok(space.read(&**state, key.as_ref())?.is_some()),
             Self::Within(lent) => Ok(lent.get(space, key.as_ref())?.is_some()),
         }
@@ -391,6 +546,32 @@ impl Rows {
     pub(crate) fn has_row(mut self) -> Result<bool> {
         Ok(self.next().map(Row::key).transpose()?.is_some())
     }
+
+    /// The next key of an order of the query index, whose rows have no values.
+    #[inline]
+    pub(crate) fn next_order(&mut self) -> Option<Result<[u8; 32]>> {
+        if let Source::Blocks(rows) = &mut self.0 {
+            let entry = rows.next_entry().transpose()?;
+            return Some(entry.map(|(key, _)| key.order_bytes()));
+        }
+        let key = self.next()?.key().and_then(|key| {
+            let key = <[u8; 32]>::try_from(key.as_ref());
+            key.map_err(|_| Error::new(ErrorKind::Damaged, "a key of the index has a wrong size"))
+        });
+        Some(key)
+    }
+
+    fn merged(mut sources: Vec<Self>) -> Self {
+        if sources.len() == 1 {
+            return sources.remove(0);
+        }
+        let heads = Vec::new();
+        Self(Source::Merged(Box::new(Merged { sources, heads })))
+    }
+
+    fn next_pair(&mut self) -> Result<Option<Pair>> {
+        self.next().map(Row::into_inner).transpose()
+    }
 }
 
 impl Iterator for Rows {
@@ -401,6 +582,9 @@ impl Iterator for Rows {
         match &mut self.0 {
             Source::Stored(rows) => rows.next().map(Row::Stored),
             Source::Graph(rows) => rows.next().map(Row::Made),
+            Source::Small(rows) => rows.next_pair().transpose().map(Row::Made),
+            Source::Blocks(rows) => rows.next_pair().transpose().map(Row::Made),
+            Source::Queue(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Merged(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Failed(error) => error.take().map(|error| Row::Made(Err(error))),
         }
@@ -409,12 +593,9 @@ impl Iterator for Rows {
 
 impl Merged {
     fn next_pair(&mut self) -> Result<Option<Pair>> {
-        if !self.started {
-            self.started = true;
-            self.heads = vec![None; self.small.len() + 1];
-            for source in 0..self.heads.len() {
-                self.advance(source)?;
-            }
+        if self.heads.is_empty() {
+            let first = self.sources.iter_mut().map(Rows::next_pair);
+            self.heads = first.collect::<Result<_>>()?;
         }
         let first = (self.heads.iter().enumerate())
             .filter_map(|(source, head)| Some((source, &head.as_ref()?.0)))
@@ -423,17 +604,8 @@ impl Merged {
         let Some(source) = first else {
             return Ok(None);
         };
-        let pair = self.heads[source].take();
-        self.advance(source)?;
-        Ok(pair)
-    }
-
-    fn advance(&mut self, source: usize) -> Result<()> {
-        self.heads[source] = match source.checked_sub(1) {
-            None => self.stored.next().map(|row| row.into_inner()).transpose()?,
-            Some(small) => self.small[small].next_pair()?,
-        };
-        Ok(())
+        let next = self.sources[source].next_pair()?;
+        Ok(std::mem::replace(&mut self.heads[source], next))
     }
 }
 
@@ -447,12 +619,8 @@ impl SmallScan {
                 return Ok(None);
             };
             let (graph, row) = row.into_inner()?;
-            let graph = GraphKey::try_from(graph.as_ref()).map_err(|_| {
-                Error::new(
-                    commonstorage::ErrorKind::Damaged,
-                    "a graph row has no graph",
-                )
-            })?;
+            let graph = GraphKey::try_from(graph.as_ref())
+                .map_err(|_| Error::new(ErrorKind::Damaged, "a graph row has no graph"))?;
             let row = (graph, GraphRow::open(row)?);
             self.open = Some(RowScan::new(row, self.part, self.bounds.clone()));
         }
