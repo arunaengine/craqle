@@ -12,7 +12,7 @@ use tempfile::tempdir;
 
 use super::tests::{
     RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_needle,
-    write_raw,
+    write_raw, write_text,
 };
 use super::*;
 use crate::core::{GraphId, GraphPolicy};
@@ -510,6 +510,110 @@ fn settled(dir: &Path) -> (GraphStore, SearchIndex) {
     index.complete_coverage(&store, target).unwrap();
     assert!(store.search_coverage().unwrap().unwrap().rebuild.is_none());
     (store, index)
+}
+
+/// Writes documents of different sizes into the settled graph, each as a subject of its own.
+fn write_needles(store: &GraphStore, numbers: std::ops::Range<u64>) {
+    for number in numbers {
+        let text = format!(
+            "fullneedle{number} {}",
+            "word ".repeat(30 + number as usize * 7 % 30)
+        );
+        write_text(store, &GraphId::new(RAW_GRAPH), (number, &text));
+    }
+}
+
+fn whole_queue(store: &GraphStore) -> DrainRequest {
+    DrainRequest {
+        bound: QueueBound {
+            chunk: 500,
+            max_token: Some(store.current_dirty_token()),
+        },
+        control: DrainControl::default(),
+    }
+}
+
+fn found(index: &mut SearchIndex, query: &str) -> usize {
+    let budget = std::mem::replace(&mut index.prepared_bytes, usize::MAX);
+    let hits = index.search(query, 1_000).unwrap();
+    index.prepared_bytes = budget;
+    hits.len()
+}
+
+/// Documents that one budget has no room for are indexed by later passes, however many wait.
+#[test]
+fn full_passes_continue() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    write_needles(&store, 0..200);
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "fullneedle"), 200);
+}
+
+/// The oldest documents come first, also while more arrive than a pass can take.
+#[test]
+fn oldest_documents_first() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    for round in 0..12 {
+        write_needles(&store, round * 20..(round + 1) * 20);
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+    }
+    index.prepared_bytes = usize::MAX;
+    let hits = index.search("fullneedle", 1_000).unwrap();
+    let hits: HashSet<_> = hits.into_iter().map(|hit| hit.subject_iri).collect();
+    let first = (0..60).map(|number| format!("urn:test:rebuild-writes#s{number}"));
+    assert!(hits.is_superset(&first.collect()), "{} found", hits.len());
+}
+
+/// A document that is too large on its own is noted once, and those behind it are indexed.
+#[test]
+fn large_document_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    write_needles(&store, 0..5);
+    let graph = GraphId::new(RAW_GRAPH);
+    let large = format!("largeneedle {}", "word ".repeat(1_000));
+    for number in 60..70 {
+        write_text(&store, &graph, (number, &large));
+    }
+    write_needles(&store, 5..60);
+    let mut failures = Vec::new();
+    for _ in 0..12 {
+        let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+        failures.extend(progress.failures);
+    }
+    assert!(failures.iter().all(|failure| failure.attempts == 1));
+    assert_eq!(failures[0].code, "item-too-large");
+    assert_eq!(found(&mut index, "fullneedle"), 60);
+    // With room for them, their next change brings them in.
+    index.prepared_bytes = 256 * 1_024;
+    for number in 60..70 {
+        write_text(&store, &graph, (number, &large));
+    }
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "largeneedle"), 10);
+}
+
+/// Graphs that are indexed as a whole wait for each other when they need too much together.
+#[test]
+fn staged_graphs_wait() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    for number in 0..100 {
+        let graph = GraphId::new(&format!("urn:test:staged:{number}"));
+        store.create_graph(&graph).unwrap();
+        write_needle(&store, &graph, number);
+        let diagnostics = crate::GraphDiagnostics::default();
+        store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        store.ensure_reindex(&graph).unwrap();
+    }
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "rebuildneedle"), 100);
 }
 
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
