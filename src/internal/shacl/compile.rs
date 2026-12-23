@@ -254,7 +254,7 @@ impl ShaclCompiler {
         stop_after_first: bool,
     ) -> Result<ShaclValidationReport> {
         self.validate_from(
-            StoreReadView::new(&self.store),
+            StoreReadView::settled(&self.store)?,
             data_graph,
             schema,
             options,
@@ -273,7 +273,7 @@ impl ShaclCompiler {
     where
         F: FnOnce(&StoreReadView<'_>) -> Result<()>,
     {
-        let view = StoreReadView::new(&self.store);
+        let view = StoreReadView::settled(&self.store)?;
         authorize(&view)?;
         self.validate_from(view, data_graph, schema, options, stop_after_first)
     }
@@ -340,7 +340,7 @@ impl ShaclCompiler {
         options: &ShaclValidationOptions,
     ) -> Result<ShaclValidationReport> {
         self.validate_delta_from(
-            StoreReadView::new(&self.store),
+            StoreReadView::settled(&self.store)?,
             data_graph,
             schema,
             changes,
@@ -360,7 +360,7 @@ impl ShaclCompiler {
     where
         F: FnOnce(&StoreReadView<'_>) -> Result<()>,
     {
-        let view = StoreReadView::new(&self.store);
+        let view = StoreReadView::settled(&self.store)?;
         authorize(&view)?;
         self.validate_delta_from(view, data_graph, schema, changes, options, None)
     }

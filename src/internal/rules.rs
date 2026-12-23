@@ -10,7 +10,7 @@ use crate::RoCrateVersion;
 use crate::core::{CrateViolation, EncodedTerm, GraphId, MaterializedQuadChange, QuadOp, vocab};
 use crate::query::context::{QueryCancellation, ReadContext};
 use crate::rdf_read::{GraphSelector, QuadPattern, RdfReadView, StoreReadView};
-use crate::store::GraphStore;
+use crate::store::{GraphStore, hash_term};
 use crate::validation_delta::{DeltaImpact, DeltaIndex, DeltaReadView};
 
 #[cfg(test)]
@@ -114,7 +114,8 @@ impl GraphSnapshot {
 
     /// Build a snapshot by streaming the shared validation read interface.
     pub(crate) fn from_store(store: &GraphStore, graph: &GraphId) -> crate::store::Result<Self> {
-        let view = StoreReadView::new(store);
+        let term = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let view = StoreReadView::of_graph(store, term);
         let context = ReadContext::for_validation(QueryCancellation::new(), graph);
         Self::from_read_view(&view, &context, graph)
     }
@@ -202,8 +203,10 @@ pub(crate) struct RuleContext<'a> {
 
 impl<'a> RuleContext<'a> {
     fn new(change_set: ChangeSet<'a>, index: &'a DeltaIndex, summary: &'a DeltaSummary) -> Self {
+        let graph = hash_term(&EncodedTerm::from_named_node(&change_set.graph.0));
+        let base = StoreReadView::of_graph(change_set.store, graph);
         Self {
-            view: DeltaReadView::new(StoreReadView::new(change_set.store), index),
+            view: DeltaReadView::new(base, index),
             context: ReadContext::for_validation(QueryCancellation::new(), change_set.graph),
             graph: change_set.graph,
             impact: index.impact(),

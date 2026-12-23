@@ -2106,13 +2106,6 @@ fn decode_index_count(bytes: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(raw))
 }
 
-fn projection_debt_key(debt: u64) -> [u8; 9] {
-    let mut key = [0u8; 9];
-    key[0] = QV_DEBT_TAG;
-    key[1..9].copy_from_slice(&debt.to_be_bytes());
-    key
-}
-
 fn query_delta_key(delta: u64) -> [u8; 9] {
     let mut key = [0u8; 9];
     key[0] = QV_DELTA_TAG;
@@ -2292,9 +2285,11 @@ fn decode_counter_key(bytes: &[u8]) -> CounterKeyRead {
         Some(
             QV_GRAPH_TAG | QV_PREDICATE_TAG | QV_VERSION_TAG | QV_GP_TAG | QV_PO_TAG | QV_GPO_TAG,
         ) => CounterKeyRead::InvalidLength,
+        // Longer keys are changes that wait for the index, which a covered state may show.
         Some(QV_DEBT_TAG) if bytes.len() == 9 => CounterKeyRead::ProjectionDebt,
+        Some(QV_DEBT_TAG) if bytes.len() == 25 => CounterKeyRead::Control,
         Some(QV_DEBT_TAG) => CounterKeyRead::InvalidLength,
-        Some(b'B' | b'C') if bytes.len() == 1 => CounterKeyRead::Control,
+        Some(b'B' | b'C' | b'S') if bytes.len() == 1 => CounterKeyRead::Control,
         Some(QV_DELTA_TAG) if bytes.len() == 9 => CounterKeyRead::Control,
         Some(_) => CounterKeyRead::UnknownTag,
         None => CounterKeyRead::InvalidLength,
@@ -2525,6 +2520,12 @@ pub(crate) struct QueryIndexAdmission {
 #[derive(Clone)]
 pub(crate) struct StoreReadSnapshot {
     snapshot: Snapshot,
+    /// Where query-index rows are read: `snapshot` itself, or the state whose index covers it.
+    index: Option<Snapshot>,
+    /// No queue row with a lower number waits for the index in `snapshot`.
+    lowest_row: u64,
+    /// Set for reads of one graph, whose index rows count unless that graph waits.
+    queue: Option<index_queue::GraphQueue>,
     /// The active index slot is fixed for this snapshot's sequence, so the
     /// header is decoded at most once per snapshot.
     active_slot: OnceCell<Option<IndexSlot>>,
@@ -2540,6 +2541,9 @@ impl From<&Snapshot> for StoreReadSnapshot {
     fn from(snapshot: &Snapshot) -> Self {
         Self {
             snapshot: snapshot.clone(),
+            index: None,
+            lowest_row: 0,
+            queue: None,
             active_slot: OnceCell::new(),
             graph_records: RefCell::default(),
             graph_records_complete: Cell::new(false),
@@ -2892,6 +2896,18 @@ impl StoreReadSnapshot {
         &self.snapshot
     }
 
+    /// A state that the index of a later one covers.
+    fn covered(source: Snapshot, index: Snapshot) -> Self {
+        Self {
+            index: Some(index),
+            ..Self::from(&source)
+        }
+    }
+
+    fn index_ref(&self) -> &Snapshot {
+        self.index.as_ref().unwrap_or(&self.snapshot)
+    }
+
     pub(crate) fn raw_quad_cursor(
         &self,
         store: &GraphStore,
@@ -2933,7 +2949,7 @@ impl StoreReadSnapshot {
             return Ok(crate::query::cursor::RawQuadCursor::empty());
         };
         Ok(crate::query::cursor::RawQuadCursor::query_index(
-            self.snapshot.clone(),
+            self.index_ref().clone(),
             crate::query::cursor::QueryIndexScan {
                 keyspace,
                 query_to_term,
@@ -2979,7 +2995,7 @@ impl StoreReadSnapshot {
             .without_prefix(scan.order, prefix.len() / 8);
         Ok(Some(
             crate::query::cursor::RawIndexCursor::new(
-                self.snapshot.clone(),
+                self.index_ref().clone(),
                 crate::query::cursor::RawIndexScan {
                     keyspace,
                     query_to_term,
@@ -2996,7 +3012,10 @@ impl StoreReadSnapshot {
     }
 
     pub(crate) fn query_index_admission(&self, store: &GraphStore) -> Result<QueryIndexAdmission> {
-        store.snapshot_admission(self.snapshot_ref())
+        match &self.index {
+            Some(index) => store.index_admission(index),
+            None => store.view_admission(self),
+        }
     }
 
     pub(crate) fn query_term_id(
@@ -3008,7 +3027,7 @@ impl StoreReadSnapshot {
             return Ok((None, None));
         };
         let value = self
-            .snapshot
+            .index_ref()
             .get(spaces.term_to_query, term.to_be_bytes())?;
         let bytes = 16 + value.as_ref().map_or(0, |value| value.len() as u64);
         let term = value
@@ -3029,7 +3048,7 @@ impl StoreReadSnapshot {
                 return Ok(None);
             };
             let value = self
-                .snapshot
+                .index_ref()
                 .get(spaces.term_to_query, term.to_be_bytes())?;
             read.costs
                 .forward_mapping(16 + value.as_ref().map_or(0, |value| value.len() as u64));
@@ -3087,7 +3106,7 @@ impl StoreReadSnapshot {
             }
         };
         read.costs.planner_points(2);
-        match store.snapshot_counter(self.snapshot_ref(), key)? {
+        match store.snapshot_counter(self.index_ref(), key)? {
             IndexCounterRead::Value(count) => Ok(Some(count)),
             IndexCounterRead::Missing if zero_missing => Ok(Some(0)),
             IndexCounterRead::Missing | IndexCounterRead::Malformed => Ok(None),
@@ -3101,7 +3120,7 @@ impl StoreReadSnapshot {
         key: IndexCounterKey,
         zero_missing: bool,
     ) -> Result<Option<u64>> {
-        match store.snapshot_counter(self.snapshot_ref(), key)? {
+        match store.snapshot_counter(self.index_ref(), key)? {
             IndexCounterRead::Value(count) => Ok(Some(count)),
             IndexCounterRead::Missing if zero_missing => Ok(Some(0)),
             IndexCounterRead::Missing | IndexCounterRead::Malformed => Ok(None),
@@ -3334,7 +3353,7 @@ impl GraphStore {
         let slot = match view.active_slot.get() {
             Some(slot) => *slot,
             None => {
-                let slot = match self.snapshot_index_header(&view.snapshot)? {
+                let slot = match self.snapshot_index_header(view.index_ref())? {
                     IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot),
                     IndexHeaderRead::Legacy(_) => Some(IndexSlot::Primary),
                     IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
@@ -3616,7 +3635,7 @@ impl GraphStore {
         let Some(spaces) = self.active_query_spaces(view)? else {
             return Ok(None);
         };
-        view.snapshot
+        view.index_ref()
             .get(spaces.term_to_query, term.to_be_bytes())?
             .map(|value| decode_query_id(value.as_ref(), "term-to-query mapping"))
             .transpose()
@@ -3631,7 +3650,7 @@ impl GraphStore {
         let Some(spaces) = self.active_query_spaces(view)? else {
             return Ok(None);
         };
-        self.spaces_query_quad(&view.snapshot, spaces, quad)
+        self.spaces_query_quad(view.index_ref(), spaces, quad)
     }
 
     fn spaces_query_quad(
@@ -3754,7 +3773,12 @@ impl GraphStore {
     /// Captures the durable source/qv authority. Cache publication may follow
     /// it; generation checks keep stale cache entries off this read path.
     pub(crate) fn read_snapshot(&self) -> StoreReadSnapshot {
-        StoreReadSnapshot::from(&self.db.snapshot())
+        // Rows settled in between stay visible to an older snapshot, so the bound comes first.
+        let lowest_row = self.follower.lowest_row();
+        StoreReadSnapshot {
+            lowest_row,
+            ..StoreReadSnapshot::from(&self.db.snapshot())
+        }
     }
 
     #[cfg(feature = "search")]
@@ -3779,15 +3803,16 @@ impl GraphStore {
         })
     }
 
-    fn query_index_snapshot(&self) -> Snapshot {
-        self.read_snapshot().snapshot
+    #[cfg(test)]
+    fn snapshot_admission(&self, snapshot: &Snapshot) -> Result<QueryIndexAdmission> {
+        self.view_admission(&snapshot.into())
     }
 
     /// Tests QV eligibility solely from one execution snapshot.
-    fn snapshot_admission(&self, snapshot: &Snapshot) -> Result<QueryIndexAdmission> {
+    fn view_admission(&self, view: &StoreReadSnapshot) -> Result<QueryIndexAdmission> {
         #[cfg(test)]
         self.index_admission_probes.fetch_add(1, Ordering::Relaxed);
-        if self.projection_debt_present(snapshot)? {
+        if self.view_waits(view)? {
             return Ok(QueryIndexAdmission {
                 trusted: false,
                 query_id_generation: None,
@@ -3798,6 +3823,13 @@ impl GraphStore {
                 debt_reads: 1,
             });
         }
+        let mut admission = self.index_admission(&view.snapshot)?;
+        admission.debt_reads += 1;
+        Ok(admission)
+    }
+
+    /// Tests the index rows of a snapshot, whether or not later commits wait for the index.
+    fn index_admission(&self, snapshot: &Snapshot) -> Result<QueryIndexAdmission> {
         let header = match self.snapshot_index_header(snapshot)? {
             IndexHeaderRead::Absent => {
                 return Ok(QueryIndexAdmission {
@@ -3807,7 +3839,7 @@ impl GraphStore {
                     fallback_reason: Some("metadata-missing"),
                     header_reads: 1,
                     counter_reads: 0,
-                    debt_reads: 1,
+                    debt_reads: 0,
                 });
             }
             IndexHeaderRead::Malformed => {
@@ -3818,7 +3850,7 @@ impl GraphStore {
                     fallback_reason: Some("metadata-malformed"),
                     header_reads: 1,
                     counter_reads: 0,
-                    debt_reads: 1,
+                    debt_reads: 0,
                 });
             }
             IndexHeaderRead::Legacy(_) => {
@@ -3829,14 +3861,12 @@ impl GraphStore {
                     fallback_reason: Some("legacy-coverage-unverified"),
                     header_reads: 1,
                     counter_reads: 0,
-                    debt_reads: 1,
+                    debt_reads: 0,
                 });
             }
             IndexHeaderRead::Valid(header) => header,
         };
-        let mut admission = self.header_admission(snapshot, &header)?;
-        admission.debt_reads += 1;
-        Ok(admission)
+        self.header_admission(snapshot, &header)
     }
 
     fn header_admission(
@@ -3978,7 +4008,7 @@ impl GraphStore {
         for term in terms {
             scan.costs.planner_points(1);
             let value = view
-                .snapshot
+                .index_ref()
                 .get(spaces.term_to_query, term.to_be_bytes())?;
             scan.costs
                 .forward_mapping(16 + value.as_ref().map_or(0, |value| value.len() as u64));
@@ -3995,7 +4025,9 @@ impl GraphStore {
     }
 
     pub(crate) fn query_index_status(&self) -> Result<QueryIndexStatus> {
-        let snapshot = self.query_index_snapshot();
+        let view = self.query_snapshot(|| Ok::<_, StoreError>(()))?;
+        let behind = self.index_behind(&view)?;
+        let snapshot = view.index_ref().clone();
         let snapshot_sequence = snapshot.sequence();
         let header = self.snapshot_index_header(&snapshot)?;
         let slot = match &header {
@@ -4006,7 +4038,7 @@ impl GraphStore {
             }
         };
         let spaces = self.query_spaces(slot);
-        let source_live_quads = self.count_live_rows(&snapshot)?;
+        let source_live_quads = self.count_live_rows(&view.snapshot)?;
         let (indexed_quads, gpos_well_formed) = self.summarize_qv_rows(&snapshot, spaces.gpos)?;
         let (gspo_quads, gspo_well_formed) = self.summarize_qv_rows(&snapshot, spaces.gspo)?;
         let (spog_quads, spog_well_formed) = self.summarize_qv_rows(&snapshot, spaces.spog)?;
@@ -4049,8 +4081,12 @@ impl GraphStore {
                     && gosp_well_formed
                     && total_matches_header;
                 if matches!(header.state, StoredIndexState::Ready) && !ready_matches_snapshot {
+                    let state = match behind {
+                        true => QueryIndexState::Building,
+                        false => QueryIndexState::Failed("ready-status-mismatch".to_owned()),
+                    };
                     (
-                        QueryIndexState::Failed("ready-status-mismatch".to_owned()),
+                        state,
                         header.last_build_sequence,
                         header.query_id_generation,
                         header.next_query_id,
@@ -4077,7 +4113,9 @@ impl GraphStore {
     }
 
     pub(crate) fn index_status_fast(&self) -> Result<QueryIndexStatus> {
-        let snapshot = self.query_index_snapshot();
+        let view = self.query_snapshot(|| Ok::<_, StoreError>(()))?;
+        let behind = self.index_behind(&view)?;
+        let snapshot = view.index_ref().clone();
         let (
             state,
             query_id_generation,
@@ -4115,6 +4153,8 @@ impl GraphStore {
                             .unwrap_or("ready-metadata-mismatch")
                             .to_owned(),
                     )
+                } else if matches!(header.state, StoredIndexState::Ready) && behind {
+                    QueryIndexState::Building
                 } else {
                     header.state()
                 };
@@ -4143,10 +4183,10 @@ impl GraphStore {
         &self,
         mode: impl Into<IndexVerifyMode>,
     ) -> Result<QueryIndexVerification> {
-        let snapshot = self.query_index_snapshot();
+        let view = self.query_snapshot(|| Ok::<_, StoreError>(()))?;
         let mode = mode.into();
         self.verify_index_snapshot(
-            &snapshot,
+            &view,
             matches!(mode, IndexVerifyMode::Full),
             IndexVerifyState::Ready,
             None,
@@ -4155,11 +4195,10 @@ impl GraphStore {
     }
 
     fn initialize_indexes(&self) -> Result<()> {
+        self.restore_index_queue()?;
+        self.catch_up_index()?;
         let view = self.read_snapshot();
         let snapshot = view.snapshot_ref();
-        if self.fail_unrepaired_debt(snapshot)? {
-            return Ok(());
-        }
         match self.snapshot_index_header(snapshot)? {
             IndexHeaderRead::Absent => {
                 let source_live_quads = self.count_live_rows(snapshot)?;
@@ -4190,12 +4229,12 @@ impl GraphStore {
                 self.stage_index_failure(&mut batch, None, "metadata-malformed");
                 self.commit_fjall_batch(batch)
             }
-            IndexHeaderRead::Legacy(header) => self.certify_legacy_header(snapshot, header),
+            IndexHeaderRead::Legacy(header) => self.certify_legacy_header(&view, header),
             IndexHeaderRead::Valid(header) => {
                 if !matches!(header.state, StoredIndexState::Ready) {
                     return Ok(());
                 }
-                let admission = self.snapshot_admission(snapshot)?;
+                let admission = self.view_admission(&view)?;
                 if admission.trusted {
                     return Ok(());
                 }
@@ -4207,14 +4246,13 @@ impl GraphStore {
     }
 
     /// Fully verifies a legacy header before rewriting it in the current format.
-    fn certify_legacy_header(&self, snapshot: &Snapshot, header: IndexHeader) -> Result<()> {
+    fn certify_legacy_header(&self, view: &StoreReadSnapshot, header: IndexHeader) -> Result<()> {
         if !matches!(header.state, StoredIndexState::Ready) {
             let mut batch = self.buffered_batch();
             self.stage_index_header(&mut batch, &header);
             return self.commit_fjall_batch(batch);
         }
-        let report =
-            self.verify_index_snapshot(snapshot, true, IndexVerifyState::Ready, None, None)?;
+        let report = self.verify_index_snapshot(view, true, IndexVerifyState::Ready, None, None)?;
         let mut batch = self.buffered_batch();
         if report.valid {
             self.stage_index_header(&mut batch, &header);
@@ -4241,12 +4279,13 @@ impl GraphStore {
 
     fn verify_source_rows(
         &self,
-        snapshot: &Snapshot,
+        view: &StoreReadSnapshot,
         spaces: IndexSpaces<'_>,
         full: bool,
         report: &mut IndexVerifyBuilder,
     ) -> Result<()> {
-        for guard in snapshot.iter(&self.quads) {
+        let snapshot = view.index_ref();
+        for guard in view.snapshot.iter(&self.quads) {
             let (key, value) = guard.into_inner()?;
             if dots_empty(value.as_ref()) {
                 continue;
@@ -4294,7 +4333,7 @@ impl GraphStore {
 
     fn verify_qv_rows(
         &self,
-        snapshot: &Snapshot,
+        view: &StoreReadSnapshot,
         spaces: IndexSpaces<'_>,
         order: IndexKeyOrder,
         full: bool,
@@ -4338,6 +4377,7 @@ impl GraphStore {
                 "qv-gosp-source-missing",
             ),
         };
+        let snapshot = view.index_ref();
         let mut rows = 0u64;
         let mut checked_space = 0u64;
         for guard in snapshot.iter(keyspace) {
@@ -4380,7 +4420,8 @@ impl GraphStore {
                 continue;
             };
             let source_key = Self::quad_key(quad.graph, quad.subject, quad.predicate, quad.object);
-            let source_is_live = snapshot
+            let source_is_live = view
+                .snapshot
                 .get(&self.quads, source_key)?
                 .is_some_and(|source| !dots_empty(source.as_ref()));
             if !source_is_live {
@@ -4749,7 +4790,7 @@ impl GraphStore {
 
     fn verify_index_snapshot(
         &self,
-        snapshot: &Snapshot,
+        view: &StoreReadSnapshot,
         full: bool,
         expected_state: IndexVerifyState,
         slot: Option<IndexSlot>,
@@ -4757,6 +4798,7 @@ impl GraphStore {
     ) -> Result<QueryIndexVerification> {
         #[cfg(test)]
         self.index_verification_runs.fetch_add(1, Ordering::Relaxed);
+        let snapshot = view.index_ref();
         let header_read = self.snapshot_index_header(snapshot)?;
         let snapshot_sequence = snapshot.sequence();
         let decoded_header = match &header_read {
@@ -4768,19 +4810,19 @@ impl GraphStore {
             slot.or_else(|| header.and_then(|header| IndexSlot::decode(header.active_slot)));
         let spaces = self.query_spaces(selected.unwrap_or(IndexSlot::Primary));
         let mut report = IndexVerifyBuilder::new(full);
-        self.verify_source_rows(snapshot, spaces, full, &mut report)?;
+        self.verify_source_rows(view, spaces, full, &mut report)?;
         let gspo_rows =
-            self.verify_qv_rows(snapshot, spaces, IndexKeyOrder::Gspo, full, &mut report)?;
+            self.verify_qv_rows(view, spaces, IndexKeyOrder::Gspo, full, &mut report)?;
         let gpos_rows =
-            self.verify_qv_rows(snapshot, spaces, IndexKeyOrder::Gpos, full, &mut report)?;
+            self.verify_qv_rows(view, spaces, IndexKeyOrder::Gpos, full, &mut report)?;
         let spog_rows =
-            self.verify_qv_rows(snapshot, spaces, IndexKeyOrder::Spog, full, &mut report)?;
+            self.verify_qv_rows(view, spaces, IndexKeyOrder::Spog, full, &mut report)?;
         let posg_rows =
-            self.verify_qv_rows(snapshot, spaces, IndexKeyOrder::Posg, full, &mut report)?;
+            self.verify_qv_rows(view, spaces, IndexKeyOrder::Posg, full, &mut report)?;
         let ospg_rows =
-            self.verify_qv_rows(snapshot, spaces, IndexKeyOrder::Ospg, full, &mut report)?;
+            self.verify_qv_rows(view, spaces, IndexKeyOrder::Ospg, full, &mut report)?;
         let gosp_rows =
-            self.verify_qv_rows(snapshot, spaces, IndexKeyOrder::Gosp, full, &mut report)?;
+            self.verify_qv_rows(view, spaces, IndexKeyOrder::Gosp, full, &mut report)?;
         report.report.indexed_quads = gpos_rows;
         if gpos_rows != gspo_rows
             || gpos_rows != spog_rows
@@ -4869,8 +4911,12 @@ impl GraphStore {
             });
         }
 
-        if let Some(existing) = self.terms.get(key)? {
-            confirm_stored_term(existing.as_ref(), term)?;
+        if self.term_known(id, term)? {
+            return Ok(id);
+        }
+        if let Some(batch) = batch {
+            batch.insert(&self.terms, key, term.0.as_bytes());
+            batch.pending_terms.insert(id, term.0.clone());
             return Ok(id);
         }
 
@@ -4878,25 +4924,7 @@ impl GraphStore {
         let _term_shard = self.term_locks[self.term_lock_index(id)]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(existing) = self.pending_batch_term(batch.as_deref(), id) {
-            if existing == term.0 {
-                return Ok(id);
-            }
-            return Err(StoreError::TermCollision {
-                attempted: term.0.clone(),
-                existing: existing.to_string(),
-            });
-        }
-
-        if let Some(existing) = self.terms.get(key)? {
-            confirm_stored_term(existing.as_ref(), term)?;
-            return Ok(id);
-        }
-
-        if let Some(batch) = batch {
-            batch.insert(&self.terms, key, term.0.as_bytes());
-            batch.pending_terms.insert(id, term.0.clone());
-        } else {
+        if !self.term_known(id, term)? {
             let mut batch = self.buffered_batch();
             batch.insert(&self.terms, key, term.0.as_bytes());
             batch.commit()?;
@@ -7198,7 +7226,7 @@ impl GraphStore {
     ) -> Option<PlannerEstimate> {
         let view = self.read_snapshot();
         let snapshot = view.snapshot_ref();
-        let admission = self.snapshot_admission(snapshot).ok()?;
+        let admission = view.query_index_admission(self).ok()?;
         costs.planner_points(
             admission
                 .debt_reads
@@ -9815,6 +9843,9 @@ impl GraphStore {
 
     /// Returns the highest committed FTS token under the queue lock.
     pub(crate) fn current_dirty_token(&self) -> u64 {
+        if let Err(error) = self.catch_up_index() {
+            tracing::warn!(%error, "recent commits reach the search queue later");
+        }
         let _queue = self.fts_queue_guard();
         self.locked_dirty_token()
     }
@@ -12013,18 +12044,35 @@ impl GraphStore {
         ) {
             return Ok(false);
         }
-        Ok(self
-            .snapshot_admission(self.read_snapshot().snapshot_ref())?
-            .trusted)
+        let view = self.graph_view(hash_term(&EncodedTerm::from_named_node(&receipt.graph.0)));
+        Ok(!self.view_waits(&view)? && self.index_admission(&view.snapshot)?.trusted)
     }
 
+    /// Whether search shows a mutation: by its token, or because its graph owes no work.
     pub(crate) fn search_covered(&self, receipt: &MutationReceipt) -> Result<bool> {
-        let Some(target) = receipt.search_token else {
-            return Ok(matches!(receipt.repairs.search, RepairOutcome::NotRequired));
+        if matches!(receipt.repairs.search, RepairOutcome::NotRequired) {
+            return Ok(true);
+        }
+        if receipt.source == SourceOutcome::Prepared {
+            return Ok(false);
+        }
+        let graph = hash_term(&EncodedTerm::from_named_node(&receipt.graph.0));
+        let view = self.graph_view(graph);
+        let snapshot = &view.snapshot;
+        let owed = self.view_waits(&view)?
+            || snapshot
+                .prefix(&self.graphs, graph_dirty_scope(graph))
+                .has_row()?
+            || snapshot.contains_key(&self.graphs, graph_reindex_key(graph))?
+            || snapshot.contains_key(&self.graphs, graph_delete_key(graph))?;
+        let settled = |coverage: SearchCoverage| {
+            coverage.rebuild.is_none()
+                && match receipt.search_token {
+                    Some(token) => coverage.covered >= token,
+                    None => !owed,
+                }
         };
-        Ok(self
-            .search_coverage()?
-            .is_some_and(|coverage| coverage.rebuild.is_none() && coverage.covered >= target))
+        Ok(self.search_coverage()?.is_some_and(settled))
     }
 
     /// Stage the Prepared to Applied transition in the source mutation batch.

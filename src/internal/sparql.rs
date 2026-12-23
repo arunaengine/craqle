@@ -838,7 +838,9 @@ impl SparqlEngine {
         policy_visible: &SnapshotVisibleFn<'_>,
         options: &QueryOptions,
     ) -> Result<QueryPlan> {
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
+        let clock = request_clock(options, Duration::ZERO);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
         let visible = |graph: &GraphId| policy_visible(view.snapshot(), graph);
         self.explain_prepared_scope(
             prepared,
@@ -859,7 +861,8 @@ impl SparqlEngine {
     ) -> Result<QueryPlan> {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, Duration::ZERO);
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
         authorize_graph_scope(&view, scope, explicit_auth)?;
         let mut query = prepared.query.as_ref().clone();
         rewrite_fts_query(
@@ -1007,7 +1010,8 @@ impl SparqlEngine {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, parse_time);
         let mut query = prepared.query.as_ref().clone();
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
         let visible = |graph: &GraphId| policy_visible(view.snapshot(), graph);
         let scope = GraphScope::Predicate(&visible);
 
@@ -1138,7 +1142,8 @@ impl SparqlEngine {
     ) -> Result<(QueryExecution, ReadStatistics)> {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, parse_time);
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
         authorize_graph_scope(&view, scope, explicit_auth)?;
         let mut query = prepared.query.as_ref().clone();
         let (mut context, named_graphs) =
@@ -1381,7 +1386,8 @@ impl SparqlEngine {
             .map_err(|e| SparqlError::Parse(e.to_string()))?;
         clock.check_stage()?;
 
-        let view = StoreReadView::new(&self.store);
+        let view =
+            StoreReadView::for_query(&self.store, QueryReadMode::Auto, || clock.check_stage())?;
         let readable_graphs = readable_update_graphs(&view, auth)?;
         let mut changes = Vec::new();
         let mut changed_graphs = HashSet::new();
