@@ -220,6 +220,8 @@ const SEARCH_NEXT_KEY: &[u8] = b"N";
 const SEARCH_COVERAGE_KEY: &[u8] = b"C";
 const SEARCH_HEAD_KEY: &[u8] = b"H";
 const SEARCH_SCHEMA_KEY: &[u8] = b"V";
+/// Stored once the failures are gone that earlier versions noted for documents of a normal size.
+const SEARCH_RETRY_KEY: &[u8] = b"T";
 #[cfg(feature = "search")]
 const SEARCH_MANIFEST_KEY: &[u8] = b"M";
 #[cfg(feature = "search")]
@@ -7893,7 +7895,7 @@ impl GraphStore {
                     supported: SEARCH_META_FORMAT,
                 });
             }
-            if found == SEARCH_META_FORMAT {
+            if found == SEARCH_META_FORMAT && self.search_meta.contains_key(SEARCH_RETRY_KEY)? {
                 return Ok(());
             }
         }
@@ -7914,6 +7916,7 @@ impl GraphStore {
                     SEARCH_SCHEMA_KEY,
                     SEARCH_META_FORMAT.to_be_bytes(),
                 );
+                batch.insert(&self.search_meta, SEARCH_RETRY_KEY, Vec::<u8>::new());
                 self.commit_fjall_batch(batch)?;
                 return Ok(());
             }
@@ -10567,7 +10570,6 @@ impl GraphStore {
             entries,
             next,
             remaining,
-            bytes,
             oversized,
         })
     }
@@ -13421,6 +13423,40 @@ mod tests {
                 .trusted
         );
         assert!(store.index_contains(quad));
+    }
+
+    /// What an earlier version called too large gets one more try. Later marks stay.
+    #[test]
+    #[cfg(feature = "search")]
+    fn earlier_failures_retried() {
+        let (dir, mut store) = setup_store();
+        let graph = GraphId::new("urn:test:marked");
+        store.create_graph(&graph).unwrap();
+        let state = RetryState {
+            id: QueueId {
+                kind: QueueKind::Reindex,
+                graph,
+                subject: None,
+            },
+            owed_from: 1,
+            target: 1,
+            attempts: 1,
+            retry_at_ms: u64::MAX,
+            code: "item-too-large".to_owned(),
+            error_kind: crate::CraqleErrorKind::QueryLimit,
+        };
+        for earlier in [true, false] {
+            store.set_fts_failure(&state).unwrap();
+            if earlier {
+                let mut batch = store.buffered_batch();
+                batch.remove(&store.search_meta, SEARCH_RETRY_KEY);
+                store.commit_fjall_batch(batch).unwrap();
+            }
+            drop(store);
+            store = GraphStore::open(dir.path()).unwrap();
+            let kept = store.fts_failure(&state.id).unwrap();
+            assert_eq!(kept.is_none(), earlier);
+        }
     }
 
     #[test]

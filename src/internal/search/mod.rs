@@ -1209,8 +1209,9 @@ impl SearchIndex {
             .fold(0usize, |bytes, source| bytes.saturating_add(source.bytes))
     }
 
+    /// What one pass may hold, whatever graphs are staged beside it.
     fn work_bytes(&self) -> usize {
-        self.prepared_bytes.saturating_sub(self.stage_bytes()) / 4
+        self.prepared_bytes / 4
     }
 
     fn apply_switch(&self, switched: &GenerationSwitch) {
@@ -1269,13 +1270,11 @@ impl SearchIndex {
 
     fn load_manifest(&self, store: &GraphStore, target: u64) -> Result<ManifestState> {
         let snapshot = store.search_manifest_snapshot()?;
-        let map_limit = self.prepared_bytes / 2;
         let mut generations = GenerationView::default();
         let mut hash = [0u8; 32];
         let mut count = 0u64;
         let mut valid = snapshot.oldest_owed()?.is_none_or(|owed| owed > target);
         let mut after = None;
-        let mut retained = 0usize;
         loop {
             let page = store.scan_search_manifest(
                 &snapshot,
@@ -1283,7 +1282,7 @@ impl SearchIndex {
                     index_id: self.index_id,
                     after,
                     row_limit: SOURCE_PAGE_ROWS,
-                    byte_limit: map_limit.saturating_sub(retained),
+                    byte_limit: self.prepared_bytes / 2,
                 },
             )?;
             if let Some(oversized) = page.oversized {
@@ -1292,7 +1291,6 @@ impl SearchIndex {
                     limit: oversized.limit,
                 });
             }
-            retained = retained.saturating_add(page.bytes);
             for row in page.entries {
                 let old_debt = row.source_owed.is_some_and(|owed| owed <= target)
                     || row.delete_owed.is_some_and(|owed| owed <= target)
@@ -1754,6 +1752,14 @@ impl SearchIndex {
             }
         } else {
             store.set_fts_failure(&state)?;
+        }
+        if permanent {
+            tracing::warn!(
+                graph = %state.id.graph,
+                kind = ?state.id.kind,
+                error = %failed.error,
+                "search leaves this out until it changes"
+            );
         }
         Ok(drain_failure(&state, &failed.error.to_string()))
     }
@@ -2609,6 +2615,18 @@ impl SearchIndex {
         !save.page.remaining && save.started
     }
 
+    /// Lets the next pass begin with this entry.
+    fn leave_from(&self, entry: &DirtySubject) {
+        let before = QueueCursor {
+            token: entry.tokens.oldest.saturating_sub(1),
+            kind: QueueKind::Subject,
+            graph: TermId(u128::MAX),
+            subject: Some(TermId(u128::MAX)),
+        };
+        let cursors = self.scan_cursors.lock();
+        cursors.unwrap_or_else(PoisonError::into_inner).subjects = Some(before);
+    }
+
     /// Settle the graphs whose search documents a removal invalidated.
     fn drain_deleted_graphs(&self, pass: &mut DrainPass<'_>) -> Result<()> {
         let scan = self.queue_scan(QueueInput {
@@ -2653,7 +2671,7 @@ impl SearchIndex {
                     store: pass.store,
                     graph: &entry.graph,
                     control: &pass.control,
-                    byte_limit: pass.byte_limit.saturating_sub(page.bytes),
+                    byte_limit: pass.byte_limit,
                 },
                 entry.tokens.latest,
             ) {
@@ -2766,12 +2784,23 @@ impl SearchIndex {
                 pass.progress.failures.push(failure);
                 continue;
             }
+            // Staged graphs hold their sources until they are done, so new ones wait for room.
+            if self.stage_bytes() > self.prepared_bytes / 2 {
+                let request = GenerationRequest {
+                    index_id: self.index_id,
+                    graph: entry.graph.clone(),
+                };
+                if pass.store.search_stage(&request)?.is_none() {
+                    pass.progress.remaining = true;
+                    continue;
+                }
+            }
             match self.rebuild_queued_graph(
                 GraphWork {
                     store: pass.store,
                     graph: &entry.graph,
                     control: &pass.control,
-                    byte_limit: pass.byte_limit.saturating_sub(page.bytes),
+                    byte_limit: pass.byte_limit,
                 },
                 entry.tokens.latest,
             ) {
@@ -2886,9 +2915,15 @@ impl SearchIndex {
         });
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
-            if prepared_bytes.saturating_add(caches.orphan_bytes) >= prepare_limit {
+            // The first document has the whole budget, so only its own size makes it too large.
+            let used = match prepared.is_empty() {
+                true => 0,
+                false => prepared_bytes.saturating_add(caches.orphan_bytes),
+            };
+            if used >= prepare_limit && used > 0 {
                 // The rest stays queued: acknowledging entries this pass never
                 // prepared would drop their updates permanently.
+                self.leave_from(entry);
                 pass.progress.remaining = true;
                 break;
             }
@@ -2937,10 +2972,10 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 continue;
             };
-            let orphan_bytes = caches.orphan_bytes;
-            let byte_limit = prepare_limit
-                .saturating_sub(prepared_bytes)
-                .saturating_sub(orphan_bytes);
+            let byte_limit = match used {
+                0 => pass.byte_limit,
+                _ => prepare_limit.saturating_sub(used),
+            };
             match self.prepare_queued_entry(
                 &mut caches,
                 PrepareSubject {
@@ -2955,6 +2990,13 @@ impl SearchIndex {
                 Ok(op) => {
                     prepared_bytes = prepared_bytes.saturating_add(op.held_bytes());
                     prepared.push((op, entry.clone()));
+                }
+                Err(SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. })
+                    if used > 0 =>
+                {
+                    self.leave_from(entry);
+                    pass.progress.remaining = true;
+                    break;
                 }
                 Err(error) if matches!(error, SearchError::Cancelled) => return Err(error),
                 Err(error) => {
@@ -4790,7 +4832,12 @@ mod tests {
         assert_eq!(graph.as_str(), hits[0].graph_id);
     }
 
-    fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
+    pub(super) fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
+        write_text(store, graph, (index, &format!("rebuildneedle{index}")));
+    }
+
+    /// Writes a subject of its own for each index.
+    pub(super) fn write_text(store: &GraphStore, graph: &GraphId, (index, text): (u64, &str)) {
         let actor = crate::ActorId::from_bytes([43; 32]);
         let mut clock = crate::VectorClock::new();
         clock.advance(actor, index + 1);
@@ -4804,7 +4851,7 @@ mod tests {
             .encode_term(&EncodedTerm::from_named_node(&crate::vocab::schema_name()))
             .unwrap();
         let object = store
-            .encode_term(&EncodedTerm(format!("\"rebuildneedle{index}\"")))
+            .encode_term(&EncodedTerm(format!("\"{text}\"")))
             .unwrap();
         let mut batch = store.new_batch();
         store
