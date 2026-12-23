@@ -156,6 +156,7 @@ impl Snapshot {
         }
     }
 
+    #[cfg(feature = "search")]
     #[inline]
     pub(crate) fn size_of<K: AsRef<[u8]>>(&self, space: &Keyspace, key: K) -> Result<Option<u32>> {
         match self {
