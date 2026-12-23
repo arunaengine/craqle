@@ -67,7 +67,7 @@ const PREFIX_CHARS: usize = 3;
 /// Prefix matches add no score, so they rank after every exact match, whose BM25 score is
 /// positive, and leave the order of exact matches unchanged.
 const PREFIX_BOOST: Score = 0.0;
-const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v5";
+const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v6";
 const INDEX_ID_FILE: &str = ".craqle-index-id";
 const DIRECT_GENERATION: GenerationId = GenerationId(1);
 const GENERATION_FIELD: &str = "doc_generation";
@@ -327,14 +327,14 @@ pub(crate) struct AuthorizedQuery<'a> {
     pub query: &'a str,
     pub limit: usize,
     pub subject: Option<&'a str>,
-    pub allows: &'a dyn Fn(&str) -> crate::Result<bool>,
+    pub allows: &'a IndexedFn<'a, crate::CraqleError>,
 }
 
 pub(crate) struct FilterQuery<'a, E> {
     pub query: &'a str,
     pub limit: usize,
     pub subject: Option<&'a str>,
-    pub allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    pub allows: &'a IndexedFn<'a, E>,
     pub check: &'a dyn Fn() -> std::result::Result<(), E>,
     /// Optional semijoin hint; the caller retains the original RDF join when it is declined.
     pub candidates: Option<&'a CandidateSource<'a, E>>,
@@ -427,8 +427,21 @@ struct MatchAll<'a, E> {
     limit: usize,
     per_rank: usize,
     native_limit: usize,
-    allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    allows: &'a IndexedFn<'a, E>,
     check: &'a dyn Fn() -> std::result::Result<(), E>,
+}
+
+/// Whether a search may show a graph whose text was indexed under a policy, given as
+/// [`crate::GraphPolicy::from_index`] reads it.
+pub(crate) type IndexedFn<'a, E> = dyn Fn(&str, &[u8]) -> std::result::Result<bool, E> + 'a;
+
+#[cfg(test)]
+fn public_text() -> Vec<u8> {
+    let policy = crate::GraphPolicy {
+        public: true,
+        permission_paths: Vec::new(),
+    };
+    policy.index_bytes()
 }
 
 /// Last small scope decoded within one immutable segment.
@@ -446,7 +459,7 @@ struct ActiveDoc<'a, E> {
     scopes: Option<&'a tantivy::columnar::BytesColumn>,
     stable: Option<&'a tantivy::columnar::BytesColumn>,
     doc: DocId,
-    allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    allows: &'a IndexedFn<'a, E>,
     scope_cache: &'a mut ScopeCache,
 }
 
@@ -541,6 +554,7 @@ impl TopRanked {
 
 struct StageSource {
     snapshot: SearchSnapshot,
+    policy: Arc<[u8]>,
     orphaned: HashSet<TermId>,
     bytes: usize,
 }
@@ -822,6 +836,8 @@ struct ResourceDoc<'a> {
     subject_iri: &'a str,
     generation: GenerationId,
     all_text: Option<&'a str>,
+    /// Who could read the text, as [`crate::GraphPolicy::index_bytes`] gives it.
+    policy: &'a [u8],
     /// Delete any existing document key in this generation first.
     delete_existing: bool,
 }
@@ -841,6 +857,7 @@ enum PreparedDocOp {
     Upsert {
         doc: DocIdentity,
         all_text: Option<String>,
+        policy: Arc<[u8]>,
     },
 }
 
@@ -849,7 +866,7 @@ impl PreparedDocOp {
     fn held_bytes(&self) -> usize {
         match self {
             Self::Delete { doc } => doc.graph_iri.len().saturating_add(doc.subject_iri.len()),
-            Self::Upsert { doc, all_text } => doc
+            Self::Upsert { doc, all_text, .. } => doc
                 .graph_iri
                 .len()
                 .saturating_add(doc.subject_iri.len())
@@ -884,6 +901,7 @@ struct OrphanInput<'a> {
 
 struct StoreSyncCaches {
     snapshot: SearchSnapshot,
+    policies: HashMap<GraphId, Arc<[u8]>>,
     orphaned_subjects: HashMap<GraphId, HashSet<TermId>>,
     orphan_bytes: usize,
     graph_terms: HashMap<GraphId, Option<TermId>>,
@@ -893,10 +911,21 @@ impl StoreSyncCaches {
     fn new(store: &GraphStore) -> Self {
         Self {
             snapshot: store.search_snapshot(),
+            policies: HashMap::new(),
             orphaned_subjects: HashMap::new(),
             orphan_bytes: 0,
             graph_terms: HashMap::new(),
         }
+    }
+
+    /// The policy of a graph in the state that its text is read from.
+    fn policy(&mut self, graph: &GraphId, graph_tid: TermId) -> Result<Arc<[u8]>> {
+        if let Some(policy) = self.policies.get(graph) {
+            return Ok(Arc::clone(policy));
+        }
+        let policy = Arc::from(self.snapshot.graph_policy(graph_tid)?.index_bytes());
+        self.policies.insert(graph.clone(), Arc::clone(&policy));
+        Ok(policy)
     }
 
     fn orphaned(&mut self, input: OrphanInput<'_>) -> Result<&HashSet<TermId>> {
@@ -1953,7 +1982,8 @@ impl SearchIndex {
         )
     }
 
-    /// Replace one graph-and-subject document with current searchable text.
+    /// Replace one graph-and-subject document of a public graph, whatever the store holds.
+    #[cfg(test)]
     pub fn index_resource(
         &self,
         graph_id: &str,
@@ -1973,6 +2003,7 @@ impl SearchIndex {
                 subject_iri,
                 generation,
                 all_text,
+                policy: &public_text(),
                 delete_existing: true,
             },
         )
@@ -1994,6 +2025,7 @@ impl SearchIndex {
                 subject_iri,
                 generation,
                 all_text: None,
+                policy: &public_text(),
                 delete_existing: false,
             },
         )
@@ -2022,7 +2054,9 @@ impl SearchIndex {
             generation_key(self.index_id, doc.graph_id, doc.generation),
         );
         document.add_u64(self.f_doc_generation, doc.generation.0);
-        let scope = generation_scope(self.index_id, doc.graph_id, doc.generation);
+        let mut scope = generation_scope(self.index_id, doc.graph_id, doc.generation);
+        let policy = [&[0], doc.policy].concat();
+        scope.splice(scope.len() - 8..scope.len() - 8, policy);
         document.add_bytes(self.f_generation_scope, &scope);
         let stable = stable_hit_key(doc.graph_id, doc.subject_iri);
         document.add_bytes(self.f_stable_key, &stable);
@@ -2430,7 +2464,7 @@ impl SearchIndex {
 
     /// Full-text search across all graphs.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let allows = |_: &str| Ok::<bool, SearchError>(true);
+        let allows = |_: &str, _: &[u8]| Ok::<bool, SearchError>(true);
         let check = || Ok::<(), SearchError>(());
         self.collect_filtered(FilterQuery {
             candidates: None,
@@ -2449,7 +2483,7 @@ impl SearchIndex {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let allows = |candidate: &str| Ok::<bool, SearchError>(candidate == graph_id);
+        let allows = |candidate: &str, _: &[u8]| Ok::<bool, SearchError>(candidate == graph_id);
         let check = || Ok::<(), SearchError>(());
         self.collect_filtered(FilterQuery {
             candidates: None,
@@ -2466,7 +2500,7 @@ impl SearchIndex {
         if req.graphs.is_empty() {
             return Ok(Vec::new());
         }
-        let allows = |candidate: &str| {
+        let allows = |candidate: &str, _: &[u8]| {
             Ok::<bool, SearchError>(req.graphs.iter().any(|graph| graph.as_str() == candidate))
         };
         let check = || Ok::<(), SearchError>(());
@@ -3265,13 +3299,18 @@ impl SearchIndex {
                 self.delete_doc(writer, doc);
                 Ok(())
             }
-            PreparedDocOp::Upsert { doc, all_text } => self.add_document(
+            PreparedDocOp::Upsert {
+                doc,
+                all_text,
+                policy,
+            } => self.add_document(
                 writer,
                 ResourceDoc {
                     graph_id: &doc.graph_iri,
                     subject_iri: &doc.subject_iri,
                     generation: doc.generation,
                     all_text: all_text.as_deref(),
+                    policy,
                     delete_existing: true,
                 },
             ),
@@ -3428,6 +3467,7 @@ impl SearchIndex {
                     });
                 }
                 let source = Arc::new(StageSource {
+                    policy: Arc::from(snapshot.graph_policy(graph_tid)?.index_bytes()),
                     snapshot,
                     orphaned,
                     bytes,
@@ -3595,6 +3635,7 @@ impl SearchIndex {
             PreparedDocOp::Upsert {
                 doc,
                 all_text: (!all_text.is_empty()).then_some(all_text),
+                policy: Arc::clone(&req.source.policy),
             }
         } else {
             PreparedDocOp::Delete { doc }
@@ -3822,7 +3863,8 @@ impl SearchIndex {
                 detail: "generation scope",
             }));
         };
-        if !req.view.generations.is_active(self.index_id, &scope) || !(req.allows)(graph)? {
+        let policy = scope_policy(&scope);
+        if !req.view.generations.is_active(self.index_id, &scope) || !(req.allows)(graph, policy)? {
             return Ok(None);
         }
         let stable = column_bytes(req.stable, req.doc).and_then(|stable| {
@@ -4123,6 +4165,7 @@ fn prepare_subject_op(
     Ok(PreparedDocOp::Upsert {
         doc,
         all_text: (!all_text.is_empty()).then_some(all_text),
+        policy: caches.policy(req.graph, graph_tid)?,
     })
 }
 
@@ -4159,11 +4202,19 @@ fn generation_scope(index_id: [u8; 16], graph_id: &str, generation: GenerationId
     scope
 }
 
+/// The graph of a scope and the policy that its text was indexed under, parted by a zero byte.
+fn scope_names(scope: &[u8]) -> Option<(&[u8], &[u8])> {
+    let names = scope.get(16..scope.len().checked_sub(8)?)?;
+    let end = names.iter().position(|byte| *byte == 0);
+    Some(end.map_or((names, &[]), |end| (&names[..end], &names[end + 1..])))
+}
+
+fn scope_policy(scope: &[u8]) -> &[u8] {
+    scope_names(scope).map_or(&[], |(_, policy)| policy)
+}
+
 fn scope_graph(scope: &[u8]) -> Option<&str> {
-    if scope.len() < 24 {
-        return None;
-    }
-    std::str::from_utf8(&scope[16..scope.len() - 8]).ok()
+    std::str::from_utf8(scope_names(scope)?.0).ok()
 }
 
 fn scope_parts(scope: &[u8]) -> Option<(&str, GenerationId)> {
@@ -4546,6 +4597,7 @@ mod tests {
 
         let source = StageSource {
             snapshot,
+            policy: Arc::from([]),
             orphaned: HashSet::new(),
             bytes: 0,
         };
@@ -4642,6 +4694,7 @@ mod tests {
         ));
         let source = StageSource {
             snapshot: snapshot.clone(),
+            policy: Arc::from([]),
             orphaned: HashSet::new(),
             bytes: 0,
         };
@@ -5287,6 +5340,7 @@ mod tests {
                         subject_iri: "urn:test:stale",
                         generation: GenerationId(3),
                         all_text: Some("collisionneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )
@@ -5299,6 +5353,7 @@ mod tests {
                         subject_iri: "urn:test:active",
                         generation: GenerationId(3),
                         all_text: Some("collisionneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )
@@ -5335,7 +5390,7 @@ mod tests {
             .index_resource(visible, "urn:test:wanted", Some("rankneedle"))
             .unwrap();
         index.commit().unwrap();
-        let allows = |graph: &str| Ok(graph == visible);
+        let allows = |graph: &str, _: &[u8]| Ok(graph == visible);
 
         let hits = index
             .search_authorized(AuthorizedQuery {
@@ -5362,7 +5417,7 @@ mod tests {
                 .unwrap();
         }
         index.commit().unwrap();
-        let allows = |_: &str| Ok(true);
+        let allows = |_: &str, _: &[u8]| Ok(true);
         let first = index
             .search_authorized(AuthorizedQuery {
                 query: "stableneedle",
@@ -5554,7 +5609,7 @@ mod tests {
                 .unwrap();
         }
         index.commit().unwrap();
-        let allows = |_: &str| Ok::<_, SearchError>(true);
+        let allows = |_: &str, _: &[u8]| Ok::<_, SearchError>(true);
         let check = || Ok::<_, SearchError>(());
         let prepared = std::cell::Cell::new(false);
         let prepare = || {
@@ -5684,7 +5739,7 @@ mod tests {
             .index_resource("urn:test:scope:b", "urn:test:d", Some("needle"))
             .unwrap();
         index.commit().unwrap();
-        let allows = |graph: &str| Ok::<_, SearchError>(graph == "urn:test:scope:b");
+        let allows = |graph: &str, _: &[u8]| Ok::<_, SearchError>(graph == "urn:test:scope:b");
         let hits = index
             .collect_complete(FilterQuery {
                 candidates: None,
@@ -5985,7 +6040,7 @@ mod tests {
         query: &str,
         (limit, sparse): (usize, bool),
     ) -> Vec<SearchHit> {
-        let allows = |graph: &str| {
+        let allows = |graph: &str, _: &[u8]| {
             Ok::<bool, SearchError>(!sparse || !graph.ends_with(":0") && !graph.ends_with(":3"))
         };
         let check = || Ok::<(), SearchError>(());
@@ -6244,6 +6299,7 @@ mod tests {
                             subject_iri: "urn:test:subject",
                             generation: DIRECT_GENERATION,
                             all_text: Some(text),
+                            policy: &[],
                             delete_existing: false,
                         },
                     )
@@ -6266,7 +6322,7 @@ mod tests {
             .map(|hit| hit.score)
             .max_by(f32::total_cmp)
             .unwrap();
-        let allows = |_: &str| Ok(true);
+        let allows = |_: &str, _: &[u8]| Ok(true);
         let hits = index
             .search_authorized(AuthorizedQuery {
                 query: "boostneedle",
@@ -6346,6 +6402,7 @@ mod tests {
                         subject_iri: "urn:test:new",
                         generation: GenerationId(2),
                         all_text: Some("newneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )
@@ -7235,6 +7292,7 @@ mod tests {
                         subject_iri: graph.as_str(),
                         generation: switched.active.unwrap(),
                         all_text: Some("legacyneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )

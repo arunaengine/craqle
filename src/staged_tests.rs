@@ -37,7 +37,7 @@ fn policy(path: &str) -> GraphPolicy {
     }
 }
 
-fn document(graph: &GraphId, name: &str) -> String {
+pub(crate) fn document(graph: &GraphId, name: &str) -> String {
     serde_json::json!({
         "@context": "https://w3id.org/ro/crate/1.2/context",
         "@graph": [

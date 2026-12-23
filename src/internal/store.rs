@@ -2791,6 +2791,12 @@ impl SearchManifestSnapshot {
 
 #[cfg(feature = "search")]
 impl SearchSnapshot {
+    pub(crate) fn graph_policy(&self, graph: TermId) -> Result<GraphPolicy> {
+        let meta = self.snapshot.get(&self.graphs, graph_meta_key(graph))?;
+        let meta: Option<StoredGraphMeta> = decode_row(meta)?;
+        Ok(meta.map(|meta| meta.policy).unwrap_or_default())
+    }
+
     pub(crate) fn scan_graph(&self, scan: &GraphScan) -> Result<QuadPage> {
         scan_graph_snapshot(&self.snapshot, &self.quads, scan)
     }
@@ -8789,6 +8795,9 @@ impl GraphStore {
         let mut meta = state.meta.clone().unwrap_or_default();
         let mut changed = state.meta.is_none();
         if let Some(tagged) = policy.filter(|tagged| tagged.tag > meta.policy_tag) {
+            if state.meta.is_some() {
+                self.queue_hidden_text(batch, (state.id, &meta.policy), tagged)?;
+            }
             meta.policy = tagged.policy.clone().normalized();
             meta.policy_tag = tagged.tag;
             changed = true;
@@ -8805,6 +8814,20 @@ impl GraphStore {
             batch.insert(&self.graphs, key, postcard::to_allocvec(&meta)?);
         }
         Ok(())
+    }
+
+    /// Queues the text of a graph again if its earlier policy kept it from somebody. A search
+    /// shows a text only to those who could read it when it was indexed.
+    fn queue_hidden_text(
+        &self,
+        batch: &mut WriteBatch,
+        (graph, earlier): (TermId, &GraphPolicy),
+        next: &TaggedGraphPolicy,
+    ) -> Result<()> {
+        if earlier.public || *earlier == next.policy.clone().normalized() {
+            return Ok(());
+        }
+        self.enqueue_fts_reindex(batch, graph)
     }
 
     /// Stages the diagnostics that belong to the staged content and the search work of entities
@@ -9633,6 +9656,7 @@ impl GraphStore {
         let graph_id =
             self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
         let mut meta = self.read_graph_meta(graph_id)?.unwrap_or_default();
+        self.queue_hidden_text(&mut batch, (graph_id, &meta.policy), tagged)?;
         meta.policy = tagged.policy.clone().normalized();
         meta.policy_tag = tagged.tag;
         batch.insert(
@@ -9671,6 +9695,7 @@ impl GraphStore {
         let graph_id =
             self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
         let mut meta = self.read_graph_meta(graph_id)?.unwrap_or_default();
+        self.queue_hidden_text(&mut batch, (graph_id, &meta.policy), update.tagged)?;
         meta.policy = update.tagged.policy.clone().normalized();
         meta.policy_tag = update.tagged.tag;
         batch.insert(

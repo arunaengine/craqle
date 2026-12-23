@@ -332,7 +332,7 @@ fn prune_search(index: &SearchIndex, run: &PruneRun<'_>) -> (u64, Vec<SearchHit>
         .hooks
         .exhaustive
         .store(run.exhaustive, Ordering::SeqCst);
-    let allows = |graph: &str| {
+    let allows = |graph: &str, _: &[u8]| {
         let slot: usize = graph.rsplit(':').next().unwrap().parse().unwrap();
         Ok::<bool, SearchError>(!run.sparse || slot.is_multiple_of(3))
     };

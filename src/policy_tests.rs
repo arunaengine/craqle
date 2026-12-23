@@ -7,6 +7,8 @@ use crate::{
     GraphPolicy, MaterializedQuadChange, QueryOptions, QueryRequest, QueryResults, Result,
     SearchStorage, vocab,
 };
+#[cfg(feature = "search")]
+use crate::{AllowAllAuthorizer, Authorizer, GraphSearchRequest, RoCrateWrite, SearchRequest};
 
 const ALLOWED: &str = "urn:test:policy:allowed";
 const DENIED: &str = "urn:test:policy:denied";
@@ -221,4 +223,98 @@ fn graph_level_policy() {
             assert_failed(label, result);
         }
     }
+}
+
+/// How many hits a word has for a caller, by the text search and by SPARQL, over all graphs and
+/// over a chosen one.
+#[cfg(feature = "search")]
+fn hits(node: &CraqleNode, auth: &dyn Authorizer, (graph, word): (&GraphId, &str)) -> [usize; 4] {
+    let graphs = std::slice::from_ref(graph);
+    let (query, limit) = (word, 10);
+    let chosen = GraphSearchRequest {
+        graphs,
+        query,
+        limit,
+    };
+    let sparql = format!(
+        "SELECT ?s WHERE {{ SERVICE <urn:craqle:fts> {{ ?s <urn:craqle:fts:query> \"{word}\" }} }}"
+    );
+    [
+        node.search(auth, SearchRequest { query, limit })
+            .unwrap()
+            .len(),
+        node.search_graphs(auth, chosen).unwrap().len(),
+        subjects(&node.query(auth, &sparql).unwrap()).len(),
+        // A chosen graph that the caller may not read is an error.
+        node.query_in_graphs(auth, graphs, &sparql)
+            .map_or(0, |results| subjects(&results).len()),
+    ]
+}
+
+/// A word finds a text only for those who could read the revision that had it, also while the
+/// index still has an earlier revision than the graph.
+#[test]
+#[cfg(feature = "search")]
+fn old_words_hidden() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(directory.path()).unwrap();
+    let [first, second] = ["first", "second"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+    let paths = |paths: &[&str], public| GraphPolicy {
+        public,
+        permission_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+    };
+    let write = |node: &CraqleNode, graph: &GraphId, word: &str, policy: GraphPolicy| {
+        let write = RoCrateWrite {
+            graph: graph.clone(),
+            jsonld: &crate::staged_tests::document(graph, word),
+            policy,
+            durability: crate::CraqleRequestDurability::Durable,
+            actor: None,
+            commit: None,
+        };
+        node.apply_rocrate_with(&AllowAllAuthorizer, write).unwrap();
+    };
+    let member = |graph: &GraphId, policy: &GraphPolicy, action: Action| match policy
+        .permission_paths
+        .iter()
+        .any(|path| path == "/b")
+    {
+        true => Ok(()),
+        false => public_only(graph, policy, action),
+    };
+    write(&node, &first, "hiddenword", paths(&["/a"], false));
+    write(&node, &second, "keptword", paths(&["/a"], false));
+    node.flush_search_updates().unwrap();
+    crate::commit_tests::stop_search(&node);
+    let old = (&first, "hiddenword");
+    assert_eq!(hits(&node, &AllowAllAuthorizer, old), [1; 4]);
+    assert_eq!(hits(&node, &public_only, old), [0; 4]);
+
+    // The index does not follow yet: more people may read the new text, but not the old one.
+    write(&node, &first, "sharedword", paths(&["/a", "/b"], false));
+    assert_eq!(hits(&node, &member, old), [0; 4]);
+    write(&node, &first, "openword", paths(&["/a"], true));
+    for auth in [&public_only as &dyn Authorizer, &member] {
+        assert_eq!(hits(&node, auth, old), [0; 4]);
+    }
+    assert_eq!(hits(&node, &AllowAllAuthorizer, old), [1; 4]);
+    // A graph whose policy alone changes comes to its new readers with the index, too.
+    let public = paths(&["/a"], true);
+    node.store.set_graph_policy(&second, &public).unwrap();
+    assert_eq!(hits(&node, &public_only, (&second, "keptword")), [0; 4]);
+    drop(node);
+
+    let node = CraqleNode::open(directory.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    for (word, count) in [
+        ((&first, "openword"), 1),
+        (old, 0),
+        ((&second, "keptword"), 1),
+    ] {
+        assert_eq!(hits(&node, &public_only, word), [count; 4], "{word:?}");
+    }
+    // Who loses the right to read finds nothing at once.
+    let private = paths(&["/a"], false);
+    node.store.set_graph_policy(&second, &private).unwrap();
+    assert_eq!(hits(&node, &public_only, (&second, "keptword")), [0; 4]);
 }

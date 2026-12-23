@@ -4000,11 +4000,7 @@ impl CraqleNode {
     /// Missing or denying policy hides a graph; a policy read error fails the query.
     pub fn query(&self, auth: &dyn Authorizer, sparql: &str) -> Result<QueryResults> {
         let policy = PolicyVisibility::new(&self.store, auth);
-        let results = self
-            .sparql
-            .query_snapshot(sparql, &|snapshot, graph: &GraphId| {
-                policy.visible(snapshot, graph)
-            });
+        let results = self.sparql.query_snapshot(sparql, &policy);
         policy.finish(results.map_err(CraqleError::from))
     }
 
@@ -4028,7 +4024,7 @@ impl CraqleNode {
                 sparql: request.sparql,
                 options: request.options,
             },
-            &|snapshot, graph: &GraphId| policy.visible(snapshot, graph),
+            &policy,
         );
         let (prepared, execution) = policy.finish(execution.map_err(CraqleError::from))?;
         Ok(scoped_execution(auth, &prepared, execution))
@@ -4057,13 +4053,9 @@ impl CraqleNode {
         options: &QueryOptions,
     ) -> Result<QueryExecution> {
         let policy = PolicyVisibility::new(&self.store, auth);
-        let execution = self.sparql.execute_prepared_snapshot(
-            query,
-            &|snapshot, graph: &GraphId| policy.visible(snapshot, graph),
-            options,
-            Duration::ZERO,
-            true,
-        );
+        let execution =
+            self.sparql
+                .execute_prepared_snapshot(query, &policy, options, Duration::ZERO, true);
         let execution = policy.finish(execution.map_err(CraqleError::from))?;
         Ok(scoped_execution(auth, query, execution))
     }
@@ -4076,11 +4068,9 @@ impl CraqleNode {
         options: &QueryOptions,
     ) -> Result<QueryPlan> {
         let policy = PolicyVisibility::new(&self.store, auth);
-        let plan = self.sparql.explain_prepared_snapshot(
-            query,
-            &|snapshot, graph: &GraphId| policy.visible(snapshot, graph),
-            options,
-        );
+        let plan = self
+            .sparql
+            .explain_prepared_snapshot(query, &policy, options);
         let plan = policy.finish(plan.map_err(CraqleError::from))?;
         Ok(scoped_plan(auth, query, plan))
     }
@@ -4209,11 +4199,11 @@ impl CraqleNode {
             return Ok(Vec::new());
         }
         let readable = Mutex::new(ReadableGraphs::new(self, scope.auth));
-        let allows = |graph: &str| {
+        let allows = |graph: &str, indexed: &[u8]| {
             readable
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .allows(graph)
+                .allows_indexed(graph, indexed)
         };
         let hits = self.search.search_checked(
             search::AuthorizedQuery {
@@ -4274,7 +4264,7 @@ impl CraqleNode {
             None
         };
         let readable = Mutex::new(ReadableGraphs::new(self, auth));
-        let allows = |graph: &str| {
+        let allows = |graph: &str, indexed: &[u8]| {
             let selected = selected.as_ref().map_or_else(
                 || {
                     req.graphs
@@ -4289,7 +4279,7 @@ impl CraqleNode {
             readable
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .allows(graph)
+                .allows_indexed(graph, indexed)
         };
         let hits = self.search.search_checked(
             search::AuthorizedQuery {
@@ -5059,6 +5049,20 @@ impl<'a> PolicyVisibility<'a> {
         }
     }
 
+    /// Turns any request that could not read required policy into that error.
+    fn finish<T>(self, result: Result<T>) -> Result<T> {
+        match self
+            .failure
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            Some(error) => Err(error.into()),
+            None => result,
+        }
+    }
+}
+
+impl sparql::Visibility for PolicyVisibility<'_> {
     /// Hides a graph without readable permission; a failed read also hides it until `finish`.
     fn visible(&self, snapshot: &store::StoreReadSnapshot, graph: &GraphId) -> bool {
         match snapshot.graph_policy(self.store, graph) {
@@ -5074,16 +5078,8 @@ impl<'a> PolicyVisibility<'a> {
         }
     }
 
-    /// Turns any request that could not read required policy into that error.
-    fn finish<T>(self, result: Result<T>) -> Result<T> {
-        match self
-            .failure
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            Some(error) => Err(error.into()),
-            None => result,
-        }
+    fn reads(&self, graph: &GraphId, policy: &GraphPolicy) -> bool {
+        self.auth.authorize(graph, policy, Action::Read).is_ok()
     }
 }
 
@@ -5183,7 +5179,8 @@ struct ReadableGraphs<'a> {
     node: &'a CraqleNode,
     auth: &'a dyn Authorizer,
     snapshot: store::StoreReadSnapshot,
-    memo: cache::BoundedCache<String, bool>,
+    /// The policies of the graphs that the caller may read.
+    memo: cache::BoundedCache<String, Option<Arc<[u8]>>>,
 }
 
 impl<'a> ReadableGraphs<'a> {
@@ -5197,19 +5194,36 @@ impl<'a> ReadableGraphs<'a> {
     }
 
     fn allows(&mut self, graph_id: &str) -> Result<bool> {
-        if let Some(readable) = self.memo.get_cloned(graph_id) {
-            return Ok(readable);
+        Ok(self.policy(graph_id)?.is_some())
+    }
+
+    /// Whether the caller may read the graph now and could read the text that the index has of
+    /// it, which was read under the policy `indexed`.
+    fn allows_indexed(&mut self, graph_id: &str, indexed: &[u8]) -> Result<bool> {
+        let Some(policy) = self.policy(graph_id)? else {
+            return Ok(false);
+        };
+        Ok(*policy == *indexed || self.reads(&GraphId::new(graph_id), indexed))
+    }
+
+    fn reads(&self, graph: &GraphId, indexed: &[u8]) -> bool {
+        let policy = GraphPolicy::from_index(indexed);
+        self.auth.authorize(graph, &policy, Action::Read).is_ok()
+    }
+
+    /// The policy of a graph that the caller may read.
+    fn policy(&mut self, graph_id: &str) -> Result<Option<Arc<[u8]>>> {
+        if let Some(policy) = self.memo.get_cloned(graph_id) {
+            return Ok(policy);
         }
         let graph = GraphId::new(graph_id);
-        let readable = self
-            .snapshot
-            .graph_policy(&self.node.store, &graph)?
-            .is_some_and(|policy| self.auth.authorize(&graph, &policy, Action::Read).is_ok());
-        self.memo.insert(
-            graph_id.to_owned(),
-            readable,
-            graph_id.len().saturating_mul(2),
-        );
+        let policy = self.snapshot.graph_policy(&self.node.store, &graph)?;
+        let readable =
+            policy.filter(|policy| self.auth.authorize(&graph, policy, Action::Read).is_ok());
+        let readable = readable.map(|policy| Arc::<[u8]>::from(policy.index_bytes()));
+        let bytes = graph_id.len() * 2 + readable.as_ref().map_or(0, |policy| policy.len());
+        self.memo
+            .insert(graph_id.to_owned(), readable.clone(), bytes);
         Ok(readable)
     }
 }

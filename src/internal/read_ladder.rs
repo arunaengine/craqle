@@ -243,7 +243,9 @@ fn read_ladder() {
                     sparql,
                     options: &options,
                 },
-                &|snapshot, graph| snapshot.graph_policy(&store, graph).unwrap().is_some(),
+                &|snapshot: &crate::store::StoreReadSnapshot, graph: &GraphId| {
+                    snapshot.graph_policy(&store, graph).unwrap().is_some()
+                },
             )
             .unwrap();
         match execution.results {
