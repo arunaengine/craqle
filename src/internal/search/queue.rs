@@ -54,7 +54,6 @@ pub(crate) struct ManifestPage {
     pub(crate) entries: Vec<ManifestRow>,
     pub(crate) next: Option<TermId>,
     pub(crate) remaining: bool,
-    pub(crate) bytes: usize,
     pub(crate) oversized: Option<OversizedSource>,
 }
 

@@ -69,6 +69,7 @@ const PREFIX_CHARS: usize = 3;
 const PREFIX_BOOST: Score = 0.0;
 const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v6";
 const INDEX_ID_FILE: &str = ".craqle-index-id";
+#[cfg(test)]
 const DIRECT_GENERATION: GenerationId = GenerationId(1);
 const GENERATION_FIELD: &str = "doc_generation";
 const GENERATION_SCOPE_FIELD: &str = "generation_scope";

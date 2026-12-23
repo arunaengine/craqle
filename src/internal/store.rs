@@ -11239,7 +11239,6 @@ impl GraphStore {
             entries,
             next,
             remaining,
-            bytes,
             oversized,
         })
     }
