@@ -1038,7 +1038,7 @@ mod tests {
     use crate::store::GraphStore;
     use crate::{
         AllowAllAuthorizer, Batch, CraqleNode, CraqleRequestDurability, GraphId, GraphPolicy,
-        MaterializedQuadChange, MutationStatus,
+        MaterializedQuadChange, MutationStatus, RoCrateWrite,
     };
 
     const WAL: CraqleRequestDurability = CraqleRequestDurability::WalAlreadyDurable;
@@ -1049,9 +1049,55 @@ mod tests {
         [store.graph_rows.iter().count(), quads]
     }
 
+    fn crate_graph() -> GraphId {
+        GraphId::new("https://example.org/crate/")
+    }
+
+    /// A document with `files` files, whose graph has about four quads for each.
+    fn write_crate(node: &CraqleNode, files: u64) {
+        let graph = crate_graph();
+        let names: Vec<_> = (0..files).map(|file| format!("file{file}.txt")).collect();
+        let parts: Vec<_> = (names.iter())
+            .map(|name| serde_json::json!({"@id": name}))
+            .collect();
+        let mut entities = vec![
+            serde_json::json!({"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+                "about": {"@id": graph.as_str()}}),
+            serde_json::json!({"@id": graph.as_str(), "@type": "Dataset", "hasPart": parts,
+                "name": format!("With {files} files"), "description": "Any size",
+                "datePublished": "2026-12-23",
+                "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}),
+        ];
+        entities.extend(names.iter().map(|name| {
+            serde_json::json!({"@id": name, "@type": "File", "name": name, "contentSize": "7"})
+        }));
+        let document = serde_json::json!({
+            "@context": "https://w3id.org/ro/crate/1.2/context",
+            "@graph": entities,
+        });
+        let write = RoCrateWrite {
+            graph,
+            jsonld: &document.to_string(),
+            policy: GraphPolicy::default(),
+            durability: WAL,
+            actor: None,
+            commit: None,
+        };
+        node.apply_rocrate_with(&AllowAllAuthorizer, write).unwrap();
+    }
+
     fn assert_agree(nodes: &[CraqleNode], batches: &[&Batch]) {
         for node in &nodes[1..] {
             assert_same(node, &nodes[0]);
+            let export = |node: &CraqleNode| match node.contains_graph(&crate_graph()).unwrap() {
+                true => Some(
+                    node.export_rocrate(&AllowAllAuthorizer, &crate_graph())
+                        .unwrap(),
+                ),
+                false => None,
+            };
+            assert_eq!(export(node), export(&nodes[0]));
             assert_eq!(
                 node.graphs().unwrap().len(),
                 nodes[0].graphs().unwrap().len()
@@ -1111,7 +1157,7 @@ mod tests {
     /// graph is one row, many rows or changes between both, also after the node was opened again.
     #[test]
     fn forms_agree() {
-        const LIMITS: [usize; 3] = [0, 12, 128];
+        const LIMITS: [usize; 3] = [0, 16, 128];
         each_database(|folder, kind| {
             let database = open_database(folder, kind);
             let open = |limit: usize| {
@@ -1129,6 +1175,9 @@ mod tests {
             assert_agree(&nodes, &batches);
             let [wide, _, small] = &nodes;
             assert_eq!(forms(&small.store), [SHARED_GRAPHS as usize, 0]);
+            write_crate(wide, 1);
+            write_crate(&nodes[1], 1);
+            write_crate(small, 1);
             assert!(forms(&wide.store)[1] > 0);
 
             let mut choices = Choices(77);
@@ -1158,9 +1207,11 @@ mod tests {
                     public: round % 2 == 0,
                     permission_paths: vec![format!("/round/{round}")],
                 };
-                let kind = choices.below(6);
+                let kind = choices.below(7);
+                let files = choices.below(9);
                 for node in &nodes {
                     match kind {
+                        2 => write_crate(node, files),
                         0 => node.store.set_graph_policy(&graph, &policy).unwrap(),
                         1 => {
                             let mut change = node.begin_change([graph.clone()]).unwrap();
@@ -1206,6 +1257,77 @@ mod tests {
         });
     }
 
+    /// While a graph changes its form again and again, every read finds all of it, whether it
+    /// reads the last commit or a snapshot.
+    #[test]
+    fn readers_see_forms() {
+        each_database(|folder, kind| {
+            let database = open_database(folder, kind);
+            let node = open_node(&database, "graphs/").unwrap();
+            node.store.set_row_quads(4);
+            let graph = GraphId::new("urn:test:flips");
+            let quad = |index: usize| {
+                let value = format!("urn:test:value:{index}");
+                insert(&graph, ["urn:test:s", "urn:test:p", &value])
+            };
+            node.apply_unchecked(&graph, vec![quad(0)]).unwrap();
+            let policy = GraphPolicy {
+                public: true,
+                permission_paths: vec!["/flips".to_owned()],
+            };
+            node.store.set_graph_policy(&graph, &policy).unwrap();
+            let id = super::super::hash_term(&crate::EncodedTerm::from_named_node(&graph.0));
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let mut seen = std::collections::BTreeSet::new();
+            std::thread::scope(|scope| {
+                for _ in 0..3 {
+                    scope.spawn(|| {
+                        while !done.load(Ordering::SeqCst) {
+                            assert_eq!(node.store.graph_policy(&graph).unwrap(), policy);
+                            assert!(node.store.contains_graph(&graph).unwrap());
+                            let quads = node.graph_snapshot(&graph).unwrap().quads;
+                            assert!(!quads.is_empty(), "a snapshot lost the graph");
+                            let mut count = 0;
+                            let visit = |_| {
+                                count += 1;
+                                Ok::<_, crate::store::StoreError>(())
+                            };
+                            node.store.visit_graph_quads(id, visit).unwrap();
+                            assert!(count > 0, "a scan lost the graph");
+                        }
+                    });
+                }
+                for _ in 0..60 {
+                    node.apply_unchecked(&graph, (1..6).map(quad).collect())
+                        .unwrap();
+                    seen.insert(forms(&node.store).map(|count| count > 0));
+                    let removed = (1..6).map(|index| delete(quad(index)));
+                    node.apply_unchecked(&graph, removed.collect()).unwrap();
+                    seen.insert(forms(&node.store).map(|count| count > 0));
+                }
+                done.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(seen.len(), 2, "the graph kept its form: {seen:?}");
+        });
+    }
+
+    fn delete(change: MaterializedQuadChange) -> MaterializedQuadChange {
+        match change {
+            MaterializedQuadChange::Insert {
+                graph,
+                subject,
+                predicate,
+                object,
+            } => MaterializedQuadChange::Delete {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+            delete => delete,
+        }
+    }
+
     /// A large graph of the earlier format stays readable, and a graph that a single commit makes
     /// too large gets rows of its own at once. One of long texts does so with few quads.
     #[test]
@@ -1226,20 +1348,7 @@ mod tests {
         assert_eq!(forms(&node.store), [1, 0]);
         write(&node, ROW_QUADS..ROW_QUADS + 1);
         assert_eq!(forms(&node.store), [0, ROW_QUADS + 1]);
-        let remove = |index: usize| match quad(index) {
-            MaterializedQuadChange::Insert {
-                graph,
-                subject,
-                predicate,
-                object,
-            } => MaterializedQuadChange::Delete {
-                graph,
-                subject,
-                predicate,
-                object,
-            },
-            delete => delete,
-        };
+        let remove = |index: usize| delete(quad(index));
         let few = ROW_QUADS / SHRINK_PART;
         let removed = (few + 1..ROW_QUADS + 1).map(remove).collect();
         node.apply_unchecked(&graph, removed).unwrap();
