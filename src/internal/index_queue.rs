@@ -612,18 +612,15 @@ impl GraphStore {
             // Settled rows below this number may still slow down a scan.
             self.follower.rows().last = decode_position(&row).1;
         }
+        // The opening settles these rows, and with them their texts, before anybody can read.
         for row in self.qv2_meta.prefix([QV_DEBT_TAG]) {
-            let (key, value) = row.into_inner()?;
+            let key = row.key()?;
             // An earlier version named no graph, and its rows settle for all graphs at once.
             let graph = queue_graph(&key).unwrap_or(TermId(0));
             if let Some(number) = row_number(&key) {
                 let mut rows = self.follower.rows();
                 rows.last = rows.last.max(number);
                 rows.insert(number, graph);
-                drop(rows);
-                let owed = OwedChange::decode(graph, &value);
-                let texts = owed.map(|owed| owed.texts).unwrap_or_default();
-                self.follower.texts.add(queue_key(number, graph), texts);
             }
         }
         Ok(())

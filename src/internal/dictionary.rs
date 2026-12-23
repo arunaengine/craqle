@@ -77,6 +77,19 @@ impl TermRow {
         Ok(Self { ids, text })
     }
 
+    /// The text in the bytes of a row.
+    #[inline]
+    pub(super) fn text_in(bytes: &[u8]) -> Result<&[u8]> {
+        if bytes.first() != Some(&ROW_MARK) {
+            return Ok(bytes);
+        }
+        let mut input = Input::new(bytes, 1);
+        for _ in 0..2 {
+            input.number().ok_or_else(damaged)?;
+        }
+        Ok(&bytes[input.at..])
+    }
+
     /// What `face` shows of the row.
     pub(super) fn show(self, face: Face) -> Option<ByteView> {
         match face {
@@ -284,7 +297,7 @@ mod tests {
     /// A term reads the same before and after the index wrote its row, also after a hard stop in
     /// between. The row then holds the text and the id.
     #[test]
-    fn texts_wait_for_index() {
+    fn texts_await_index() {
         each_database(|folder, kind| {
             let graph = graph("waits");
             {

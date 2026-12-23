@@ -64,6 +64,8 @@ mod dictionary;
 mod graph_rows;
 #[path = "index_queue.rs"]
 mod index_queue;
+#[path = "pages.rs"]
+mod pages;
 #[path = "reading.rs"]
 mod reading;
 #[path = "receipts.rs"]
@@ -3372,7 +3374,7 @@ impl StoreReadSnapshot {
         Ok(record)
     }
 
-    /// Reads all graph metadata, clock and diagnostics records with three range scans. Keeps
+    /// Reads all graph metadata, clock and diagnostics records with few range scans. Keeps
     /// nothing and returns `false` past `limit` graphs or the byte cap, bounding the work.
     pub(crate) fn prefetch_graph_records(&self, store: &GraphStore, limit: usize) -> Result<bool> {
         if self.graph_records_complete.get() {
@@ -3380,24 +3382,19 @@ impl StoreReadSnapshot {
         }
         let mut bytes = 0_usize;
         let mut records = Vec::new();
-        for prefix in [
-            GRAPH_META_PREFIX,
-            GRAPH_CLOCK_PREFIX,
-            GRAPH_DIAGNOSTICS_PREFIX,
-        ] {
-            let mut graphs = 0_usize;
-            for guard in self.snapshot.prefix(&store.graphs, [prefix]) {
-                let (key, value) = guard.into_inner()?;
-                let Ok(key) = <[u8; 17]>::try_from(key.as_ref()) else {
-                    continue;
-                };
-                graphs += 1;
-                bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
-                if graphs > limit || bytes > PREFETCH_RECORD_BYTES {
-                    return Ok(false);
-                }
-                records.push((key, value));
+        let mut graphs = HashMap::<u8, usize>::new();
+        for guard in self.snapshot.graph_states(&store.graphs) {
+            let (key, value) = guard.into_inner()?;
+            let Ok(key) = <[u8; 17]>::try_from(key.as_ref()) else {
+                continue;
+            };
+            let graphs = graphs.entry(key[0]).or_default();
+            *graphs += 1;
+            bytes = bytes.saturating_add(key.len()).saturating_add(value.len());
+            if *graphs > limit || bytes > PREFETCH_RECORD_BYTES {
+                return Ok(false);
             }
+            records.push((key, value));
         }
         let mut memo = self.graph_records.borrow_mut();
         for (key, value) in records {
@@ -3452,10 +3449,14 @@ impl StoreReadSnapshot {
         term: &EncodedTerm,
     ) -> Result<Option<TermId>> {
         let id = hash_term(term);
+        let text = term.0.as_bytes();
+        if self.snapshot.has_text(&store.terms, id, text)? {
+            return Ok(Some(id));
+        }
         let Some(existing) = self.snapshot.get(&store.terms, id.to_be_bytes())? else {
             return Ok(None);
         };
-        if existing.as_ref() == term.0.as_bytes() {
+        if existing.as_ref() == text {
             return Ok(Some(id));
         }
         Err(StoreError::TermCollision {
@@ -8083,10 +8084,10 @@ impl GraphStore {
         let in_blocks =
             |name: &str, shape| rows(name, blocks).map(|rows| Keyspace::of_blocks(rows, shape));
         let order = |name: &str| in_blocks(name, Shape::Order);
-        let names = |name: &str| in_blocks(name, Shape::Name);
+        let names = |name: &str| rows(name, point_read_heavy).map(Keyspace::of_names);
         let counters = |slot: &str| -> Result<Keyspace> {
             let meta = rows(&format!("{slot}_meta"), point_read_heavy)?;
-            let counts = rows(&format!("{slot}_counts"), blocks)?;
+            let counts = rows(&format!("{slot}_counts"), point_read_heavy)?;
             Ok(Keyspace::with_counters(meta, counts))
         };
 
@@ -8101,6 +8102,7 @@ impl GraphStore {
             heads: rows("log", write_heavy)?,
             quads: rows("quads", small_rows)?,
             dirty: rows("search_dirty", blocks)?,
+            large: graph_rows::LargeGraphs::default(),
             database: db.clone(),
         });
         let quads = Keyspace::of_graphs(spaces.quads.clone(), Part::Quads, &spaces);

@@ -213,8 +213,7 @@ impl State for Lent {
         spaces: &GraphSpaces,
         graph: GraphKey,
     ) -> commonstorage::Result<Option<GraphRow>> {
-        let read = || self.read().get(&spaces.rows, graph);
-        self.rows.get_or(graph, read)
+        self.rows.in_change(&self.read(), (spaces, graph))
     }
 }
 

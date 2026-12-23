@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use commonstorage::{
@@ -12,6 +13,7 @@ use commonstorage::{
 
 use super::blocks::{BlockChanges, Shape, write_blocks};
 use super::dictionary::{TermChanges, write_terms};
+use super::pages::{CountChanges, NameChanges, id_of, write_counts, write_names};
 use super::receipts::write_slot;
 use super::{
     GRAPH_CLOCK_PREFIX, GRAPH_DIAGNOSTICS_PREFIX, GRAPH_META_PREFIX, LOG_HEAD_PREFIX, decode_dots,
@@ -36,6 +38,8 @@ const CLOCK: usize = 0;
 const DIAGNOSTICS: usize = 2;
 /// Rows that a snapshot keeps for its next reads.
 const KEPT_ROWS: usize = 8;
+/// Places for graphs that seem to be large.
+const LARGE_PLACES: usize = 4_096;
 
 pub(super) type GraphKey = [u8; 16];
 /// Subject, predicate and object of a quad.
@@ -61,7 +65,12 @@ pub(super) struct GraphSpaces {
     pub(super) quads: commonstorage::Keyspace,
     /// Search work of graphs in blocks, which the keyspace of the state shows with its own rows.
     pub(super) dirty: commonstorage::Keyspace,
+    pub(super) large: LargeGraphs,
 }
+
+/// Graphs that had rows of their own when they were read last. It may be wrong or forget some, so
+/// it only tells where to look first.
+pub(super) struct LargeGraphs(Vec<AtomicU64>);
 
 /// The one row of a graph, read in place.
 #[derive(Clone)]
@@ -91,9 +100,9 @@ struct GraphEdit {
     quads: BTreeMap<QuadTail, Vec<Dot>>,
 }
 
-/// The rows last read, with `None` for graphs that are not one row.
+/// The rows last read, with `None` for graphs that are not one row. Each has one place there.
 #[derive(Default)]
-pub(super) struct RowCache(Mutex<Vec<(GraphKey, Option<GraphRow>)>>);
+pub(super) struct RowCache(Mutex<[Option<(GraphKey, Option<GraphRow>)>; KEPT_ROWS]>);
 
 /// Both ends of a range of keys.
 #[derive(Clone)]
@@ -167,7 +176,7 @@ impl Bounds {
         Self(bounds.0.map(<[u8]>::to_vec), bounds.1.map(<[u8]>::to_vec))
     }
 
-    fn is_before(&self, key: &[u8]) -> bool {
+    pub(super) fn is_before(&self, key: &[u8]) -> bool {
         match &self.0 {
             Bound::Included(lower) => key < lower.as_slice(),
             Bound::Excluded(lower) => key <= lower.as_slice(),
@@ -175,7 +184,7 @@ impl Bounds {
         }
     }
 
-    fn is_behind(&self, key: &[u8]) -> bool {
+    pub(super) fn is_behind(&self, key: &[u8]) -> bool {
         match &self.1 {
             Bound::Included(upper) => key > upper.as_slice(),
             Bound::Excluded(upper) => key >= upper.as_slice(),
@@ -270,6 +279,20 @@ impl GraphRow {
             quads,
             bytes,
         })
+    }
+
+    /// The row of a graph that has none, so that nobody looks for its parts elsewhere.
+    fn of_nothing() -> Self {
+        let table = Table { start: 0, count: 0 };
+        Self {
+            bytes: ByteView::default(),
+            actors: table,
+            terms: table,
+            state: [None; 3],
+            shares_clock: false,
+            heads: table,
+            quads: table,
+        }
     }
 
     /// The value of a key within the graph.
@@ -574,22 +597,80 @@ impl RowCache {
         graph: GraphKey,
         read: impl FnOnce() -> Result<Option<ByteView>>,
     ) -> Result<Option<GraphRow>> {
-        let kept = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, row)) = kept().iter().find(|(known, _)| *known == graph) {
-            return Ok(row.clone());
+        if let Some(known) = self.kept(graph) {
+            return Ok(known);
         }
         let row = read()?.map(GraphRow::open).transpose()?;
         self.put(graph, row.clone());
         Ok(row)
     }
 
+    /// The row of `graph` in a transaction. A graph without any rows counts as an empty one.
+    pub(super) fn in_change(
+        &self,
+        tx: &WriteTransaction,
+        (spaces, graph): (&GraphSpaces, GraphKey),
+    ) -> Result<Option<GraphRow>> {
+        if let Some(known) = self.kept(graph) {
+            return Ok(known);
+        }
+        let row = match tx.get(&spaces.rows, graph)? {
+            Some(row) => Some(GraphRow::open(row)?),
+            None if has_rows(tx, spaces, graph)? => None,
+            None => Some(GraphRow::of_nothing()),
+        };
+        self.put(graph, row.clone());
+        Ok(row)
+    }
+
+    fn kept(&self, graph: GraphKey) -> Option<Option<GraphRow>> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (known, row) = kept[place_of(graph)].as_ref()?;
+        (*known == graph).then(|| row.clone())
+    }
+
     fn put(&self, graph: GraphKey, row: Option<GraphRow>) {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.retain(|(known, _)| *known != graph);
-        if kept.len() == KEPT_ROWS {
-            kept.remove(0);
-        }
-        kept.push((graph, row));
+        kept[place_of(graph)] = Some((graph, row));
+    }
+}
+
+/// Graphs are hashes, so any part of their key spreads them evenly.
+fn place_of(graph: GraphKey) -> usize {
+    usize::from(graph[0]) % KEPT_ROWS
+}
+
+impl Default for LargeGraphs {
+    fn default() -> Self {
+        let places = (0..LARGE_PLACES).map(|_| AtomicU64::new(0));
+        Self(places.collect())
+    }
+}
+
+impl LargeGraphs {
+    /// The place of a graph and the number that stands for it there.
+    fn split(graph: GraphKey) -> (usize, u64) {
+        let [high, low] = graph.as_chunks::<8>().0 else {
+            return (0, 0);
+        };
+        let place = u64::from_be_bytes(*low) % LARGE_PLACES as u64;
+        (place as usize, u64::from_be_bytes(*high))
+    }
+
+    #[inline]
+    pub(super) fn has(&self, graph: GraphKey) -> bool {
+        let (place, number) = Self::split(graph);
+        self.0[place].load(Ordering::Relaxed) == number
+    }
+
+    pub(super) fn forget(&self, graph: GraphKey) {
+        let (place, _) = Self::split(graph);
+        self.0[place].store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn note(&self, graph: GraphKey) {
+        let (place, number) = Self::split(graph);
+        self.0[place].store(number, Ordering::Relaxed);
     }
 }
 
@@ -672,9 +753,8 @@ impl Iterator for RowScan {
     }
 }
 
-/// Writes the rows of the store where they belong: those of a small graph into its one row, those
-/// of the query index into their blocks, and all others as they are. A graph changes its form here
-/// when its size asks for it.
+/// Writes the rows of the store where they belong: into the one row of a small graph, a block or a
+/// page, or as they are. A graph changes its form here when its size asks for it.
 pub(super) fn place_rows(
     tx: &mut WriteTransaction,
     rows: Vec<RowWrite>,
@@ -685,6 +765,8 @@ pub(super) fn place_rows(
     let mut blocks = BTreeMap::<String, (commonstorage::Keyspace, Shape, BlockChanges)>::new();
     let mut terms = TermChanges::new();
     let mut dictionary = None;
+    let mut names = BTreeMap::<String, (super::Keyspace, NameChanges)>::new();
+    let mut counts = BTreeMap::<String, (commonstorage::Keyspace, CountChanges)>::new();
     let mut queued = BlockChanges::<6>::new();
     let mut queue = None;
     for row in rows {
@@ -692,6 +774,21 @@ pub(super) fn place_rows(
             let (space, key, value) = row;
             terms.entry(key).or_default().note(face, value)?;
             dictionary = Some(space);
+        } else if row.0.has_names() {
+            let (space, key, value) = row;
+            let id = id_of(&key).ok_or_else(misshapen)?;
+            let name = value.map(|name| (*name).try_into().map_err(|_| misshapen()));
+            let place = space.committed().name().to_owned();
+            let place = names.entry(place).or_insert((space, NameChanges::new()));
+            place.1.insert(id, name.transpose()?);
+        } else if let Some(space) = row.0.counts_of(&row.1) {
+            let place = counts.entry(space.name().to_owned());
+            let place = place.or_insert_with(|| (space.clone(), CountChanges::new()));
+            let value = row
+                .2
+                .map(|value| (*value).try_into().map_err(|_| misshapen()));
+            let value = value.transpose()?.map(u64::from_be_bytes);
+            place.1.insert(row.1, value);
         } else if row.0.is_queue() {
             let key = Shape::Queue.key(&row.1).ok_or_else(misshapen)?;
             queued.insert(key, row.2.map(|_| 0));
@@ -720,6 +817,12 @@ pub(super) fn place_rows(
     for (space, shape, changes) in blocks.values() {
         write_blocks(tx, (space, *shape), changes)?;
     }
+    for (space, changes) in names.into_values() {
+        write_names(tx, space.committed(), changes)?;
+    }
+    for (space, changes) in counts.into_values() {
+        write_counts(tx, &space, changes)?;
+    }
     if let Some(dictionary) = dictionary {
         write_terms(tx, dictionary.committed(), terms)?;
     }
@@ -730,8 +833,8 @@ pub(super) fn place_rows(
         return Ok(());
     };
     for (graph, writes) in graphs {
-        let known = cache.get_or(graph, || tx.get(&spaces.rows, graph))?;
-        if known.is_none() && has_rows(tx, &spaces, graph)? {
+        let known = cache.in_change(tx, (&spaces, graph))?;
+        let Some(row) = known else {
             let shrinks = |row: &RowWrite| row.0.part() == Some(Part::Quads) && row.2.is_none();
             let shrinks = writes.iter().any(shrinks);
             writes.into_iter().for_each(|row| write_row(tx, row));
@@ -745,11 +848,9 @@ pub(super) fn place_rows(
                 }
             }
             continue;
-        }
-        let mut edit = match &known {
-            Some(row) => GraphEdit::of_row(row)?,
-            None => GraphEdit::default(),
         };
+        let is_stored = !row.bytes.is_empty();
+        let mut edit = GraphEdit::of_row(&row)?;
         for (space, key, value) in &writes {
             let part = space.part().ok_or_else(damaged)?;
             let (_, rest) = part.split(key).ok_or_else(damaged)?;
@@ -763,10 +864,10 @@ pub(super) fn place_rows(
                 tx.insert(&spaces.rows, graph, bytes);
             }
             large => {
-                if known.is_some() {
+                if is_stored {
                     tx.remove(&spaces.rows, graph);
-                    cache.put(graph, None);
                 }
+                cache.put(graph, large.is_none().then(GraphRow::of_nothing));
                 if large.is_some() {
                     edit.write_apart(tx, &spaces, graph);
                 }
