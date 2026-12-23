@@ -18,13 +18,14 @@ use std::time::Instant;
 use crate::cache::BoundedCache;
 #[cfg(test)]
 use crate::cache::CacheStatistics;
+use crate::core::CrateRenderHints as RenderHints;
+#[cfg(test)]
+use crate::core::EventId;
 use crate::core::{
     ActorId, Batch, ContextTag, Dot, EncodedTerm, GraphDiagnostics, GraphId, GraphPolicy,
     GraphReplicaSnapshot, GraphTombstone, PolicyTag, SnapshotQuadState, TaggedGraphPolicy,
     TaggedRenderHints, VectorClock,
 };
-#[cfg(test)]
-use crate::core::{CrateRenderHints as RenderHints, EventId};
 use crate::memory::{MemoryBudget, MemoryLease};
 use crate::qv_gate::QvCommitGate;
 #[cfg(feature = "search")]
@@ -1374,6 +1375,54 @@ impl PendingPublish {
 struct StoredDiagnostics {
     diagnostics: GraphDiagnostics,
     at_clock: VectorClock,
+}
+
+/// The state rows of one graph, read together once for a change of it.
+pub(crate) struct GraphState {
+    pub(crate) id: TermId,
+    meta: Option<StoredGraphMeta>,
+    pub(crate) clock: VectorClock,
+    diagnostics: Option<StoredDiagnostics>,
+    pub(crate) tombstone: Option<GraphTombstone>,
+}
+
+impl GraphState {
+    pub(crate) fn exists(&self) -> bool {
+        self.meta.is_some()
+    }
+
+    /// Render hints under the next tag of `actor`, or `None` if the graph has them already.
+    pub(crate) fn changed_hints(
+        &self,
+        desired: RenderHints,
+        actor: ActorId,
+    ) -> Option<TaggedRenderHints> {
+        let meta = self.meta.as_ref();
+        let context = meta.and_then(|meta| meta.rocrate_context.as_ref());
+        let license = meta.and_then(|meta| {
+            let license = meta.rocrate_license.as_ref();
+            license.zip(meta.rocrate_license_digest.as_ref())
+        });
+        let wanted = desired
+            .license
+            .as_ref()
+            .zip(desired.license_digest.as_ref());
+        if context == desired.context.as_ref() && license == wanted {
+            return None;
+        }
+        let previous = meta.map(|meta| meta.context_tag).unwrap_or_default();
+        Some(TaggedRenderHints {
+            tag: ContextTag::next_local(previous, actor),
+            hints: desired,
+        })
+    }
+}
+
+/// What a change writes into the metadata of its graph.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MetaChange<'a> {
+    pub(crate) policy: Option<&'a TaggedGraphPolicy>,
+    pub(crate) hints: Option<&'a TaggedRenderHints>,
 }
 
 /// Interned vocabulary ids used by orphan detection; `None` means absent.
@@ -2928,6 +2977,62 @@ fn scan_graph_snapshot(
         bytes,
         oversized,
     })
+}
+
+/// Finds data entities that no `hasPart` path from the root reaches.
+struct OrphanSearch {
+    root: TermId,
+    vocab: OrphanVocab,
+    entities: HashSet<TermId>,
+    parts: HashMap<TermId, Vec<TermId>>,
+}
+
+impl OrphanSearch {
+    fn new(root: TermId) -> Self {
+        // A term id is a hash of the term, so these need no lookup.
+        let id = |node: oxrdf::NamedNode| Some(hash_term(&EncodedTerm::from_named_node(&node)));
+        Self {
+            root,
+            vocab: OrphanVocab {
+                rdf_type: id(crate::core::vocab::rdf_type()),
+                data_types: [
+                    id(crate::core::vocab::schema_dataset()),
+                    id(crate::core::vocab::schema_media_object()),
+                ],
+                has_part: id(crate::core::vocab::schema_has_part()),
+            },
+            entities: HashSet::new(),
+            parts: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, quad: EncodedQuad) {
+        if self.vocab.has_part == Some(quad.predicate) {
+            self.parts
+                .entry(quad.subject)
+                .or_default()
+                .push(quad.object);
+            self.entities.extend([quad.subject, quad.object]);
+        }
+        if self.vocab.rdf_type == Some(quad.predicate)
+            && self.vocab.data_types.contains(&Some(quad.object))
+        {
+            self.entities.insert(quad.subject);
+        }
+    }
+
+    fn finish(mut self) -> HashSet<TermId> {
+        let mut next = vec![self.root];
+        self.entities.remove(&self.root);
+        while let Some(current) = next.pop() {
+            for part in self.parts.remove(&current).into_iter().flatten() {
+                if self.entities.remove(&part) {
+                    next.push(part);
+                }
+            }
+        }
+        self.entities
+    }
 }
 
 impl IndexVerifyBuilder {
@@ -8328,6 +8433,137 @@ impl GraphStore {
         Ok(())
     }
 
+    /// Reads the state rows of a graph as one set. The caller holds the graph guard.
+    pub(crate) fn load_graph(&self, graph: &GraphId) -> Result<GraphState> {
+        let id = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let keys = [
+            graph_meta_key(id),
+            graph_clock_key(id),
+            graph_diagnostics_key(id),
+            graph_tombstone_key(id),
+        ];
+        let rows = self.db.snapshot().get_many(&self.graphs, &keys)?;
+        let [meta, clock, diagnostics, tombstone] =
+            <[Option<ByteView>; 4]>::try_from(rows).unwrap_or_default();
+        let meta: Option<StoredGraphMeta> = decode_row(meta)?;
+        let clock = match decode_row(clock)? {
+            Some(clock) => clock,
+            None => meta
+                .as_ref()
+                .map(|meta| meta.clock.clone())
+                .unwrap_or_default(),
+        };
+        Ok(GraphState {
+            id,
+            meta,
+            clock,
+            diagnostics: decode_row(diagnostics)?,
+            tombstone: decode_row(tombstone)?,
+        })
+    }
+
+    /// Stages the metadata of a graph: its row when it is new, a policy and render hints. Older
+    /// tags than the stored ones change nothing.
+    pub(crate) fn stage_state(
+        &self,
+        batch: &mut WriteBatch,
+        change: (&GraphId, &GraphState, MetaChange<'_>),
+    ) -> Result<()> {
+        let (graph, state, MetaChange { policy, hints }) = change;
+        if !state.exists() {
+            let term = EncodedTerm::from_named_node(&graph.0);
+            self.encode_term_internal(Some(batch), &term)?;
+        }
+        let mut meta = state.meta.clone().unwrap_or_default();
+        let mut changed = state.meta.is_none();
+        if let Some(tagged) = policy.filter(|tagged| tagged.tag > meta.policy_tag) {
+            meta.policy = tagged.policy.clone().normalized();
+            meta.policy_tag = tagged.tag;
+            changed = true;
+        }
+        if let Some(tagged) = hints.filter(|tagged| tagged.tag > meta.context_tag) {
+            meta.rocrate_context = tagged.hints.context.clone();
+            meta.rocrate_license = tagged.hints.license.clone();
+            meta.rocrate_license_digest = tagged.hints.license_digest;
+            meta.context_tag = tagged.tag;
+            changed = true;
+        }
+        if changed {
+            let key = graph_meta_key(state.id);
+            batch.insert(&self.graphs, key, postcard::to_allocvec(&meta)?);
+        }
+        Ok(())
+    }
+
+    /// Stages the diagnostics that belong to the staged content and the search work of entities
+    /// whose visibility they change. `reachability` tells whether the content can change them.
+    pub(crate) fn stage_diagnostics(
+        &self,
+        batch: &mut WriteBatch,
+        change: (&GraphState, &VectorClock, bool),
+    ) -> Result<()> {
+        let (state, clock, reachability) = change;
+        let stored = state.diagnostics.as_ref();
+        let kept = stored.filter(|record| !reachability && record.at_clock == state.clock);
+        let diagnostics = match kept {
+            Some(record) => record.diagnostics.clone(),
+            None => self.staged_diagnostics(batch, state)?,
+        };
+        let known = stored.map(|record| record.diagnostics.orphaned_entities.as_slice());
+        let before: HashSet<&String> = known.unwrap_or_default().iter().collect();
+        let after: HashSet<&String> = diagnostics.orphaned_entities.iter().collect();
+        for entity in before.symmetric_difference(&after) {
+            // A blank node is stored as `_:b0`, which its IRI form would miss.
+            let subject = hash_term(&EncodedTerm::from_subject_id(entity.as_str()));
+            batch.pending_fts.push(FtsQueueKey::Subject {
+                graph: state.id,
+                subject,
+            });
+        }
+        let record = StoredDiagnostics {
+            diagnostics,
+            at_clock: clock.clone(),
+        };
+        let key = graph_diagnostics_key(state.id);
+        batch.insert(&self.graphs, key, postcard::to_allocvec(&record)?);
+        Ok(())
+    }
+
+    /// Diagnostics of a graph as the staged change leaves it.
+    fn staged_diagnostics(
+        &self,
+        batch: &WriteBatch,
+        state: &GraphState,
+    ) -> Result<GraphDiagnostics> {
+        self.diagnostics_computed.fetch_add(1, Ordering::Relaxed);
+        let mut orphans = OrphanSearch::new(state.id);
+        if !state.clock.0.is_empty() || state.exists() {
+            for row in self.quads.prefix(state.id.to_be_bytes()) {
+                let (key, dots) = row.into_inner()?;
+                let quad = Self::decode_quad_key(key.as_ref())?;
+                let key = Self::quad_key(quad.graph, quad.subject, quad.predicate, quad.object);
+                if !dots_empty(dots.as_ref()) && !batch.pending_quad_states.contains_key(&key) {
+                    orphans.add(quad);
+                }
+            }
+        }
+        for (key, dots) in &batch.pending_quad_states {
+            if dots.is_some() {
+                orphans.add(Self::decode_quad_key(key)?);
+            }
+        }
+        let mut entities = Vec::new();
+        for orphan in orphans.finish() {
+            let term = match batch.pending_terms.get(&orphan) {
+                Some(term) => EncodedTerm(term.clone()),
+                None => self.decode_term(orphan)?,
+            };
+            let name = term.to_named_node().map(|name| name.as_str().to_owned());
+            entities.push(name.unwrap_or(term.0));
+        }
+        Ok(GraphDiagnostics::from_orphaned_entities(entities))
+    }
+
     /// Stage graph creation into a caller-held graph commit batch.
     pub(crate) fn stage_graph(&self, batch: &mut WriteBatch, graph: &GraphId) -> Result<TermId> {
         let graph_id =
@@ -9235,45 +9471,21 @@ impl GraphStore {
     ) -> Result<()> {
         let _commit_guard = self.graph_commit_guard(graph);
         let mut batch = self.new_batch();
-        let graph_id =
-            self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
-        self.stage_graph_context(
-            &mut batch,
-            graph_id,
-            &TaggedRenderHints {
-                hints: RenderHints {
-                    context: context.map(str::to_owned),
-                    license: license.map(str::to_owned),
-                    license_digest,
-                },
-                tag,
+        let state = self.load_graph(graph)?;
+        let hints = TaggedRenderHints {
+            hints: RenderHints {
+                context: context.map(str::to_owned),
+                license: license.map(str::to_owned),
+                license_digest,
             },
-        )?;
+            tag,
+        };
+        let change = MetaChange {
+            policy: None,
+            hints: Some(&hints),
+        };
+        self.stage_state(&mut batch, (graph, &state, change))?;
         self.commit(batch)
-    }
-
-    /// Stage render hints in the same durable batch as their graph mutation.
-    /// Caller holds the graph commit guard.
-    pub(crate) fn stage_graph_context(
-        &self,
-        batch: &mut WriteBatch,
-        graph_id: TermId,
-        tagged: &TaggedRenderHints,
-    ) -> Result<bool> {
-        let mut meta = self.read_graph_meta(graph_id)?.unwrap_or_default();
-        if tagged.tag <= meta.context_tag {
-            return Ok(false);
-        }
-        meta.rocrate_context = tagged.hints.context.clone();
-        meta.rocrate_license = tagged.hints.license.clone();
-        meta.rocrate_license_digest = tagged.hints.license_digest;
-        meta.context_tag = tagged.tag;
-        batch.insert(
-            &self.graphs,
-            graph_meta_key(graph_id),
-            postcard::to_allocvec(&meta)?,
-        );
-        Ok(true)
     }
 
     pub fn topic_graph_binding(&self, topic_id: &[u8; 32]) -> Result<Option<String>> {
