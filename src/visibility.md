@@ -98,6 +98,163 @@ assert_eq!(denied.unwrap_err().kind(), CraqleErrorKind::Unauthorized);
 # }
 ```
 
+# Changes in a transaction of the caller
+
+[`CraqleNode::open_shared`] opens a node in a database that its owner uses for other rows too. The
+owner can then store a document and its own rows in one commit, in these steps:
+
+1. [`CraqleNode::begin_change`] names all graphs of the transaction and waits for their turns.
+2. The caller opens a transaction and stages with [`StagedChange::stage`], before or after writing
+   rows of its own. Every row a decision depends on is read through that transaction.
+3. The caller commits it, at least as durable as [`StagedChange::durability`], alone or together
+   with others in `Database::commit_joined`.
+4. [`StagedChange::publish`] follows a commit and [`StagedChange::refuse`] a failed one, before
+   anyone is answered.
+5. [`PublishedChange::follow_up`] may run at any time and in any thread.
+
+- **Turns.** From `begin_change` until the change is published, refused or dropped, every other
+  change of its graphs waits, also those of the functions of the node. Changes of other graphs go
+  on. A change of a graph that SHACL rules name keeps all other changes waiting. Nothing limits
+  how long a change may take, but whoever waits gives up after 60 seconds with an error of the kind
+  `Conflict`. A thread that has a change must not begin another one, so name all graphs at once. If
+  other turns are needed too, such as those of Irokle topics, take them in the same order everywhere.
+- **Conflicts.** The commit fails with `Conflict` if somebody else changed what was read. Refuse the
+  change, drop the transaction and begin again. New terms that several documents share are no
+  conflict: a term is stored under its hash, never changes and is never removed.
+- **Errors while staging.** A write that is refused before it stored anything, for example by a
+  permission or by validation, leaves the transaction as it was. After any other error the
+  transaction cannot be committed any more.
+- **Publishing** updates the memory of the node. It reads and writes no database, waits for nobody
+  who does and cannot fail, so the thread that commits may call it. The order of several changes
+  does not matter. Between the commit and `publish` readers see the commit, but use no cache for
+  the graph.
+- **Dropping** a change without `publish` or `refuse` means that its outcome is unknown. The turns
+  are free at once. The caches of its graphs stay unused until a thread of the node has settled it,
+  within about half a second and without a restart. It writes a key that the transaction has read,
+  so a transaction that was not committed by then never will be. If it was committed, nothing is
+  missing.
+- **Order.** Nothing here has to be decided in commit order, so `prepare` of `commit_joined` stays
+  free for the owner. The rows of one graph in the index queue rise with its commits because of its
+  turn. Search tokens are given out later by the thread that settles that queue, one after another.
+  Receipts take a number when they are staged, which only tells expired receipts from unknown ones.
+- **Upkeep.** The query index, search and the removal of old receipts commit through the same
+  database in threads of the node, in small commits.
+- A staged change publishes no Irokle event. In a node with Irokle it has to be written with
+  [`CraqleRequestDurability::WalAlreadyDurable`].
+
+```
+# fn main() -> craqle::Result<()> {
+use std::sync::mpsc;
+
+use craqle::commonstorage::{self, Database, DatabaseKind, KeyspaceOptions, OpenOptions};
+use craqle::commonstorage::{Durability, WriteTransaction};
+use craqle::{
+    AllowAllAuthorizer, CraqleNode, CraqleOptions, CraqleRequestDurability, GraphId, GraphPolicy,
+    RoCrateWrite, SharedStore, StagedChange,
+};
+
+struct Commit {
+    change: StagedChange,
+    transaction: WriteTransaction,
+    answer: mpsc::Sender<commonstorage::Result<()>>,
+}
+
+/// The only thread that commits for others: all that wait become one commit.
+fn storage_thread(database: Database, waiting: mpsc::Receiver<Commit>) {
+    while let Ok(first) = waiting.recv() {
+        let (mut members, mut changes) = (Vec::new(), Vec::new());
+        let mut durability = Durability::Buffer;
+        for commit in std::iter::once(first).chain(waiting.try_iter().take(255)) {
+            durability = durability.max(commit.change.durability());
+            members.push(commit.transaction);
+            changes.push((commit.change, commit.answer));
+        }
+        let outcomes = database.commit_joined(members, durability, |_place, _view, _member| Ok(()));
+        // First the memory of the node in the order of the commits, then the answers.
+        let mut settled = Vec::new();
+        for ((change, answer), outcome) in changes.into_iter().zip(outcomes) {
+            let published = match &outcome {
+                Ok(()) => Some(change.publish()),
+                Err(error) => {
+                    change.refuse(error);
+                    None
+                }
+            };
+            settled.push((answer, outcome, published));
+        }
+        for (answer, outcome, published) in settled {
+            let _ = answer.send(outcome);
+            // Without SHACL rules there is nothing left to do, and any other thread can do it.
+            if let Some(published) = published {
+                let _ = published.follow_up();
+            }
+        }
+    }
+}
+
+let folder = tempfile::tempdir()?;
+let kind = DatabaseKind::default();
+let database = Database::open(kind, folder.path().join("rows"), OpenOptions::default())
+    .map_err(std::io::Error::other)?;
+let shared = SharedStore {
+    database: database.clone(),
+    prefix: "graphs/",
+    search_folder: &folder.path().join("search"),
+};
+let node = CraqleNode::open_shared(shared, CraqleOptions::new())?;
+let documents = database
+    .keyspace("documents", KeyspaceOptions::default())
+    .map_err(std::io::Error::other)?;
+let (sender, receiver) = mpsc::channel();
+let thread = std::thread::spawn({
+    let database = database.clone();
+    move || storage_thread(database, receiver)
+});
+
+let graph = GraphId::new("https://example.org/study/");
+let jsonld = r#"{
+    "@context": "https://w3id.org/ro/crate/1.2/context",
+    "@graph": [
+        {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+         "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+         "about": {"@id": "https://example.org/study/"}},
+        {"@id": "https://example.org/study/", "@type": "Dataset", "name": "Study",
+         "description": "Soil samples", "datePublished": "2026-12-23",
+         "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}
+    ]
+}"#;
+loop {
+    let mut change = node.begin_change([graph.clone()])?;
+    let mut transaction = database.transaction().map_err(std::io::Error::other)?;
+    let write = RoCrateWrite {
+        graph: graph.clone(),
+        jsonld,
+        policy: GraphPolicy::default(),
+        durability: CraqleRequestDurability::WalAlreadyDurable,
+        actor: None,
+        commit: None,
+    };
+    change
+        .stage(&mut transaction)
+        .apply_rocrate(&AllowAllAuthorizer, write)?;
+    transaction.insert(&documents, graph.as_str(), "registered");
+    let (answer, outcome) = mpsc::channel();
+    sender
+        .send(Commit { change, transaction, answer })
+        .map_err(std::io::Error::other)?;
+    match outcome.recv().map_err(std::io::Error::other)? {
+        Ok(()) => break,
+        Err(error) if error.is_conflict() => continue,
+        Err(error) => return Err(std::io::Error::other(error).into()),
+    }
+}
+assert!(node.contains_graph(&graph)?);
+# drop(sender);
+# thread.join().unwrap();
+# Ok(())
+# }
+```
+
 # Diagnostics and errors
 
 Preparing a query saves parsing on each run, but it does not choose how much is measured.
