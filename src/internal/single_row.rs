@@ -1184,8 +1184,10 @@ mod tests {
             // Format 1.0 knew the clock of the metadata as well, and only large graphs.
             let (large, clock) = &clocks[1];
             let id = hash_term(&EncodedTerm::from_named_node(&large.0));
-            let mut meta = StoredGraphMeta::default();
-            meta.clock = clock.clone();
+            let meta = StoredGraphMeta {
+                clock: clock.clone(),
+                ..StoredGraphMeta::default()
+            };
             let states = states.committed();
             let meta = postcard::to_allocvec(&meta).unwrap();
             states.insert(graph_meta_key(id), meta).unwrap();
