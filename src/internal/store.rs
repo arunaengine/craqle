@@ -53,6 +53,12 @@ use commonstorage::{
     KeyspaceOptions, LevelShape, OpenOptions, Readable, Snapshot,
 };
 
+#[path = "index_queue.rs"]
+mod index_queue;
+
+use index_queue::Follower;
+pub(crate) use index_queue::IndexWorker;
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("query cancelled")]
@@ -543,6 +549,8 @@ const QV_UNION_TAG: u8 = b'U';
 const QV_DEBT_TAG: u8 = b'W';
 const QV_BUILD_KEY: &[u8] = b"B";
 const QV_CLEANUP_KEY: &[u8] = b"C";
+/// Database sequence of the last commit up to which the active index is complete.
+const QV_POSITION_KEY: &[u8] = b"S";
 const QV_DELTA_TAG: u8 = b'D';
 const QV_DELTA_ROWS: u64 = 65_536;
 const QV_DELTA_BYTES: u64 = 64 * 1_048_576;
@@ -1353,7 +1361,7 @@ pub struct GraphStore {
     /// Serializes QV counters; contenders persist debt that closes admission.
     qv_gate: QvCommitGate,
     qv_commit_wait: Duration,
-    qv_debt_next: AtomicU64,
+    follower: Follower,
     #[cfg(feature = "shacl-core")]
     binding_lock: RwLock<()>,
     /// False only while no binding is stored, so commits skip the binding lookups.
@@ -7748,7 +7756,9 @@ impl GraphStore {
             qv_maintenance: Mutex::new(()),
             qv_gate: QvCommitGate::new(),
             qv_commit_wait: QV_COMMIT_WAIT,
-            qv_debt_next: AtomicU64::new(1),
+            follower: Follower::default(),
+            #[cfg(feature = "shacl-core")]
+            binding_lock: RwLock::new(()),
             #[cfg(feature = "shacl-core")]
             rules_present: AtomicBool::new(true),
             #[cfg(feature = "shacl-core")]
