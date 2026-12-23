@@ -8619,7 +8619,9 @@ impl GraphStore {
             &self.repair_audits,
             &self.repair_backups,
         ] {
-            keyspace.compact()?;
+            for stored in keyspace.plain() {
+                stored.compact()?;
+            }
         }
         self.db.sync(self.persist_mode)?;
         Ok(())
@@ -15866,6 +15868,11 @@ mod tests {
             let quad = encode_quad(&store, &graph, ("urn:test:s", "urn:test:p", "urn:test:o"));
             commit_add(&store, &graph, quad);
             store.manual_compact().unwrap();
+            for name in store.db.keyspace_names().unwrap() {
+                let rows = store.db.existing_keyspace(&name).unwrap().unwrap();
+                let compacted = rows.is_empty().unwrap() || rows.table_count() > 0;
+                assert!(compacted, "{name} was left out");
+            }
             let snapshot = store.snapshot();
             let query_quad = test_query_quad(&store, quad);
             for (keyspace, key) in [
