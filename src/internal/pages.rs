@@ -299,3 +299,113 @@ pub(super) fn write_names(
 fn damaged() -> Error {
     Error::new(ErrorKind::Damaged, "a page of the query index is damaged")
 }
+
+#[cfg(test)]
+mod tests {
+    use commonstorage::{Database, KeyspaceOptions};
+
+    use super::*;
+    use crate::commit_tests::Choices;
+
+    /// Pages behave like a sorted map, also where ids are missing or removed.
+    #[test]
+    fn pages_match_map() {
+        let database = Database::memory();
+        let space = database.keyspace("names", KeyspaceOptions::default());
+        let space = space.unwrap();
+        let mut choices = Choices(9);
+        let mut expected = BTreeMap::new();
+        for round in 0..60_u64 {
+            let mut changes = NameChanges::new();
+            for _ in 0..choices.below(90) {
+                let id = match round > 45 {
+                    true => expected.keys().next().copied().unwrap_or(0),
+                    false => choices.below(700),
+                };
+                let name = (round <= 45 && choices.below(5) > 0)
+                    .then(|| (u128::from(choices.below(u64::MAX)) + 1).to_be_bytes());
+                changes.insert(id, name);
+                match name {
+                    Some(name) => drop(expected.insert(id, name)),
+                    None => drop(expected.remove(&id)),
+                }
+            }
+            let mut tx = database.transaction().unwrap();
+            write_names(&mut tx, &space, changes).unwrap();
+            tx.commit().unwrap();
+            let from = choices.below(700);
+            for lower in [0, from] {
+                let bounds = Bounds::of((Bound::Included(&lower.to_be_bytes()), Bound::Unbounded));
+                let mut rows = NameRows::new(space.iter(), bounds);
+                let read = std::iter::from_fn(|| rows.next_pair().unwrap());
+                let read: Vec<_> = read
+                    .map(|(key, name)| (id_of(&key).unwrap(), name.to_vec()))
+                    .collect();
+                let some = expected.range(lower..);
+                let some: Vec<_> = some.map(|(id, name)| (*id, name.to_vec())).collect();
+                assert_eq!(read, some);
+            }
+            let key = from.to_be_bytes();
+            let page = space.get(page_key(&key).unwrap()).unwrap();
+            let name = page.and_then(|page| name_in(&page, &key));
+            assert_eq!(name.as_deref(), expected.get(&from).map(|name| &name[..]));
+        }
+        assert!(expected.is_empty() && space.is_empty().unwrap());
+    }
+    /// Pages of counters behave like a sorted map too, for all kinds of keys and ranges.
+    #[test]
+    fn counts_match_map() {
+        let database = Database::memory();
+        let space = database.keyspace("counts", KeyspaceOptions::default());
+        let space = space.unwrap();
+        let mut choices = Choices(31);
+        let mut expected = BTreeMap::<Vec<u8>, u64>::new();
+        let key = |choices: &mut Choices| {
+            let tags = [QV_GRAPH_TAG, QV_PO_TAG, QV_GPO_TAG, QV_VERSION_TAG];
+            let tag = tags[choices.below(4) as usize];
+            let mut key = vec![tag];
+            while key.len() < count_size(tag).unwrap() {
+                key.extend(choices.below(600).to_be_bytes());
+            }
+            key
+        };
+        for round in 0..60 {
+            let mut changes = CountChanges::new();
+            let count = if round > 40 { 700 } else { choices.below(300) };
+            for _ in 0..count {
+                let known = expected.keys().next().cloned().filter(|_| round > 40);
+                let key = known.unwrap_or_else(|| key(&mut choices));
+                let size = choices.below(60);
+                let value = (round <= 40).then(|| choices.below(1 << size));
+                match value {
+                    Some(value) => drop(expected.insert(key.clone(), value)),
+                    None => drop(expected.remove(&key)),
+                }
+                changes.insert(key.into(), value);
+            }
+            let mut tx = database.transaction().unwrap();
+            write_counts(&mut tx, &space, changes).unwrap();
+            tx.commit().unwrap();
+            for _ in 0..6 {
+                let mut ends = [(); 2].map(|()| key(&mut choices));
+                let cut = choices.below(27) as usize;
+                ends[0].truncate(cut);
+                let (lower, upper) = (Bound::Included(&ends[0][..]), Bound::Excluded(&ends[1][..]));
+                let pages = space.range::<&[u8], _>(count_pages((lower, upper)));
+                let mut rows = CountRows::new(pages, Bounds::of((lower, upper)));
+                let read = std::iter::from_fn(|| rows.next_pair().unwrap());
+                let read: Vec<_> = read.map(|(key, value)| (key.to_vec(), value)).collect();
+                let within = |key: &&Vec<u8>| **key >= ends[0] && **key < ends[1];
+                let some = expected.keys().filter(within).cloned();
+                let some = some.map(|key| (key.clone(), expected[&key].to_be_bytes().into()));
+                assert_eq!(read, some.collect::<Vec<_>>());
+                let (start, place) = count_place(&ends[1]).unwrap();
+                let page = space.get(start).unwrap();
+                let value = page.and_then(|page| count_in(&page, place).unwrap());
+                let known = expected.get(&ends[1]).map(|value| value.to_be_bytes());
+                assert_eq!(value.as_deref(), known.as_ref().map(|value| &value[..]));
+            }
+        }
+        assert!(expected.is_empty() && space.is_empty().unwrap());
+    }
+}
