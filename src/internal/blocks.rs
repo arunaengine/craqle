@@ -334,3 +334,239 @@ impl<const N: usize> BlockRows<N> {
     }
 }
 
+impl<const N: usize> Block<N> {
+    fn open(bytes: ByteView, shape: Shape) -> Result<Self> {
+        let mut input = Input::new(&bytes, 0);
+        let tag = match shape.is_tagged() {
+            true => input.take(1).ok_or_else(damaged)?[0],
+            false => 0,
+        };
+        let count = input.count().filter(|count| *count > 0);
+        let count = count.ok_or_else(damaged)?;
+        shape
+            .columns(tag)
+            .filter(|columns| *columns <= N)
+            .ok_or_else(damaged)?;
+        let restarts = input.at;
+        input.take((count - 1) / RESTART * 2).ok_or_else(damaged)?;
+        let entries = input.at;
+        let key = BlockKey { tag, terms: [0; N] };
+        Ok(Self {
+            bytes,
+            shape,
+            restarts,
+            count,
+            entries,
+            read: 0,
+            at: entries,
+            key,
+        })
+    }
+
+    /// Goes to a key that is written in full and not behind `target`.
+    fn seek(&mut self, target: &BlockKey<N>) -> Result<()> {
+        let (mut low, mut high) = (0, (self.count - 1) / RESTART);
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            self.restart(middle)?;
+            let (key, _) = self.next_entry()?.ok_or_else(damaged)?;
+            match key <= *target {
+                true => low = middle,
+                false => high = middle - 1,
+            }
+        }
+        self.restart(low)
+    }
+
+    fn restart(&mut self, index: usize) -> Result<()> {
+        self.at = self.entries;
+        if let Some(before) = index.checked_sub(1) {
+            let place = self.restarts + before * 2;
+            let offset = self.bytes[place..].first_chunk::<2>().ok_or_else(damaged)?;
+            self.at += usize::from(u16::from_le_bytes(*offset));
+        }
+        self.read = index * RESTART;
+        Ok(())
+    }
+
+    #[inline]
+    fn next_entry(&mut self) -> Result<Option<(BlockKey<N>, u128)>> {
+        if self.read == self.count {
+            return Ok(None);
+        }
+        let entry = self.read_entry().ok_or_else(damaged)?;
+        Ok(Some(entry))
+    }
+
+    #[inline]
+    fn read_entry(&mut self) -> Option<(BlockKey<N>, u128)> {
+        if self.read.is_multiple_of(RESTART) {
+            self.key.terms = [0; N];
+        }
+        let columns = self.shape.columns(self.key.tag)?;
+        let mut input = Input::new(&self.bytes, self.at);
+        let equal = usize::from(input.take(1)?[0]);
+        let numbers = columns.min(self.shape.hashed_from());
+        if equal < numbers {
+            let (first, rest) = self.key.terms.get_mut(equal..numbers)?.split_first_mut()?;
+            *first = first.checked_add(input.number()?)?;
+            for term in rest {
+                let step = input.number()?;
+                // The lowest bit is the sign.
+                *term = term.wrapping_add_signed((step >> 1) as i64 ^ -((step & 1) as i64));
+            }
+        }
+        for term in self.key.terms.get_mut(equal.max(numbers)..columns)? {
+            *term = u64::from_be_bytes(*input.take(8)?.first_chunk()?);
+        }
+        let value = match self.shape {
+            Shape::Order => 0,
+            Shape::Name => u128::from_be_bytes(input.take(16)?.try_into().ok()?),
+            Shape::Counter => input.number()?.into(),
+            Shape::Dirty => {
+                let first = input.number()?;
+                u128::from(first) << 64 | u128::from(first.checked_add(input.number()?)?)
+            }
+            Shape::Queue => 0,
+        };
+        self.at = input.at;
+        self.read += 1;
+        Some((self.key, value))
+    }
+}
+
+/// The value of `key` in the block that may hold it.
+pub(super) fn find<const N: usize>(
+    (mut stored, shape): (commonstorage::Rows, Shape),
+    key: &BlockKey<N>,
+) -> Result<Option<ByteView>> {
+    let Some(row) = stored.next() else {
+        return Ok(None);
+    };
+    let mut block = Block::open(row.value()?, shape)?;
+    block.seek(key)?;
+    while let Some((found, value)) = block.next_entry()? {
+        if found >= *key {
+            return Ok((found == *key).then(|| shape.value_bytes(key, value)));
+        }
+    }
+    Ok(None)
+}
+
+/// Writes changes of a keyspace into the blocks that hold their keys. The caller is the only one
+/// who writes there.
+pub(super) fn write_blocks<const N: usize>(
+    tx: &mut WriteTransaction,
+    (space, shape): (&commonstorage::Keyspace, Shape),
+    changes: &BlockChanges<N>,
+) -> Result<()> {
+    let mut changes = changes.iter().peekable();
+    while let Some((first, _)) = changes.peek() {
+        let last = shape.last_key(first.tag);
+        let stored = tx
+            .range::<ByteView, _>(space, shape.stored_from(first))
+            .next();
+        let (end, block) = match stored {
+            Some(row) => {
+                let (key, bytes) = row.into_inner()?;
+                let end = shape.key(&key).ok_or_else(damaged)?;
+                (end, Some(Block::open(bytes, shape)?))
+            }
+            None => (last, None),
+        };
+        let is_stored = block.is_some();
+        let mut merged = Vec::with_capacity(MOST_KEYS);
+        let mut change = || changes.next_if(|(key, _)| **key <= end);
+        let mut next = change();
+        if let Some(mut block) = block {
+            while let Some((key, value)) = block.next_entry()? {
+                while let Some((changed, value)) = next.filter(|(changed, _)| **changed < key) {
+                    merged.extend(value.map(|value| (*changed, value)));
+                    next = change();
+                }
+                match next.filter(|(changed, _)| **changed == key) {
+                    Some((_, value)) => {
+                        merged.extend(value.map(|value| (key, value)));
+                        next = change();
+                    }
+                    None => merged.push((key, value)),
+                }
+            }
+        }
+        while let Some((changed, value)) = next {
+            merged.extend(value.map(|value| (*changed, value)));
+            next = change();
+        }
+        if merged.is_empty() && is_stored {
+            tx.remove(space, shape.key_bytes(&end));
+        }
+        let size = match merged.len() <= MOST_KEYS {
+            true => MOST_KEYS,
+            false => FULL_KEYS,
+        };
+        let mut blocks = merged.chunks(size).peekable();
+        while let Some(keys) = blocks.next() {
+            let last = keys.last().filter(|_| blocks.peek().is_some());
+            let key = last.map_or(end, |(key, _)| *key);
+            tx.insert(space, shape.key_bytes(&key), encode(shape, keys)?);
+        }
+    }
+    Ok(())
+}
+
+fn encode<const N: usize>(shape: Shape, keys: &[(BlockKey<N>, u128)]) -> Result<Vec<u8>> {
+    let tag = keys.first().map_or(0, |(key, _)| key.tag);
+    let columns = shape.columns(tag).ok_or_else(damaged)?;
+    let mut entries = Vec::with_capacity(keys.len() * 8);
+    let mut restarts = Vec::new();
+    let mut previous = [0; N];
+    let numbers = columns.min(shape.hashed_from());
+    for (index, (key, value)) in keys.iter().enumerate() {
+        if index % RESTART == 0 {
+            previous = [0; N];
+            if index > 0 {
+                let offset = u16::try_from(entries.len()).map_err(|_| damaged())?;
+                restarts.extend(offset.to_le_bytes());
+            }
+        }
+        let pairs = key.terms.iter().zip(previous).take(columns);
+        let equal = pairs.take_while(|(term, previous)| **term == *previous);
+        // The first key can be all zeros, which is equal to where it starts from.
+        let equal = equal.count().min(columns - 1);
+        entries.push(equal as u8);
+        for column in equal..columns {
+            let term = key.terms[column];
+            let step = term.wrapping_sub(previous[column]);
+            match column {
+                _ if column >= numbers => entries.extend(term.to_be_bytes()),
+                _ if column == equal => put_number(&mut entries, step),
+                _ => put_number(&mut entries, (step << 1) ^ (step as i64 >> 63) as u64),
+            }
+        }
+        match shape {
+            Shape::Order => {}
+            Shape::Name => entries.extend(value.to_be_bytes()),
+            Shape::Counter => put_number(&mut entries, *value as u64),
+            Shape::Dirty => {
+                let (first, last) = ((value >> 64) as u64, *value as u64);
+                put_number(&mut entries, first);
+                put_number(&mut entries, last.checked_sub(first).ok_or_else(damaged)?);
+            }
+            Shape::Queue => {}
+        }
+        previous = key.terms;
+    }
+    let mut bytes = Vec::with_capacity(entries.len() + restarts.len() + 3);
+    if shape.is_tagged() {
+        bytes.push(tag);
+    }
+    put_number(&mut bytes, keys.len() as u64);
+    bytes.extend(restarts);
+    bytes.extend(entries);
+    Ok(bytes)
+}
+
+fn damaged() -> Error {
+    Error::new(ErrorKind::Damaged, "a block of sorted rows is damaged")
+}
+
