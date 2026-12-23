@@ -16,7 +16,7 @@ use crate::core::{
 };
 #[cfg(feature = "shacl-core")]
 use crate::rdf_read::StoreReadView;
-use crate::rules::{ChangeSet, DeltaSummary, Rule};
+use crate::rules::{ChangeSet, Rule};
 use crate::sparql::SparqlEngine;
 #[cfg(feature = "shacl-core")]
 use crate::store::BindingGuard;
@@ -24,6 +24,7 @@ use crate::store::{
     BatchReceiptLink, BatchTermCtx, ClockUpdate, CounterKey, EncodedQuad, FtsEnqueue, FtsSubject,
     GraphStore, PolicyReceipt, QuadAdd, QuadRemove, SnapshotLimits, TermId,
 };
+use crate::store::{GraphState, MetaChange, WriteBatch};
 use crate::sync::CraqleGraphEvent;
 use chrono::Utc;
 
@@ -198,14 +199,21 @@ fn delete_repairs() -> crate::sync::RepairState {
 }
 
 fn source_receipt(
-    graph: &GraphId,
-    plan: ApplyPlan<'_>,
+    apply: &ApplyBatch<'_>,
     clock: &VectorClock,
+    persistence: crate::sync::PersistenceOutcome,
 ) -> Result<crate::sync::MutationReceipt, MergeError> {
-    #[cfg(feature = "shacl-core")]
-    let shacl = crate::sync::RepairOutcome::Pending;
-    #[cfg(not(feature = "shacl-core"))]
-    let shacl = crate::sync::RepairOutcome::NotRequired;
+    let ApplyBatch { incoming, plan, .. } = apply;
+    let graph = &incoming.graph;
+    let shacl = match (cfg!(feature = "shacl-core"), apply.ruled) {
+        (false, _) => crate::sync::RepairOutcome::NotRequired,
+        (true, false) => crate::sync::RepairOutcome::Complete,
+        (true, true) => crate::sync::RepairOutcome::Pending,
+    };
+    let diagnostics = match plan.diagnostics {
+        DiagnosticsMode::Immediate => crate::sync::RepairOutcome::Complete,
+        DiagnosticsMode::Deferred => crate::sync::RepairOutcome::Pending,
+    };
     Ok(crate::sync::MutationReceipt {
         id: plan.id,
         admission_sequence: 0,
@@ -219,9 +227,9 @@ fn source_receipt(
         search_token: None,
         repair_graphs: vec![graph.clone()],
         source: crate::sync::SourceOutcome::Applied,
-        persistence: crate::sync::PersistenceOutcome::Pending,
+        persistence,
         repairs: crate::sync::RepairState {
-            diagnostics: crate::sync::RepairOutcome::Pending,
+            diagnostics,
             shacl,
             search: crate::sync::RepairOutcome::Pending,
             query_view: crate::sync::RepairOutcome::Pending,
@@ -327,19 +335,6 @@ pub enum DiagnosticsMode {
     Deferred,
 }
 
-impl DiagnosticsMode {
-    /// Run `capture` only when this write refreshes diagnostics immediately.
-    fn pending_diagnostics<F>(&self, capture: F) -> crate::store::Result<Option<PendingDiagnostics>>
-    where
-        F: FnOnce() -> crate::store::Result<PendingDiagnostics>,
-    {
-        match self {
-            Self::Immediate => capture().map(Some),
-            Self::Deferred => Ok(None),
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteChecks {
     pub structural_rules: CheckMode,
@@ -376,10 +371,13 @@ struct LocalCommit<'a> {
     render_hints: Option<CrateRenderHints>,
     commit: Option<crate::CommitInfo>,
     request_digest: Option<[u8; 32]>,
+    settings: CommitSettings,
 }
 
 /// What a local write publishes next to its quad changes.
+#[derive(Default)]
 pub(crate) struct EventExtras {
+    pub(crate) settings: CommitSettings,
     pub(crate) render_hints: Option<CrateRenderHints>,
     pub(crate) commit: Option<crate::CommitInfo>,
     /// Identifies the request in its receipt instead of the published changes, as for a restore.
@@ -400,8 +398,18 @@ struct PreparedCommitFence<'a> {
     shape_versions: &'a [(GraphId, [u8; 32])],
 }
 
+/// What a write settles in the commit of its content.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CommitSettings {
+    /// Stored with the content unless the graph already has a newer one.
+    pub(crate) policy: Option<TaggedGraphPolicy>,
+    /// Whether the commit itself reaches the configured durability.
+    pub(crate) persist: bool,
+}
+
 #[derive(Clone, Copy)]
 struct ApplyPlan<'a> {
+    settings: &'a CommitSettings,
     hints: Option<&'a TaggedRenderHints>,
     diagnostics: DiagnosticsMode,
     id: crate::sync::MutationId,
@@ -415,8 +423,10 @@ struct ApplyPlan<'a> {
 
 struct ApplyBatch<'a> {
     incoming: &'a Batch,
-    clock: &'a mut VectorClock,
+    state: &'a GraphState,
     plan: ApplyPlan<'a>,
+    /// Whether shapes watch the graph, so that work follows after the commit.
+    ruled: bool,
 }
 
 #[cfg(feature = "shacl-core")]
@@ -439,6 +449,7 @@ struct BindingWork<'store> {
 }
 
 #[cfg(feature = "shacl-core")]
+#[derive(Default)]
 struct PreparedShaclWrite<'store> {
     data_version: [u8; 32],
     statuses: Vec<crate::ShaclBindingStatus>,
@@ -842,6 +853,7 @@ impl ReplicationEngine {
             render_hints: extras.render_hints,
             commit: extras.commit,
             request_digest: extras.request_digest,
+            settings: extras.settings,
         })
     }
 
@@ -914,6 +926,7 @@ impl ReplicationEngine {
             render_hints: None,
             commit,
             request_digest: None,
+            settings: CommitSettings::default(),
         })?;
         drop(retry_guard);
         self.store
@@ -1262,7 +1275,7 @@ impl ReplicationEngine {
         &self,
         graph: &GraphId,
         changes: Vec<MaterializedQuadChange>,
-        render_hints: CrateRenderHints,
+        extras: EventExtras,
     ) -> Result<Batch, UpdateError> {
         let changes = canonical_changes(changes);
         self.ensure_change_targets(graph, &changes)?;
@@ -1273,9 +1286,10 @@ impl ReplicationEngine {
             changes,
             checks: WriteChecks::normal(DiagnosticsMode::Immediate),
             prepared_fence: None,
-            render_hints: Some(render_hints),
+            render_hints: extras.render_hints,
             commit: None,
             request_digest: None,
+            settings: extras.settings,
         })
     }
 
@@ -1302,6 +1316,7 @@ impl ReplicationEngine {
             render_hints: None,
             commit: None,
             request_digest: None,
+            settings: CommitSettings::default(),
         })
     }
 
@@ -1330,6 +1345,7 @@ impl ReplicationEngine {
             render_hints: None,
             commit: None,
             request_digest: None,
+            settings: CommitSettings::default(),
         })
     }
 
@@ -1352,6 +1368,7 @@ impl ReplicationEngine {
             render_hints: Some(render_hints),
             commit: None,
             request_digest: None,
+            settings: CommitSettings::default(),
         })
     }
 
@@ -1375,6 +1392,7 @@ impl ReplicationEngine {
             render_hints: None,
             commit: None,
             request_digest: None,
+            settings: CommitSettings::default(),
         })
     }
 
@@ -1394,11 +1412,12 @@ impl ReplicationEngine {
             graph: write.graph,
             changes,
             // Preparation already evaluated structural rules over this exact encoded candidate.
-            checks: WriteChecks::bypassing_structural_rules(DiagnosticsMode::Deferred),
+            checks: WriteChecks::bypassing_structural_rules(DiagnosticsMode::Immediate),
             prepared_fence: Some(fence),
             render_hints: write.extras.render_hints,
             commit: write.extras.commit,
             request_digest: write.extras.request_digest,
+            settings: write.extras.settings,
         })
     }
 
@@ -1506,7 +1525,7 @@ impl ReplicationEngine {
             .filter(|status| policies.contains(&status.binding.policy))
             .collect();
         Ok(BindingWork {
-            base: StoreReadView::new(&self.store),
+            base: StoreReadView::settled(&self.store)?,
             data_version,
             statuses,
         })
@@ -1526,7 +1545,7 @@ impl ReplicationEngine {
                 self.store.shacl_binding_statuses(graph)?,
             )
         };
-        let base = StoreReadView::new(&self.store);
+        let base = StoreReadView::settled(&self.store)?;
         let advisory_statuses = statuses
             .iter()
             .filter(|status| status.binding.policy == crate::ShaclWritePolicy::Advisory)
@@ -2295,6 +2314,7 @@ impl ReplicationEngine {
             render_hints: None,
             commit: None,
             request_digest: None,
+            settings: CommitSettings::default(),
         })
     }
 
@@ -2310,6 +2330,7 @@ impl ReplicationEngine {
             render_hints,
             commit,
             request_digest,
+            settings,
         } = commit;
         check_commit(commit.as_ref(), graph)?;
         if self.sync.is_none() && commit.is_some() {
@@ -2463,6 +2484,7 @@ impl ReplicationEngine {
                 .bind_receipt_event(&mutation_id, *mutation.event_id.as_bytes())
                 .map_err(|error| self.accepted_store(mutation_id, error))?;
             let apply = ApplyPlan {
+                settings: &settings,
                 hints: mutation.render_hints.as_ref(),
                 diagnostics: checks.diagnostics,
                 id: mutation.mutation_id,
@@ -2504,11 +2526,21 @@ impl ReplicationEngine {
 
         // Guard the complete CRDT read, mutation, commit, and diagnostics cycle.
         let _commit_guard = self.store.graph_commit_guard(graph);
+        let mut writes = self.store.new_batch();
+        let state = self.store.load_graph(graph)?;
 
         if let Some(fence) = prepared_fence.as_ref() {
-            self.ensure_data_current(graph, fence)?;
+            let current = state
+                .exists()
+                .then(|| clock_digest(&state.clock))
+                .transpose()?;
+            if current != fence.data_version {
+                return Err(UpdateError::StalePreparedState {
+                    fence: "data graph version".to_owned(),
+                });
+            }
         }
-        let render_hints = self.changed_render_hints(graph, render_hints)?;
+        let render_hints = render_hints.and_then(|hints| state.changed_hints(hints, self.actor));
         if changes.is_empty() && render_hints.is_none() {
             return self.empty_batch(graph);
         }
@@ -2523,6 +2555,10 @@ impl ReplicationEngine {
         #[cfg(feature = "shacl-core")]
         let (binding_guard, prepared_shacl) =
             self.prepare_shacl_commit(graph, &changes, checks.shacl_enforcement.enabled())?;
+        #[cfg(feature = "shacl-core")]
+        let ruled = !binding_guard.is_shared();
+        #[cfg(not(feature = "shacl-core"))]
+        let ruled = false;
         if let Some(fence) = prepared_fence.as_ref() {
             self.ensure_shapes_current(fence)?;
         }
@@ -2535,141 +2571,18 @@ impl ReplicationEngine {
         #[cfg(feature = "shacl-core")]
         let mut shacl_evaluations = prepared_shacl.enforce_evaluations;
 
-        // Capture diagnostics under the guard unless the caller defers their potentially costly refresh.
-        let pending = checks.diagnostics.pending_diagnostics(|| {
-            Ok(PendingDiagnostics {
-                previous: self.store.graph_diagnostics(graph)?,
-                summary: crate::rules::summarize_delta(graph, &changes),
-            })
-        })?;
-
-        let mut batch = self.store.new_batch();
         let _receipt_guard = self.store.receipt_guard(&mutation_id);
-        let mut vector_clock = self.store.get_vector_clock(graph)?;
-        let graph_id = self.store.stage_graph(&mut batch, graph)?;
-        let counter = self.store.next_counter(
-            &mut batch,
-            CounterKey {
-                graph_id,
-                actor: self.actor,
-            },
-        )?;
-        let dot = Dot {
+        let key = CounterKey {
+            graph_id: state.id,
             actor: self.actor,
-            counter,
         };
-        let base_clock = vector_clock.clone();
-        vector_clock.advance(self.actor, counter);
-
-        let mut ops = Vec::with_capacity(changes.len());
-        let mut affected_subjects = HashSet::new();
-        let mut term_cache = HashMap::new();
-        let mut cx = BatchTermCtx {
-            batch: &mut batch,
-            cache: &mut term_cache,
-        };
-
-        self.store.seed_term_cache(
-            &mut cx,
-            changes.iter().flat_map(|change| match change {
-                MaterializedQuadChange::Insert {
-                    subject,
-                    predicate,
-                    object,
-                    ..
-                }
-                | MaterializedQuadChange::Delete {
-                    subject,
-                    predicate,
-                    object,
-                    ..
-                } => [subject, predicate, object],
-            }),
-        )?;
-
-        for change in changes {
-            match change {
-                MaterializedQuadChange::Insert {
-                    subject,
-                    predicate,
-                    object,
-                    ..
-                } => {
-                    let quad = self.resolve_quad(
-                        &mut cx,
-                        QuadTerms {
-                            graph_id,
-                            subject: &subject,
-                            predicate: &predicate,
-                            object: &object,
-                        },
-                    )?;
-                    self.store.insert_quad(cx.batch, QuadAdd { quad, dot })?;
-                    affected_subjects.insert(quad.subject);
-                    ops.push(QuadOp::Add {
-                        subject,
-                        predicate,
-                        object,
-                        dot,
-                    });
-                }
-                MaterializedQuadChange::Delete {
-                    subject,
-                    predicate,
-                    object,
-                    ..
-                } => {
-                    let quad = self.resolve_quad(
-                        &mut cx,
-                        QuadTerms {
-                            graph_id,
-                            subject: &subject,
-                            predicate: &predicate,
-                            object: &object,
-                        },
-                    )?;
-                    self.store.remove_quad(
-                        cx.batch,
-                        QuadRemove {
-                            quad,
-                            witnessed: &vector_clock,
-                        },
-                    )?;
-                    affected_subjects.insert(quad.subject);
-                    ops.push(QuadOp::Remove {
-                        subject,
-                        predicate,
-                        object,
-                        witnessed: vector_clock.clone(),
-                    });
-                }
-            }
-        }
-
-        self.store.set_vector_clock(
-            &mut batch,
-            ClockUpdate {
-                graph_id,
-                clock: &vector_clock,
-            },
-        )?;
-        self.store.enqueue_fts_subjects(
-            &mut batch,
-            FtsEnqueue {
-                graph_id,
-                subjects: &affected_subjects,
-            },
-        )?;
-        if let Some(render_hints) = &render_hints {
-            self.store
-                .stage_graph_context(&mut batch, graph_id, render_hints)?;
-        }
-        #[cfg(feature = "shacl-core")]
-        self.store
-            .stage_pending_bindings(&mut batch, graph, clock_digest(&vector_clock)?)?;
-        let receipt = source_receipt(
-            graph,
-            ApplyPlan {
+        let counter = self.store.next_counter(&mut writes, key)?;
+        let batch = self.local_batch(changes, (&state, counter), graph);
+        let apply = ApplyBatch {
+            incoming: &batch,
+            state: &state,
+            plan: ApplyPlan {
+                settings: &settings,
                 hints: render_hints.as_ref(),
                 diagnostics: checks.diagnostics,
                 id: mutation_id,
@@ -2680,45 +2593,26 @@ impl ReplicationEngine {
                 topic_epoch: None,
                 topic_genesis: None,
             },
-            &vector_clock,
-        )
-        .map_err(merge_update_error)?;
-        if self.store.mutation_receipt(&mutation_id)?.is_some() {
-            self.store.stage_receipt_update(&mut batch, &receipt)?;
-        } else if self.store.stage_receipt(&mut batch, &receipt)?.is_some() {
-            return Err(UpdateError::InvalidChangeSet(
-                "mutation receipt changed".to_owned(),
+            ruled,
+        };
+        if !self
+            .stage_applied(&mut writes, apply)
+            .map_err(merge_update_error)?
+        {
+            return Err(UpdateError::Store(
+                crate::store::StoreError::ReceiptConflict,
             ));
         }
-        self.store.stage_batch_receipt(
-            &mut batch,
-            &BatchReceiptLink {
-                graph: graph_id,
-                actor: self.actor,
-                counter,
-                id: mutation_id,
-            },
-        )?;
-        self.store.commit(batch)?;
+        self.commit_settled(writes, &settings)?;
         drop(_receipt_guard);
         #[cfg(feature = "shacl-core")]
-        let data_version = self
-            .stamp_evaluations(graph, &mut shacl_evaluations)
-            .map_err(|error| self.accepted_store(mutation_id, error))?;
-
-        drop(_commit_guard);
-        #[cfg(feature = "shacl-core")]
-        drop(binding_guard);
-        drop(_write_guard);
-
-        if let Some(pending) = &pending {
-            self.settle_diagnostics(graph, pending)
+        if ruled {
+            let data_version = self
+                .stamp_evaluations(graph, &mut shacl_evaluations)
                 .map_err(|error| self.accepted_store(mutation_id, error))?;
-            self.complete_diagnostics(mutation_id)
-                .map_err(|error| self.accepted_store(mutation_id, error))?;
-        }
-        #[cfg(feature = "shacl-core")]
-        {
+            drop(_commit_guard);
+            drop(binding_guard);
+            drop(_write_guard);
             let mut source_settled = self.persist_shacl_post(graph, shacl_evaluations);
             if let (Some(work), Some(changes)) = (advisory_work, advisory_changes) {
                 source_settled &= self.settle_bindings_post(graph, &changes, data_version, work);
@@ -2727,15 +2621,55 @@ impl ReplicationEngine {
             self.complete_shacl(mutation_id, source_settled)
                 .map_err(|error| self.accepted_store(mutation_id, error))?;
         }
+        Ok(batch)
+    }
 
-        Ok(Batch {
+    /// The event of a local change, whose dot is the next one of this actor.
+    fn local_batch(
+        &self,
+        changes: Vec<MaterializedQuadChange>,
+        base: (&GraphState, u64),
+        graph: &GraphId,
+    ) -> Batch {
+        let (state, counter) = base;
+        let dot = Dot {
+            actor: self.actor,
+            counter,
+        };
+        let mut witnessed = state.clock.clone();
+        witnessed.advance(self.actor, counter);
+        let ops = changes.into_iter().map(|change| match change {
+            MaterializedQuadChange::Insert {
+                subject,
+                predicate,
+                object,
+                ..
+            } => QuadOp::Add {
+                subject,
+                predicate,
+                object,
+                dot,
+            },
+            MaterializedQuadChange::Delete {
+                subject,
+                predicate,
+                object,
+                ..
+            } => QuadOp::Remove {
+                subject,
+                predicate,
+                object,
+                witnessed: witnessed.clone(),
+            },
+        });
+        Batch {
             graph: graph.clone(),
             actor: self.actor,
             counter,
-            base_clock,
-            ops,
+            base_clock: state.clock.clone(),
+            ops: ops.collect(),
             timestamp: Utc::now(),
-        })
+        }
     }
 
     fn resolve_quad(
@@ -2763,6 +2697,7 @@ impl ReplicationEngine {
         self.apply_irokle_plan(
             &incoming,
             ApplyPlan {
+                settings: &CommitSettings::default(),
                 hints: None,
                 diagnostics: DiagnosticsMode::Immediate,
                 id: crate::sync::MutationId(digest),
@@ -2778,7 +2713,11 @@ impl ReplicationEngine {
 
     /// Validate and merge an externally transported batch under the graph write lock.
     /// Missing causal dependencies leave source state unchanged for transport retry.
-    pub(crate) fn merge_batch(&self, incoming: &Batch) -> Result<MergeResult, MergeError> {
+    pub(crate) fn merge_batch(
+        &self,
+        incoming: &Batch,
+        settings: &CommitSettings,
+    ) -> Result<MergeResult, MergeError> {
         crate::sync::check_batch(incoming)
             .map_err(|error| MergeError::InputRejected(error.to_string()))?;
         self.check_causal_base(incoming)?;
@@ -2786,6 +2725,7 @@ impl ReplicationEngine {
         self.apply_irokle_plan(
             incoming,
             ApplyPlan {
+                settings,
                 hints: None,
                 diagnostics: DiagnosticsMode::Immediate,
                 id: crate::sync::MutationId(digest),
@@ -2829,17 +2769,6 @@ impl ReplicationEngine {
         plan: ApplyPlan<'_>,
     ) -> Result<MergeResult, MergeError> {
         let graph = &incoming.graph;
-
-        // Reject both local and replicated writes after a permanent tombstone.
-        if self.store.graph_tombstoned(graph)? {
-            return Ok(MergeResult { applied: false });
-        }
-
-        // Self-guarding, so it must run before the commit guard is taken.
-        if !self.store.contains_graph(graph)? {
-            self.store.create_graph(graph)?;
-        }
-
         // Keep dedup, clock advancement, and diagnostics under one commit guard.
         #[cfg(feature = "shacl-core")]
         let (merged, binding_work, binding_changes, data_version, pending_graphs) = {
@@ -2907,62 +2836,62 @@ impl ReplicationEngine {
         incoming: &Batch,
         plan: ApplyPlan<'_>,
     ) -> Result<MergeResult, MergeError> {
-        let graph = &incoming.graph;
+        let _receipt_guard = self.store.receipt_guard(&plan.id);
+        let mut batch = self.store.new_batch();
+        let applied = self.stage_incoming(&mut batch, (incoming, plan))?;
+        if !batch.is_empty() {
+            self.commit_settled(batch, plan.settings)?;
+        }
+        Ok(MergeResult { applied })
+    }
 
-        let mut vector_clock = self.store.get_vector_clock(graph)?;
-        if vector_clock.contains(&Dot {
+    /// Commits a change at the durability its receipt states.
+    fn commit_settled(
+        &self,
+        batch: WriteBatch,
+        settings: &CommitSettings,
+    ) -> crate::store::Result<()> {
+        let durability = match settings.persist {
+            true => self.store.persist_mode(),
+            false => commonstorage::Durability::Buffer,
+        };
+        self.store.commit(batch.durability(durability))
+    }
+
+    /// Stages a received event unless the graph is deleted or holds the event already.
+    fn stage_incoming(
+        &self,
+        batch: &mut WriteBatch,
+        event: (&Batch, ApplyPlan<'_>),
+    ) -> Result<bool, MergeError> {
+        let (incoming, plan) = event;
+        let state = self.store.load_graph(&incoming.graph)?;
+        // Reject both local and replicated writes after a permanent tombstone.
+        if state.tombstone.is_some() {
+            return Ok(false);
+        }
+        let dot = Dot {
             actor: incoming.actor,
             counter: incoming.counter,
-        }) {
-            let receipt = crate::sync::MutationReceipt {
-                id: plan.id,
-                admission_sequence: 0,
-                graph: graph.clone(),
-                request_digest: plan.request_digest,
-                event_id: plan.event_id,
-                topic: plan.topic,
-                publish_after: plan.publish_after.cloned(),
-                topic_epoch: plan.topic_epoch,
-                topic_genesis: plan.topic_genesis,
-                search_token: None,
-                repair_graphs: vec![graph.clone()],
-                source: crate::sync::SourceOutcome::Duplicate,
-                persistence: crate::sync::PersistenceOutcome::Pending,
-                repairs: settled_repairs(),
-                source_version: clock_digest(&vector_clock)?,
-                updated_unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
-            };
-            let _receipt_guard = self.store.receipt_guard(&plan.id);
-            let mut batch = self.store.new_batch();
-            match self.store.mutation_receipt(&plan.id)? {
-                None => self.store.stage_receipt(&mut batch, &receipt).map(drop)?,
-                // Another path already applied this prepared record, so it is finished.
-                Some(existing)
-                    if existing.source == crate::sync::SourceOutcome::Prepared
-                        && existing.event_id.is_some()
-                        && existing.event_id == receipt.event_id =>
-                {
-                    self.store.stage_receipt_update(&mut batch, &receipt)?;
-                }
-                // Any other receipt stored for this id is kept, even one of a reused id.
-                Some(_) => return Ok(MergeResult { applied: false }),
-            }
-            self.store.commit(batch)?;
-            return Ok(MergeResult { applied: false });
-        }
-
-        let pending = plan.diagnostics.pending_diagnostics(|| {
-            Ok(PendingDiagnostics {
-                previous: self.store.graph_diagnostics(graph)?,
-                summary: crate::rules::summarize_ops(graph, &incoming.ops),
-            })
-        })?;
-
-        self.apply_single_batch(ApplyBatch {
+        };
+        #[cfg(feature = "shacl-core")]
+        let ruled = self.store.graph_has_rules(&incoming.graph)?;
+        #[cfg(not(feature = "shacl-core"))]
+        let ruled = false;
+        let duplicate = state.clock.contains(&dot);
+        let apply = ApplyBatch {
             incoming,
-            clock: &mut vector_clock,
+            state: &state,
             plan,
-        })?;
+            ruled,
+        };
+        if duplicate {
+            self.stage_duplicate(batch, &apply)?;
+        } else {
+            self.stage_applied(batch, apply)?;
+        }
+        Ok(!duplicate)
+    }
 
         if let Some(pending) = &pending {
             self.settle_diagnostics(graph, pending)?;
