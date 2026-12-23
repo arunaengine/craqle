@@ -71,6 +71,8 @@ All notable changes to Craqle are documented here.
   stored row. The index worker gathers commits for 200 ms, unless a query needs them earlier, and
   writes them sorted. A small document costs less than one row in the index. The format of the
   index is now 7. The first opening builds an earlier index again before it returns.
+- A new term is one row with its text and its id in the query index. The index worker writes it, and
+  until then the text waits in the queue of the index and in memory.
 - A receipt is one row in place of five and is replaced instead of removed. At least the next 4,096
   changes leave it there. The first opening converts earlier receipts.
 - A graph of up to 128 quads is one row with its quads, dots, clock, policy, metadata and

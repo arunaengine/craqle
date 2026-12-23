@@ -11,6 +11,7 @@ use commonstorage::{
 };
 
 use super::blocks::{BlockChanges, Shape, write_blocks};
+use super::dictionary::{TermChanges, write_terms};
 use super::receipts::write_slot;
 use super::{
     GRAPH_CLOCK_PREFIX, GRAPH_DIAGNOSTICS_PREFIX, GRAPH_META_PREFIX, LOG_HEAD_PREFIX, decode_dots,
@@ -682,10 +683,16 @@ pub(super) fn place_rows(
     let mut graphs = BTreeMap::<GraphKey, Vec<RowWrite>>::new();
     let mut spaces: Option<Arc<GraphSpaces>> = None;
     let mut blocks = BTreeMap::<String, (commonstorage::Keyspace, Shape, BlockChanges)>::new();
+    let mut terms = TermChanges::new();
+    let mut dictionary = None;
     let mut queued = BlockChanges::<6>::new();
     let mut queue = None;
     for row in rows {
-        if row.0.is_queue() {
+        if let Some(face) = row.0.face() {
+            let (space, key, value) = row;
+            terms.entry(key).or_default().note(face, value)?;
+            dictionary = Some(space);
+        } else if row.0.is_queue() {
             let key = Shape::Queue.key(&row.1).ok_or_else(misshapen)?;
             queued.insert(key, row.2.map(|_| 0));
             queue = Some(row.0);
@@ -712,6 +719,9 @@ pub(super) fn place_rows(
     }
     for (space, shape, changes) in blocks.values() {
         write_blocks(tx, (space, *shape), changes)?;
+    }
+    if let Some(dictionary) = dictionary {
+        write_terms(tx, dictionary.committed(), terms)?;
     }
     if let Some(queue) = queue {
         write_blocks(tx, (queue.committed(), Shape::Queue), &queued)?;

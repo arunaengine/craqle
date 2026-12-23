@@ -142,7 +142,7 @@ impl Lent {
         match space.role() {
             Role::Dictionary => match self.staged_term(key) {
                 Some(text) => Ok(Some(text)),
-                None => space.committed().get(key),
+                None => space.newest(key),
             },
             _ => space.read(self, key),
         }
@@ -156,7 +156,7 @@ impl Lent {
         self.read().get_many(space.committed(), keys)
     }
 
-    fn staged_term(&self, key: &[u8]) -> Option<ByteView> {
+    pub(super) fn staged_term(&self, key: &[u8]) -> Option<ByteView> {
         let id = TermId::from_be_bytes(key.try_into().ok()?);
         let effects = lock(&self.effects);
         let text = effects.terms.get(&id)?;

@@ -58,6 +58,8 @@ use commonstorage::{
 mod blocks;
 #[path = "changes.rs"]
 mod changes;
+#[path = "dictionary.rs"]
+mod dictionary;
 #[path = "graph_rows.rs"]
 mod graph_rows;
 #[path = "index_queue.rs"]
@@ -76,6 +78,7 @@ use blocks::Shape;
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
 pub(crate) use changes::{GraphChange, Published};
+use dictionary::Face;
 use graph_rows::{GraphSpaces, Part};
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
@@ -597,6 +600,7 @@ type QueryQuadKey = [u8; 32];
 /// Since 7 the rows of the index lie in blocks. An older index is built again.
 const QV_SCHEMA_VERSION: u32 = 7;
 const QV_HEADER_KEY: [u8; 1] = *b"H";
+/// Until version 6 the ids of terms were rows of their own.
 const PRIMARY_TERM_MAP: &str = "qv2_term_to_query";
 const PRIMARY_QUERY_MAP: &str = "qv2_query_to_term";
 const SECONDARY_TERM_MAP: &str = "qv3_term_to_query";
@@ -1178,7 +1182,7 @@ impl WriteBatch {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows.is_empty() && self.pending_terms.is_empty()
     }
 
     /// How durable the commit is before it returns; [`Durability::Buffer`] unless set.
@@ -4481,7 +4485,7 @@ impl GraphStore {
 
     /// Removes an index of an earlier format, whose rows nobody can read any more, and tells
     /// whether there was one. What commits owe it stays queued.
-    fn retire_old_index(&self) -> Result<bool> {
+    fn retire_old_index(&self, prefix: &str) -> Result<bool> {
         let header = self.qv2_meta.get(QV_HEADER_KEY)?;
         let version = header.as_ref().and_then(|header| {
             let version = header.strip_prefix(&QV_HEADER_MAGIC)?.first_chunk()?;
@@ -4499,10 +4503,14 @@ impl GraphStore {
                 spaces.posg,
                 spaces.ospg,
                 spaces.gosp,
-                spaces.term_to_query,
                 spaces.query_to_term,
             ] {
                 keyspace.clear()?;
+            }
+        }
+        for name in [PRIMARY_TERM_MAP, SECONDARY_TERM_MAP] {
+            if let Some(names) = self.db.existing_keyspace(&format!("{prefix}{name}"))? {
+                names.clear()?;
             }
         }
         for keyspace in self.qv3_meta.plain() {
@@ -5222,14 +5230,12 @@ impl GraphStore {
             return Ok(id);
         }
         if let Some(batch) = batch {
-            batch.insert(&self.terms, key, term.0.as_bytes());
             batch.pending_terms.insert(id, term.0.clone());
             return Ok(id);
         }
 
         if self.is_view() {
             let mut batch = self.new_batch();
-            batch.insert(&self.terms, key, term.0.as_bytes());
             batch.pending_terms.insert(id, term.0.clone());
             self.commit_rows(batch)?;
             return Ok(id);
@@ -5264,7 +5270,7 @@ impl GraphStore {
             confirm_stored_term(known.0.as_bytes(), term)?;
             return Ok(true);
         }
-        let Some(stored) = self.terms.get(id.to_be_bytes())? else {
+        let Some(stored) = self.terms.known_text(id)? else {
             return Ok(false);
         };
         confirm_stored_term(stored.as_ref(), term)?;
@@ -8084,7 +8090,10 @@ impl GraphStore {
             Ok(Keyspace::with_counters(meta, counts))
         };
 
-        let terms = space("terms", point_read_heavy, Role::Dictionary)?;
+        let follower = Follower::new(&rows("qv2_meta", point_read_heavy)?);
+        let dictionary = rows("terms", point_read_heavy)?;
+        let face = |face| Keyspace::of_terms(dictionary.clone(), face, &follower.texts);
+        let terms = face(Face::Text);
         let graph_rows = KeyspaceOptions::default().buffer_bytes(WRITE_MEMTABLE_BYTES);
         let spaces = Arc::new(GraphSpaces {
             rows: rows("graph_rows", graph_rows)?,
@@ -8111,7 +8120,7 @@ impl GraphStore {
             qv2_posg: order("qv2_posg")?,
             qv2_ospg: order("qv2_ospg")?,
             qv2_gosp: order("qv2_gosp")?,
-            primary_term_map: open(PRIMARY_TERM_MAP, point_read_heavy)?,
+            primary_term_map: face(Face::Ids(0)),
             primary_query_map: names(PRIMARY_QUERY_MAP)?,
             qv2_meta: counters("qv2")?,
             qv3_gspo: order("qv3_gspo")?,
@@ -8120,7 +8129,7 @@ impl GraphStore {
             qv3_posg: order("qv3_posg")?,
             qv3_ospg: order("qv3_ospg")?,
             qv3_gosp: order("qv3_gosp")?,
-            secondary_term_map: open(SECONDARY_TERM_MAP, point_read_heavy)?,
+            secondary_term_map: face(Face::Ids(1)),
             secondary_query_map: names(SECONDARY_QUERY_MAP)?,
             qv3_meta: counters("qv3")?,
             search_queue: Keyspace::of_queue(rows("search_queue_v1", blocks)?),
@@ -8148,7 +8157,7 @@ impl GraphStore {
             qv_maintenance: Mutex::new(()),
             qv_gate: QvCommitGate::new(),
             qv_commit_wait: QV_COMMIT_WAIT,
-            follower: Follower::default(),
+            follower,
             unfit: Mutex::default(),
             rebuilt_unfit: Mutex::default(),
             #[cfg(test)]
@@ -8254,7 +8263,7 @@ impl GraphStore {
             store.graphs.prefix([SHACL_BINDING_PREFIX]).has_row()?,
             Ordering::Release,
         );
-        let had_older = store.retire_old_index()?;
+        let had_older = store.retire_old_index(&prefix)?;
         store.recover_query_build(None)?;
         store.initialize_indexes()?;
         if had_older {
@@ -8591,7 +8600,6 @@ impl GraphStore {
             &self.qv2_posg,
             &self.qv2_ospg,
             &self.qv2_gosp,
-            &self.primary_term_map,
             &self.primary_query_map,
             &self.qv2_meta,
             &self.qv3_gspo,
@@ -8600,7 +8608,6 @@ impl GraphStore {
             &self.qv3_posg,
             &self.qv3_ospg,
             &self.qv3_gosp,
-            &self.secondary_term_map,
             &self.secondary_query_map,
             &self.qv3_meta,
             &self.search_queue,
@@ -8645,11 +8652,16 @@ impl GraphStore {
         Ok(())
     }
 
-    fn read_term(&self, id: TermId) -> Result<EncodedTerm> {
-        match self.terms.get(id.to_be_bytes())? {
-            Some(bytes) => Ok(EncodedTerm(decode_term_text(bytes.as_ref())?)),
-            None => Err(StoreError::TermNotFound(id.0)),
-        }
+    /// Reads a term and tells whether it is certain to stay, so that a cache may hold it.
+    fn read_term(&self, id: TermId) -> Result<(EncodedTerm, bool)> {
+        let known = self.terms.known_text(id)?;
+        let stays = known.is_some() && !self.stages_term(id);
+        let text = match known {
+            Some(text) => Some(text),
+            None => self.terms.get(id.to_be_bytes())?,
+        };
+        let text = text.ok_or(StoreError::TermNotFound(id.0))?;
+        Ok((EncodedTerm(decode_term_text(text.as_ref())?), stays))
     }
 
     /// Decodes an immutable term through the bounded global cache.
@@ -8666,8 +8678,9 @@ impl GraphStore {
         }
         self.term_cache_misses.fetch_add(1, Ordering::Relaxed);
 
-        let term = Arc::new(self.read_term(id)?);
-        if self.stages_term(id) {
+        let (term, stays) = self.read_term(id)?;
+        let term = Arc::new(term);
+        if !stays {
             return Ok(term);
         }
         let mut cache = self
@@ -8688,7 +8701,7 @@ impl GraphStore {
 
     pub fn lookup_term(&self, term: &EncodedTerm) -> Result<Option<TermId>> {
         let id = hash_term(term);
-        let Some(existing) = self.terms.get(id.to_be_bytes())? else {
+        let Some(existing) = self.terms.known_text(id)? else {
             return Ok(None);
         };
         // Compare the raw bytes; only decode when they differ, i.e. on the

@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use commonstorage::{ByteView, Database, Error, ErrorKind, Readable, Result, prefix_end};
 
+use super::TermId;
 use super::blocks::{BlockRows, Shape, find};
 use super::changes::Lent;
+use super::dictionary::{Face, TermRow, WaitingTexts};
 use super::graph_rows::{Bounds, GraphKey, GraphRow, GraphSpaces, Pair, Part, RowCache, RowScan};
 
 /// What the rows of a keyspace are.
@@ -43,6 +45,8 @@ enum Layout {
     Slots,
     /// The search work in the order of its tokens, in blocks.
     Queue,
+    /// One face of the dictionary, whose latest texts may still wait in memory.
+    Terms(Face, Arc<WaitingTexts>),
 }
 
 /// The state of all keyspaces that a reader keeps.
@@ -85,6 +89,7 @@ enum Source {
     Small(Box<SmallScan>),
     Blocks(Box<BlockRows>),
     Queue(Box<BlockRows<6>>),
+    Terms(commonstorage::Rows, Face),
     Merged(Box<Merged>),
     Failed(Option<Error>),
 }
@@ -155,6 +160,61 @@ impl Keyspace {
         }
     }
 
+    /// One face of the dictionary.
+    pub(super) fn of_terms(
+        rows: commonstorage::Keyspace,
+        face: Face,
+        texts: &Arc<WaitingTexts>,
+    ) -> Self {
+        let role = match face {
+            Face::Text => Role::Dictionary,
+            Face::Ids(_) => Role::Derived,
+        };
+        Self {
+            layout: Layout::Terms(face, Arc::clone(texts)),
+            ..Self::new(rows, role)
+        }
+    }
+
+    pub(super) fn face(&self) -> Option<Face> {
+        match &self.layout {
+            Layout::Terms(face, _) => Some(*face),
+            _ => None,
+        }
+    }
+
+    /// The text of a term that this change or a commit brought along, but not one that somebody
+    /// else may still take back.
+    pub(super) fn known_text(&self, id: TermId) -> Result<Option<ByteView>> {
+        let key = id.to_be_bytes();
+        if let Some(text) = self.lent.as_ref().and_then(|lent| lent.staged_term(&key)) {
+            return Ok(Some(text));
+        }
+        let stored = || -> Result<Option<ByteView>> {
+            let row = self.rows.get(key)?.map(TermRow::open).transpose()?;
+            Ok(row.and_then(|row| row.show(Face::Text)))
+        };
+        let Layout::Terms(_, texts) = &self.layout else {
+            return self.rows.get(key);
+        };
+        if let Some(text) = stored()? {
+            return Ok(Some(text));
+        }
+        match texts.committed(id)? {
+            Some(text) => Ok(Some(text.as_bytes().into())),
+            // Its row may have been written in between.
+            None => stored(),
+        }
+    }
+
+    /// Removes all rows at once, which only a keyspace that shares its rows with nobody can do.
+    pub(super) fn clear(&self) -> Result<()> {
+        match &self.layout {
+            Layout::Terms(..) => Err(Error::new(ErrorKind::Invalid, "terms are never removed")),
+            _ => self.rows.clear(),
+        }
+    }
+
     pub(super) fn is_queue(&self) -> bool {
         matches!(self.layout, Layout::Queue)
     }
@@ -165,6 +225,10 @@ impl Keyspace {
 
     /// The stored rows themselves, whatever they mean, in all keyspaces that belong to this one.
     pub(super) fn plain(&self) -> Vec<Self> {
+        if self.face().is_some() {
+            // The other faces need the same rows.
+            return vec![self.clone()];
+        }
         let counts = match &self.layout {
             Layout::Counters(counts) => Some(counts),
             _ => None,
@@ -177,7 +241,7 @@ impl Keyspace {
     /// Whether the store writes the row itself and not a larger one that holds it.
     pub(super) fn writes_plain(&self, key: &[u8]) -> bool {
         let is_part = self.graph_of(key).is_some() || self.blocks_of(key).is_some();
-        !is_part && !self.has_slots() && !self.is_queue()
+        !is_part && !self.has_slots() && !self.is_queue() && self.face().is_none()
     }
 
     /// The keyspace and shape of the block that holds a row with this key.
@@ -229,7 +293,7 @@ impl Keyspace {
 
     /// Reads a row of the last commit. The form of a graph may change between two reads, so a
     /// row that seems to be missing is looked for again in one state.
-    fn newest(&self, key: &[u8]) -> Result<Option<ByteView>> {
+    pub(super) fn newest(&self, key: &[u8]) -> Result<Option<ByteView>> {
         let Some((graph, spaces)) = self.graph_of(key) else {
             return self.read(&Newest, key);
         };
@@ -257,6 +321,21 @@ impl Keyspace {
             && let Some(row) = state.graph_row(spaces, graph)?
         {
             return row.get(*part, rest);
+        }
+        if let Layout::Terms(face, texts) = &self.layout {
+            let show = |row: Option<ByteView>| -> Result<Option<ByteView>> {
+                Ok((row.map(TermRow::open).transpose()?).and_then(|row| row.show(*face)))
+            };
+            let shown = show(state.stored(&self.rows, key)?)?;
+            if shown.is_some() || *face != Face::Text {
+                return Ok(shown);
+            }
+            // A text belongs to its key for ever, so a later state may give it too.
+            let id = key.try_into().map(TermId::from_be_bytes);
+            return match id.ok().and_then(|id| texts.text(id)) {
+                Some(text) => Ok(Some(text.as_bytes().into())),
+                None => show(self.rows.get(key)?),
+            };
         }
         if self.is_queue() {
             let mut rows = self.read_range(state, (Bound::Included(key), Bound::Included(key)));
@@ -287,6 +366,9 @@ impl Keyspace {
                 let stored = state.stored_range(&self.rows, as_slices(&keys.stored(Shape::Queue)));
                 let rows = BlockRows::new(stored, Shape::Queue, keys);
                 return Rows(Source::Queue(Box::new(rows)));
+            }
+            Layout::Terms(face, _) => {
+                return Rows(Source::Terms(state.stored_range(&self.rows, range), *face));
             }
             Layout::Blocks(shape) => return blocks(&self.rows, *shape),
             Layout::Counters(counts) => {
@@ -357,6 +439,12 @@ impl Keyspace {
             None => Ok(self.newest(key.as_ref())?.is_some()),
             Some(lent) => Ok(lent.get(self, key.as_ref())?.is_some()),
         }
+    }
+
+    /// The length of the latest value of `key` in bytes.
+    pub(crate) fn size_of<K: AsRef<[u8]>>(&self, key: K) -> Result<Option<u32>> {
+        let value = self.get(key)?;
+        Ok(value.map(|value| u32::try_from(value.len()).unwrap_or(u32::MAX)))
     }
 
     pub(crate) fn range<K: AsRef<[u8]>, R: RangeBounds<K>>(&self, range: R) -> Rows {
@@ -488,7 +576,12 @@ impl Snapshot {
             (Some((graph, spaces)), Self::Committed(state)) => state.graph_row(spaces, graph)?,
             (Some((graph, spaces)), Self::Within(lent)) => lent.graph_row(spaces, graph)?,
         };
-        if row.is_some() || matches!(space.layout, Layout::Blocks(_) | Layout::Counters(_)) {
+        if row.is_some()
+            || matches!(
+                space.layout,
+                Layout::Blocks(_) | Layout::Counters(_) | Layout::Terms(..)
+            )
+        {
             return keys.iter().map(|key| self.get(space, key)).collect();
         }
         match self {
@@ -510,7 +603,11 @@ impl Snapshot {
     #[inline]
     pub(crate) fn size_of<K: AsRef<[u8]>>(&self, space: &Keyspace, key: K) -> Result<Option<u32>> {
         match self {
-            Self::Committed(state) => state.snapshot.size_of(space, key),
+            Self::Committed(state) if space.is_plain() => state.snapshot.size_of(space, key),
+            Self::Committed(state) => {
+                let value = space.read(&**state, key.as_ref())?;
+                Ok(value.map(|value| u32::try_from(value.len()).unwrap_or(u32::MAX)))
+            }
             Self::Within(lent) => {
                 let value = lent.get(space, key.as_ref())?;
                 Ok(value.map(|value| u32::try_from(value.len()).unwrap_or(u32::MAX)))
@@ -585,10 +682,20 @@ impl Iterator for Rows {
             Source::Small(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Blocks(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Queue(rows) => rows.next_pair().transpose().map(Row::Made),
+            Source::Terms(rows, face) => rows.find_map(|row| shown_row(row, *face)),
             Source::Merged(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Failed(error) => error.take().map(|error| Row::Made(Err(error))),
         }
     }
+}
+
+/// What `face` shows of a row of the dictionary.
+fn shown_row(row: commonstorage::Row, face: Face) -> Option<Row> {
+    let shown = row.into_inner().and_then(|(key, value)| {
+        let value = TermRow::open(value)?.show(face);
+        Ok(value.map(|value| (key, value)))
+    });
+    shown.transpose().map(Row::Made)
 }
 
 impl Merged {

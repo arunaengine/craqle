@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 use commonstorage::ByteView;
 
+use super::dictionary::WaitingTexts;
 use super::{
-    EncodedQuad, FtsQueueKey, GraphStore, IndexHeaderRead, NetQuadTransition, PendingFts,
-    QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, RowBatch, Snapshot, StoreError,
-    StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions,
+    EncodedQuad, EncodedTerm, FtsQueueKey, GraphStore, IndexHeaderRead, NetQuadTransition,
+    PendingFts, QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, RowBatch, Snapshot,
+    StoreError, StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions, hash_term,
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
@@ -36,7 +37,9 @@ const LAG_LIMIT: Duration = Duration::from_millis(500);
 /// A missed wake or a failed pass is made up for after this time.
 const IDLE_POLL: Duration = Duration::from_millis(500);
 
-const ROW_VERSION: u8 = 1;
+/// Since 2 a row brings the texts of new terms along.
+const ROW_VERSION: u8 = 2;
+const TEXTLESS_VERSION: u8 = 1;
 const DELETED_FLAG: u8 = 1;
 const REINDEX_FLAG: u8 = 2;
 const ROW_HEADER: usize = 6;
@@ -54,6 +57,8 @@ pub(super) struct Follower {
     attached: AtomicBool,
     woken: Mutex<bool>,
     changed: Condvar,
+    /// Texts of new terms that rows of the queue bring along.
+    pub(super) texts: Arc<WaitingTexts>,
     /// Index commits that still succeed before one fails without a change.
     #[cfg(test)]
     failure_after: AtomicUsize,
@@ -151,8 +156,9 @@ struct CoveredState {
     index: Snapshot,
 }
 
-impl Default for Follower {
-    fn default() -> Self {
+impl Follower {
+    /// `queue` is the keyspace that holds the queue.
+    pub(super) fn new(queue: &commonstorage::Keyspace) -> Self {
         Self {
             rows: Mutex::default(),
             covered: Mutex::default(),
@@ -160,6 +166,7 @@ impl Default for Follower {
             attached: AtomicBool::new(false),
             woken: Mutex::default(),
             changed: Condvar::new(),
+            texts: Arc::new(WaitingTexts::new(queue.clone())),
             #[cfg(test)]
             failure_after: AtomicUsize::new(usize::MAX),
             #[cfg(test)]
@@ -168,9 +175,7 @@ impl Default for Follower {
             paused: Mutex::default(),
         }
     }
-}
 
-impl Follower {
     fn rows(&self) -> MutexGuard<'_, OpenRows> {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -191,6 +196,7 @@ impl Follower {
 
     /// Forgets rows that are settled, or that no commit wrote.
     pub(super) fn close_rows(&self, settled: &QueuedRows) {
+        self.texts.close(settled.rows().map(QueuedRow::key));
         let mut rows = self.rows();
         for row in &settled.rows {
             rows.remove(row.number);
@@ -295,15 +301,28 @@ impl Follower {
 }
 
 impl GraphStore {
-    /// Stages one queue row per changed graph.
+    /// Stages one queue row per changed graph. The first one brings the new terms along, which
+    /// are rows of their own in a batch that changes no graph.
     pub(super) fn stage_index_queue(&self, batch: &mut WriteBatch) -> QueuedRows {
-        let owed = owed_changes(&batch.publish.quad_mutations, &batch.pending_fts);
+        let mut owed = owed_changes(&batch.publish.quad_mutations, &batch.pending_fts);
+        let texts = batch.pending_terms.iter();
+        let texts = texts.map(|(id, text)| (*id, Arc::from(text.as_str())));
+        match owed.values_mut().next() {
+            Some(first) => first.texts = texts.collect(),
+            None => {
+                let rows = texts.map(|(id, text)| (id.to_be_bytes(), ByteView::from(&*text)));
+                for (key, text) in rows.collect::<Vec<_>>() {
+                    batch.insert(&self.terms, key, text);
+                }
+            }
+        }
         let mut queued = QueuedRows::default();
         for (graph, owed) in owed {
             let row = self.follower.open_row(graph);
             queued.rows.push(row);
             queued.changes += 1 + owed.transitions.len();
             batch.insert(&self.qv2_meta, row.key(), owed.encode());
+            self.follower.texts.add(row.key(), owed.texts);
         }
         queued
     }
@@ -507,6 +526,9 @@ impl GraphStore {
             let transitions = transitions.filter(|change| change.was_live != change.is_live);
             self.stage_index_update(&mut batch, transitions.collect())?;
         }
+        for (id, text) in &pass.texts {
+            batch.insert(&self.terms, id.to_be_bytes(), text.as_bytes());
+        }
         let settled = pass.keys.iter().filter_map(|key| {
             let number = row_number(key)?;
             let graph = queue_graph(key).unwrap_or(TermId(0));
@@ -591,13 +613,17 @@ impl GraphStore {
             self.follower.rows().last = decode_position(&row).1;
         }
         for row in self.qv2_meta.prefix([QV_DEBT_TAG]) {
-            let key = row.key()?;
+            let (key, value) = row.into_inner()?;
             // An earlier version named no graph, and its rows settle for all graphs at once.
             let graph = queue_graph(&key).unwrap_or(TermId(0));
             if let Some(number) = row_number(&key) {
                 let mut rows = self.follower.rows();
                 rows.last = rows.last.max(number);
                 rows.insert(number, graph);
+                drop(rows);
+                let owed = OwedChange::decode(graph, &value);
+                let texts = owed.map(|owed| owed.texts).unwrap_or_default();
+                self.follower.texts.add(queue_key(number, graph), texts);
             }
         }
         Ok(())
@@ -725,6 +751,8 @@ impl Drop for Attached {
 struct OwedChange {
     transitions: Vec<NetQuadTransition>,
     search: SearchWork,
+    /// New terms of the commit, whose rows the index writes.
+    texts: Vec<(TermId, Arc<str>)>,
 }
 
 #[derive(Default)]
@@ -754,8 +782,13 @@ impl OwedChange {
                 bytes.extend(term.to_be_bytes());
             }
         }
+        bytes.extend((subjects as u32).to_be_bytes());
         for subject in &self.search.subjects {
             bytes.extend(subject.to_be_bytes());
+        }
+        for (_, text) in &self.texts {
+            bytes.extend((text.len() as u32).to_be_bytes());
+            bytes.extend(text.as_bytes());
         }
         bytes
     }
@@ -763,17 +796,34 @@ impl OwedChange {
     /// `None` for a row this version did not write, such as the debt of an earlier one.
     fn decode(graph: TermId, bytes: &[u8]) -> Option<Self> {
         let (header, rest) = bytes.split_first_chunk::<ROW_HEADER>()?;
-        let [ROW_VERSION, flags, count @ ..] = *header else {
+        let [version, flags, count @ ..] = *header;
+        if ![ROW_VERSION, TEXTLESS_VERSION].contains(&version) {
             return None;
-        };
+        }
         let changes = (u32::from_be_bytes(count) as usize).checked_mul(CHANGE_BYTES)?;
         let (changes, subjects) = rest.split_at_checked(changes)?;
         let (changes, []) = changes.as_chunks::<CHANGE_BYTES>() else {
             return None;
         };
+        let (subjects, mut rest) = match version {
+            TEXTLESS_VERSION => (subjects, &[][..]),
+            _ => {
+                let (count, rest) = subjects.split_first_chunk()?;
+                let size = u32::from_be_bytes(*count) as usize;
+                rest.split_at_checked(size.checked_mul(TERM_BYTES)?)?
+            }
+        };
         let (subjects, []) = subjects.as_chunks::<TERM_BYTES>() else {
             return None;
         };
+        let mut texts = Vec::new();
+        while !rest.is_empty() {
+            let (size, bytes) = rest.split_first_chunk()?;
+            let (text, later) = bytes.split_at_checked(u32::from_be_bytes(*size) as usize)?;
+            let text = std::str::from_utf8(text).ok()?;
+            texts.push((hash_term(&EncodedTerm(text.to_owned())), Arc::from(text)));
+            rest = later;
+        }
         let term = |bytes: &[u8]| bytes.try_into().ok().map(TermId::from_be_bytes);
         let transitions = changes.iter().map(|change| {
             let is_live = change[0] == 1;
@@ -800,6 +850,7 @@ impl OwedChange {
                     .map(TermId::from_be_bytes)
                     .collect(),
             },
+            texts,
         })
     }
 }
@@ -811,6 +862,7 @@ struct IndexPass {
     graphs: std::collections::BTreeSet<TermId>,
     transitions: BTreeMap<QuadKey, NetQuadTransition>,
     search: BTreeMap<TermId, SearchWork>,
+    texts: BTreeMap<TermId, Arc<str>>,
     changes: usize,
     unreadable: bool,
     /// The commit up to which the index is complete after this pass.
@@ -829,6 +881,7 @@ impl IndexPass {
         };
         self.graphs.insert(graph);
         self.changes += 1 + owed.transitions.len();
+        self.texts.extend(owed.texts);
         for change in owed.transitions {
             let EncodedQuad {
                 graph,
@@ -976,6 +1029,9 @@ mod tests {
                 reindex: false,
                 subjects: [term("urn:s"), term("urn:other")].into(),
             },
+            texts: ["urn:s", "urn:ö"]
+                .map(|text| (term(text), named(text).0.into()))
+                .into(),
         };
         let bytes = owed.encode();
         let read = OwedChange::decode(graph, &bytes).unwrap();
@@ -988,6 +1044,7 @@ mod tests {
         assert_eq!(states(&read), states(&owed));
         assert_eq!(read.search.subjects, owed.search.subjects);
         assert!(read.search.deleted && !read.search.reindex);
+        assert_eq!(read.texts, owed.texts);
         assert_eq!(queue_graph(&queue_key(7, graph)), Some(graph));
         assert_eq!(row_number(&queue_key(7, graph)), Some(7));
         for broken in [
