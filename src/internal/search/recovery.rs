@@ -598,6 +598,24 @@ fn large_document_passed() {
     assert_eq!(found(&mut index, "largeneedle"), 10);
 }
 
+/// A pass that is repeated, since the store never heard of the first one, adds nothing twice.
+#[test]
+fn repeated_pass_unique() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let count = || index.pin_view().searcher.num_docs();
+    write_needles(&store, 0..5);
+    // The generation of the graph is there, so the first commit takes the entries off the queue.
+    store.arm_commit_failure();
+    index.drain_queues(&store, whole_queue(&store)).unwrap_err();
+    assert_eq!(count(), 5);
+    drain_all(&index, &store);
+    assert_eq!(count(), 5);
+    let token = store.current_dirty_token();
+    drain_all(&index, &store);
+    assert_eq!((count(), store.current_dirty_token()), (5, token));
+}
+
 /// Graphs that are indexed as a whole wait for each other when they need too much together.
 #[test]
 fn staged_graphs_wait() {
