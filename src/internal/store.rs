@@ -238,6 +238,8 @@ const SEARCH_STAGE_MAGIC: [u8; 2] = *b"SS";
 const SEARCH_ORDER_KEY: &[u8] = b"Q";
 const SEARCH_ORDER_FORMAT: u16 = 1;
 const RECEIPT_RETENTION: usize = 4_096;
+/// Receipts that may pass retention before a store with a worker trims them together.
+const TRIM_SLACK: usize = 256;
 const RECEIPT_EXPIRED_KEY: &[u8] = b"\0receipt-expired";
 const BATCH_RECEIPT_PREFIX: [u8; 2] = [0, b'B'];
 const BATCH_REVERSE_PREFIX: [u8; 2] = [0, b'R'];
@@ -1040,27 +1042,14 @@ struct ManifestChange<'a> {
     active: Option<GenerationId>,
 }
 
-/// A batch's durable half: the staged database writes plus the FTS queue keys
-/// whose tokens are minted when it publishes.
-struct DurableCommit {
-    batch: commonstorage::WriteBatch,
-    pending_fts: PendingFts,
-    pending_receipts: Vec<MutationReceipt>,
-    receipt_trim: ReceiptTrim,
-}
-
-/// Batch receipt mappings a batch stages; retention settles when the batch commits.
-#[derive(Default)]
-struct ReceiptTrim {
-    mappings: Vec<(Vec<u8>, u64)>,
-}
-
-/// Committed receipt counts and trim floors. Commits that change receipt order hold its
-/// lock from trim selection until the counts are updated, so both stay exact.
+/// Committed receipt counts and trim floors. Commits add to them once they are visible, and
+/// trims, which run alone, count again from time to time.
 #[derive(Default)]
 struct RetentionState {
     receipts: usize,
     batches: usize,
+    /// Rows removed since the counts were taken from the stored rows.
+    trimmed: usize,
     /// No committed order key sorts below a floor; `None` scans from the start.
     receipt_floor: Option<Vec<u8>>,
     batch_floor: Option<Vec<u8>>,
@@ -1082,7 +1071,23 @@ pub struct WriteBatch {
     /// Search work of the change, which gets its tokens when the index worker settles it.
     pending_fts: PendingFts,
     pending_receipts: Vec<MutationReceipt>,
-    receipt_trim: ReceiptTrim,
+    added: ReceiptsAdded,
+}
+
+/// Receipt rows that a change adds, counted for retention once it is committed.
+#[derive(Default)]
+struct ReceiptsAdded {
+    receipts: usize,
+    batches: usize,
+    lowest_receipt: Option<Vec<u8>>,
+    lowest_batch: Option<Vec<u8>>,
+}
+
+/// What a committed change still has to tell the memory of the store.
+struct CommittedChange {
+    graphs: Vec<TermId>,
+    added: ReceiptsAdded,
+    queued: index_queue::QueuedRows,
 }
 
 impl WriteBatch {
@@ -1094,7 +1099,7 @@ impl WriteBatch {
             publish: PendingPublish::default(),
             pending_fts: PendingFts::default(),
             pending_receipts: Vec::new(),
-            receipt_trim: ReceiptTrim::default(),
+            added: ReceiptsAdded::default(),
         }
     }
 
@@ -11597,59 +11602,81 @@ impl GraphStore {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stages retention trims against committed receipts; callers hold the retention lock.
-    fn stage_retention(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        trim: RetentionTrim<'_>,
-    ) -> Result<RetentionState> {
-        let (receipts, receipt_floor) = self.trim_receipt_order(batch, &trim)?;
-        let (batches, batch_floor) = self.trim_batch_mappings(batch, &trim)?;
-        Ok(RetentionState {
-            receipts,
-            batches,
-            receipt_floor,
-            batch_floor,
-        })
+    /// Counts the receipts of a committed change and trims once enough of them are too old.
+    fn count_receipts(&self, added: ReceiptsAdded) {
+        if added.receipts == 0 && added.batches == 0 {
+            return;
+        }
+        let mut state = self.retention_guard();
+        state.receipts += added.receipts;
+        state.batches += added.batches;
+        if let Some(lowest) = &added.lowest_receipt {
+            lower_floor(&mut state.receipt_floor, lowest);
+        }
+        if let Some(lowest) = &added.lowest_batch {
+            lower_floor(&mut state.batch_floor, lowest);
+        }
+        let slack = if self.follower.is_attached() {
+            TRIM_SLACK
+        } else {
+            0
+        };
+        if state.receipts.max(state.batches) > RECEIPT_RETENTION + slack
+            && let Err(error) = self.trim_receipts(&mut state)
+        {
+            tracing::warn!(%error, "old mutation receipts stay until the next trim");
+        }
     }
 
-    /// Removes the oldest committed receipts past retention, returning the new count and
-    /// floor. Receipts this batch writes count once and are never removed by it.
+    /// Removes the oldest receipts past retention in one commit.
+    fn trim_receipts(&self, state: &mut RetentionState) -> Result<()> {
+        if state.trimmed >= RECEIPT_RETENTION {
+            *state = self.stored_retention()?;
+        }
+        let mut batch = self.buffered_batch();
+        let (receipts, receipt_floor) = self.trim_receipt_order(&mut batch, state)?;
+        let (batches, batch_floor) = self.trim_batch_mappings(&mut batch, state)?;
+        let removed = (state.receipts - receipts) + (state.batches - batches);
+        self.commit_fjall_batch(batch)?;
+        *state = RetentionState {
+            receipts,
+            batches,
+            trimmed: state.trimmed + removed,
+            receipt_floor,
+            batch_floor,
+        };
+        Ok(())
+    }
+
+    /// Counts what is stored now.
+    fn stored_retention(&self) -> Result<RetentionState> {
+        let mut state = RetentionState::default();
+        for row in self.receipt_order.iter() {
+            let key = row.key()?;
+            if key.starts_with(BATCH_ORDER_PREFIX) {
+                state.batches += 1;
+            } else if key.len() == 40 {
+                state.receipts += 1;
+            }
+        }
+        Ok(state)
+    }
+
+    /// Removes the oldest committed receipts past retention, returning the new count and floor.
     fn trim_receipt_order(
         &self,
         batch: &mut commonstorage::WriteBatch,
-        trim: &RetentionTrim<'_>,
+        state: &RetentionState,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        let mut staged = HashSet::new();
-        let mut added = 0usize;
-        let mut floor = trim.state.receipt_floor.clone();
-        let mut lowest: Option<Vec<u8>> = None;
-        for receipt in trim.pending {
-            if !staged.insert(receipt.id.0) {
-                continue;
-            }
-            if !self.receipts.contains_key(receipt.id.0)? {
-                added += 1;
-            }
-            let order = receipt_order_key(receipt);
-            lower_floor(&mut floor, &order);
-            if lowest
-                .as_deref()
-                .is_none_or(|lowest| order.as_slice() < lowest)
-            {
-                lowest = Some(order.to_vec());
-            }
-        }
-        let live = trim.state.receipts + added;
-        let excess = live.saturating_sub(RECEIPT_RETENTION).min(QV_BUILD_ROWS);
-        if excess == 0 {
-            return Ok((live, floor));
-        }
+        let mut floor = state.receipt_floor.clone();
+        let excess = state.receipts.saturating_sub(RECEIPT_RETENTION);
+        let excess = excess.min(QV_BUILD_ROWS);
         let start = floor.clone().map_or(Bound::Unbounded, Bound::Included);
-        let mut next = floor;
-        let mut advance = true;
         let mut expired = None;
         let mut removed = 0usize;
+        if excess == 0 {
+            return Ok((state.receipts, floor));
+        }
         for guard in self
             .receipt_order
             .range::<Vec<u8>, _>((start, Bound::Unbounded))
@@ -11658,28 +11685,17 @@ impl GraphStore {
             if key.len() != 40 {
                 continue;
             }
-            // A receipt this batch rewrites stays live, so the floor must not pass it.
-            if <[u8; 32]>::try_from(id.as_ref()).is_ok_and(|id| staged.contains(&id)) {
-                advance = false;
-                continue;
-            }
             if let Some(value) = self.receipts.get(&id)? {
                 let receipt: MutationReceipt = postcard::from_bytes(value.as_ref())?;
                 expired = expired.max(Some(receipt.admission_sequence));
             }
             batch.remove(&self.receipt_order, key.clone());
             batch.remove(&self.receipts, id);
-            if advance {
-                next = Some(key.to_vec());
-            }
+            floor = Some(key.to_vec());
             removed += 1;
             if removed == excess {
                 break;
             }
-        }
-        // This batch's own keys are not visible to the scan; the floor must stay below them.
-        if let Some(lowest) = lowest {
-            lower_floor(&mut next, &lowest);
         }
         if let Some(expired) = expired {
             let stored = self
@@ -11693,40 +11709,26 @@ impl GraphStore {
                 stored.max(expired).to_be_bytes(),
             );
         }
-        Ok((live - removed, next))
+        Ok((state.receipts - removed, floor))
     }
 
-    /// Removes the oldest committed batch receipts past retention, returning the new
-    /// count and floor. Mappings this batch writes are not committed yet.
+    /// Removes the oldest committed batch receipts past retention, returning the new count and
+    /// floor.
     fn trim_batch_mappings(
         &self,
         batch: &mut commonstorage::WriteBatch,
-        trim: &RetentionTrim<'_>,
+        state: &RetentionState,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        let mut staged = HashSet::new();
-        let mut added = 0usize;
-        let mut floor = trim.state.batch_floor.clone();
-        let lowest = trim
-            .mappings
-            .iter()
-            .map(|(_, sequence)| batch_order_key(*sequence))
-            .min();
-        for (key, sequence) in trim.mappings {
-            if staged.insert(key) && !self.receipts.contains_key(key)? {
-                added += 1;
-            }
-            lower_floor(&mut floor, &batch_order_key(*sequence));
-        }
-        let live = trim.state.batches + added;
-        let excess = live.saturating_sub(RECEIPT_RETENTION).min(QV_BUILD_ROWS);
+        let mut floor = state.batch_floor.clone();
+        let excess = state.batches.saturating_sub(RECEIPT_RETENTION);
+        let excess = excess.min(QV_BUILD_ROWS);
         if excess == 0 {
-            return Ok((live, floor));
+            return Ok((state.batches, floor));
         }
         let start = floor.clone().map_or(
             Bound::Included(BATCH_ORDER_PREFIX.to_vec()),
             Bound::Included,
         );
-        let mut next = floor;
         let mut removed = 0usize;
         for guard in self
             .receipt_order
@@ -11742,16 +11744,13 @@ impl GraphStore {
             }
             batch.remove(&self.receipt_order, order.clone());
             batch.remove(&self.receipts, mapping_key);
-            next = Some(order.to_vec());
+            floor = Some(order.to_vec());
             removed += 1;
             if removed == excess {
                 break;
             }
         }
-        if let Some(lowest) = lowest {
-            lower_floor(&mut next, &lowest);
-        }
-        Ok((live - removed, next))
+        Ok((state.batches - removed, floor))
     }
 
     /// Stage first acceptance evidence in the caller's source batch.
@@ -11780,12 +11779,11 @@ impl GraphStore {
         }
         #[cfg(test)]
         self.receipt_writes.fetch_add(1, Ordering::Relaxed);
-        batch
-            .inner
-            .insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
-        batch
-            .inner
-            .insert(&self.receipt_order, receipt_order_key(&stored), stored.id.0);
+        batch.insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
+        let order = receipt_order_key(&stored);
+        batch.insert(&self.receipt_order, order, stored.id.0);
+        batch.added.receipts += 1;
+        batch.added.lowest_receipt = Some(order.to_vec());
         batch.pending_receipts.push(stored);
         Ok(None)
     }
@@ -11878,19 +11876,12 @@ impl GraphStore {
         {
             return Err(StoreError::ReceiptConflict);
         }
-        batch
-            .receipt_trim
-            .mappings
-            .push((key.to_vec(), mapping.sequence));
-        batch
-            .inner
-            .insert(&self.receipts, key, postcard::to_allocvec(&mapping)?);
-        batch
-            .inner
-            .insert(&self.receipts, batch_reverse_key(&link.id), key);
-        batch
-            .inner
-            .insert(&self.receipt_order, batch_order_key(mapping.sequence), key);
+        let order = batch_order_key(mapping.sequence);
+        batch.added.batches += 1;
+        batch.added.lowest_batch = Some(order.to_vec());
+        batch.insert(&self.receipts, key, postcard::to_allocvec(&mapping)?);
+        batch.insert(&self.receipts, batch_reverse_key(&link.id), key);
+        batch.insert(&self.receipt_order, order, key);
         Ok(())
     }
 
@@ -11990,16 +11981,10 @@ impl GraphStore {
         #[cfg(test)]
         self.receipt_writes.fetch_add(1, Ordering::Relaxed);
         if receipt_order_key(&previous) != receipt_order_key(&stored) {
-            batch
-                .inner
-                .remove(&self.receipt_order, receipt_order_key(&previous));
+            batch.remove(&self.receipt_order, receipt_order_key(&previous));
         }
-        batch
-            .inner
-            .insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
-        batch
-            .inner
-            .insert(&self.receipt_order, receipt_order_key(&stored), stored.id.0);
+        batch.insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
+        batch.insert(&self.receipt_order, receipt_order_key(&stored), stored.id.0);
         batch.pending_receipts.push(stored);
         Ok(())
     }
@@ -12052,7 +12037,7 @@ impl GraphStore {
         {
             return Err(StoreError::ReceiptConflict);
         }
-        batch.inner.insert(
+        batch.insert(
             &self.repair_audits,
             audit.id.0,
             postcard::to_allocvec(audit)?,
