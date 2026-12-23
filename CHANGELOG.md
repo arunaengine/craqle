@@ -50,6 +50,7 @@ All notable changes to Craqle are documented here.
 - Upserts and patches of a root data entity write its type, name and root `hasPart` link again
   under their new dot, so a concurrent `plan_remove_data` cannot leave the edited entity
   without them: the concurrent write wins.
+- A new graph no longer copies the list of all graphs of the search index, but a small part of it.
 - The search index costs far fewer disk syncs under constant writes. It writes with one indexing
   thread, and after a background commit it rests nine times as long as the pass took, at most one
   second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
@@ -67,10 +68,11 @@ All notable changes to Craqle are documented here.
 - The query index keeps no rows of its own for the triples within a graph of up to 512 quads, which
   are read from the graph itself. A graph that grows past the limit gets these rows in one commit
   and loses them again at half of it.
-- Up to 192 rows of the query index, of its counters and names and of the search queue lie in one
-  stored row. The index worker gathers commits for 200 ms, unless a query needs them earlier, and
-  writes them sorted. A small document costs less than one row in the index. The format of the
-  index is now 7. The first opening builds an earlier index again before it returns.
+- Up to 192 rows of the query index and of the search queue lie in one stored row, and so do up to
+  256 counters or 64 names of ids. The index worker gathers commits for 200 ms, unless a query
+  needs them earlier, and writes them sorted. A small document costs less than one row in the
+  index. The format of the index is now 7. The first opening builds an earlier index again before
+  it returns.
 - A new term is one row with its text and its id in the query index. The index worker writes it, and
   until then the text waits in the queue of the index and in memory.
 - A receipt is one row in place of five and is replaced instead of removed. At least the next 4,096

@@ -1,7 +1,4 @@
 //! Sorted rows of the query index and the search queue, many of them in one stored row.
-//!
-//! A block holds the keys of an interval and is stored under the upper end of it, which no change
-//! of the keys moves. The first stored row from a key on is therefore the one that may hold it.
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
@@ -11,10 +8,11 @@ use std::ops::Bound;
 use commonstorage::{ByteView, Error, ErrorKind, Readable, Result, WriteTransaction};
 
 use super::graph_rows::{Input, Pair, put_number};
-use super::{
-    GRAPH_DELETE_PREFIX, GRAPH_DIRTY_PREFIX, GRAPH_REINDEX_PREFIX, QV_GP_TAG, QV_GPO_TAG,
-    QV_GRAPH_TAG, QV_PO_TAG, QV_PREDICATE_TAG, QV_VERSION_TAG, SEARCH_ORDER_PREFIX,
-};
+use super::pages::single_tag;
+use super::{GRAPH_DELETE_PREFIX, GRAPH_DIRTY_PREFIX, GRAPH_REINDEX_PREFIX, SEARCH_ORDER_PREFIX};
+
+// A block is stored under the upper end of its interval, which no change of its keys moves. The
+// first stored row from a key on is therefore the one that may hold it.
 
 /// Most keys of a block. One that gets more is parted into full blocks and a rest, so that keys
 /// which come in their order leave full blocks behind.
@@ -28,10 +26,6 @@ const RESTART: usize = 16;
 pub(super) enum Shape {
     /// Four terms and no value.
     Order,
-    /// A term and the name it stands for.
-    Name,
-    /// A tag, up to three terms and a count.
-    Counter,
     /// A tag, a graph, perhaps a subject, and the first and last token of its search work.
     Dirty,
     /// A token and the search work that has it, whose key is the value.
@@ -84,10 +78,6 @@ impl Shape {
     fn columns(self, tag: u8) -> Option<usize> {
         match (self, tag) {
             (Self::Order, 0) => Some(4),
-            (Self::Name, 0) => Some(1),
-            (Self::Counter, QV_GRAPH_TAG | QV_PREDICATE_TAG | QV_VERSION_TAG) => Some(1),
-            (Self::Counter, QV_GP_TAG | QV_PO_TAG) => Some(2),
-            (Self::Counter, QV_GPO_TAG) => Some(3),
             (Self::Dirty, GRAPH_DIRTY_PREFIX) => Some(4),
             (Self::Dirty, GRAPH_REINDEX_PREFIX | GRAPH_DELETE_PREFIX) => Some(2),
             (Self::Queue, SEARCH_ORDER_PREFIX) => Some(6),
@@ -96,14 +86,14 @@ impl Shape {
     }
 
     fn is_tagged(self) -> bool {
-        !matches!(self, Self::Order | Self::Name)
+        self != Self::Order
     }
 
     /// The first column that holds a part of a hash, for which no number of the key before it
     /// says anything.
     fn hashed_from(self) -> usize {
         match self {
-            Self::Order | Self::Name | Self::Counter => usize::MAX,
+            Self::Order => usize::MAX,
             Self::Dirty => 0,
             Self::Queue => 2,
         }
@@ -149,8 +139,6 @@ impl Shape {
     pub(super) fn value(self, bytes: &[u8]) -> Option<u128> {
         match self {
             Self::Order => bytes.is_empty().then_some(0),
-            Self::Name => Some(u128::from_be_bytes(bytes.try_into().ok()?)),
-            Self::Counter => Some(u64::from_be_bytes(bytes.try_into().ok()?).into()),
             Self::Dirty => Some(u128::from_be_bytes(bytes.try_into().ok()?)),
             Self::Queue => Some(0),
         }
@@ -174,8 +162,7 @@ impl Shape {
     fn value_bytes<const N: usize>(self, key: &BlockKey<N>, value: u128) -> ByteView {
         match self {
             Self::Order => ByteView::default(),
-            Self::Name | Self::Dirty => value.to_be_bytes().into(),
-            Self::Counter => (value as u64).to_be_bytes().into(),
+            Self::Dirty => value.to_be_bytes().into(),
             Self::Queue => {
                 let (tag, columns) = match key.terms.get(1) {
                     Some(0) => (GRAPH_DELETE_PREFIX, 2..4),
@@ -210,14 +197,7 @@ impl Shape {
     /// Whether the keys of a range all begin with a tag of this shape, or none of them does. A
     /// range over several tags may hold both.
     pub(super) fn covers(self, range: (Bound<&[u8]>, Bound<&[u8]>)) -> Option<bool> {
-        let (Bound::Included(lower) | Bound::Excluded(lower), Bound::Excluded(upper)) = range
-        else {
-            return None;
-        };
-        let (from, to) = (lower.first()?, upper.first()?);
-        // The upper end may be the first key behind all that begin like the lower.
-        let single = from == to || (from.checked_add(1) == Some(*to) && upper.len() == 1);
-        single.then(|| self.columns(*from).is_some())
+        single_tag(range).map(|tag| self.columns(tag).is_some())
     }
 
     /// The keys that lie between two ends given as bytes.
@@ -421,8 +401,6 @@ impl<const N: usize> Block<N> {
         }
         let value = match self.shape {
             Shape::Order => 0,
-            Shape::Name => u128::from_be_bytes(input.take(16)?.try_into().ok()?),
-            Shape::Counter => input.number()?.into(),
             Shape::Dirty => {
                 let first = input.number()?;
                 u128::from(first) << 64 | u128::from(first.checked_add(input.number()?)?)
@@ -545,8 +523,6 @@ fn encode<const N: usize>(shape: Shape, keys: &[(BlockKey<N>, u128)]) -> Result<
         }
         match shape {
             Shape::Order => {}
-            Shape::Name => entries.extend(value.to_be_bytes()),
-            Shape::Counter => put_number(&mut entries, *value as u64),
             Shape::Dirty => {
                 let (first, last) = ((value >> 64) as u64, *value as u64);
                 put_number(&mut entries, first);
@@ -590,11 +566,6 @@ mod tests {
     #[test]
     fn blocks_match_map() {
         match_map::<4>(Shape::Order, &[0]);
-        match_map::<4>(Shape::Name, &[0]);
-        match_map::<4>(
-            Shape::Counter,
-            &[QV_GRAPH_TAG, QV_PO_TAG, QV_GPO_TAG, QV_VERSION_TAG],
-        );
         match_map::<4>(Shape::Dirty, &[GRAPH_DIRTY_PREFIX, GRAPH_DELETE_PREFIX]);
         match_map::<6>(Shape::Queue, &[SEARCH_ORDER_PREFIX]);
     }
@@ -628,8 +599,6 @@ mod tests {
                 let key = known.unwrap_or_else(|| pick(&mut choices, &mut next));
                 let value = match shape {
                     Shape::Order | Shape::Queue => 0,
-                    Shape::Name => u128::from(choices.below(u64::MAX)) << 40,
-                    Shape::Counter => choices.below(1 << 40).into(),
                     Shape::Dirty => {
                         let first = choices.below(1 << 40);
                         u128::from(first) << 64 | u128::from(first + choices.below(9))

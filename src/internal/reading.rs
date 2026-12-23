@@ -12,6 +12,9 @@ use super::blocks::{BlockRows, Shape, find};
 use super::changes::Lent;
 use super::dictionary::{Face, TermRow, WaitingTexts};
 use super::graph_rows::{Bounds, GraphKey, GraphRow, GraphSpaces, Pair, Part, RowCache, RowScan};
+use super::pages::{
+    CountRows, NameRows, count_in, count_pages, count_place, covers_counts, name_in, page_key,
+};
 
 /// What the rows of a keyspace are.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,12 +42,14 @@ enum Layout {
     /// It holds a part of each graph, which lies elsewhere for a small one.
     Graphs(Part, Arc<GraphSpaces>),
     Blocks(Shape),
-    /// Its counters lie in blocks elsewhere.
+    /// Its counters lie in pages elsewhere.
     Counters(commonstorage::Keyspace),
     /// Each row takes the place of an earlier one, and never of a later one.
     Slots,
     /// The search work in the order of its tokens, in blocks.
     Queue,
+    /// The terms of ids, in pages.
+    Names,
     /// One face of the dictionary, whose latest texts may still wait in memory.
     Terms(Face, Arc<WaitingTexts>),
 }
@@ -90,6 +95,8 @@ enum Source {
     Blocks(Box<BlockRows>),
     Queue(Box<BlockRows<6>>),
     Terms(commonstorage::Rows, Face),
+    Names(Box<NameRows>),
+    Counts(Box<CountRows>),
     Merged(Box<Merged>),
     Failed(Option<Error>),
 }
@@ -133,7 +140,7 @@ impl Keyspace {
         }
     }
 
-    /// A keyspace of the query index whose counters lie in the blocks of `counts`.
+    /// A keyspace of the query index whose counters lie in the pages of `counts`.
     pub(super) fn with_counters(
         rows: commonstorage::Keyspace,
         counts: commonstorage::Keyspace,
@@ -158,6 +165,26 @@ impl Keyspace {
             layout: Layout::Queue,
             ..Self::new(rows, Role::Derived)
         }
+    }
+
+    /// The keyspace of the terms behind ids.
+    pub(super) fn of_names(rows: commonstorage::Keyspace) -> Self {
+        Self {
+            layout: Layout::Names,
+            ..Self::new(rows, Role::Derived)
+        }
+    }
+
+    /// The keyspace with the page of a counter that has this key.
+    pub(super) fn counts_of(&self, key: &[u8]) -> Option<&commonstorage::Keyspace> {
+        match &self.layout {
+            Layout::Counters(counts) => count_place(key).map(|_| counts),
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_names(&self) -> bool {
+        matches!(self.layout, Layout::Names)
     }
 
     /// One face of the dictionary.
@@ -190,21 +217,14 @@ impl Keyspace {
         if let Some(text) = self.lent.as_ref().and_then(|lent| lent.staged_term(&key)) {
             return Ok(Some(text));
         }
-        let stored = || -> Result<Option<ByteView>> {
-            let row = self.rows.get(key)?.map(TermRow::open).transpose()?;
-            Ok(row.and_then(|row| row.show(Face::Text)))
-        };
-        let Layout::Terms(_, texts) = &self.layout else {
-            return self.rows.get(key);
-        };
-        if let Some(text) = stored()? {
-            return Ok(Some(text));
+        // The index writes a row before it forgets the text, so this order misses none.
+        if let Layout::Terms(_, texts) = &self.layout
+            && let Some(text) = texts.committed(id)?
+        {
+            return Ok(Some(text.as_bytes().into()));
         }
-        match texts.committed(id)? {
-            Some(text) => Ok(Some(text.as_bytes().into())),
-            // Its row may have been written in between.
-            None => stored(),
-        }
+        let row = self.rows.get(key)?.map(TermRow::open).transpose()?;
+        Ok(row.and_then(|row| row.show(Face::Text)))
     }
 
     /// Removes all rows at once, which only a keyspace that shares its rows with nobody can do.
@@ -240,18 +260,16 @@ impl Keyspace {
 
     /// Whether the store writes the row itself and not a larger one that holds it.
     pub(super) fn writes_plain(&self, key: &[u8]) -> bool {
-        let is_part = self.graph_of(key).is_some() || self.blocks_of(key).is_some();
-        !is_part && !self.has_slots() && !self.is_queue() && self.face().is_none()
+        let is_block = self.blocks_of(key).is_some() || self.counts_of(key).is_some();
+        let is_part = self.graph_of(key).is_some() || is_block;
+        let is_own = !self.has_slots() && !self.is_queue() && !self.has_names();
+        !is_part && is_own && self.face().is_none()
     }
 
     /// The keyspace and shape of the block that holds a row with this key.
     pub(super) fn blocks_of(&self, key: &[u8]) -> Option<(&commonstorage::Keyspace, Shape)> {
         match &self.layout {
             Layout::Blocks(shape) => Some((&self.rows, *shape)),
-            Layout::Counters(counts) => {
-                let shape = Shape::Counter;
-                shape.key::<4>(key).map(|_| (counts, shape))
-            }
             Layout::Graphs(Part::State, spaces) => {
                 let shape = Shape::Dirty;
                 shape.key::<4>(key).map(|_| (&spaces.dirty, shape))
@@ -294,54 +312,88 @@ impl Keyspace {
     /// Reads a row of the last commit. The form of a graph may change between two reads, so a
     /// row that seems to be missing is looked for again in one state.
     pub(super) fn newest(&self, key: &[u8]) -> Result<Option<ByteView>> {
-        let Some((graph, spaces)) = self.graph_of(key) else {
-            return self.read(&Newest, key);
-        };
-        if spaces.rows.get(graph)?.is_none()
-            && let Some(value) = self.rows.get(key)?
-        {
-            return Ok(Some(value));
+        let found = self.read(&Newest, key)?;
+        match &self.layout {
+            Layout::Graphs(part, spaces) if found.is_none() && part.split(key).is_some() => {
+                self.read(&Committed::newest(&spaces.database), key)
+            }
+            _ => Ok(found),
         }
-        self.read(&Committed::newest(&spaces.database), key)
     }
 
     pub(super) fn read(&self, state: &impl State, key: &[u8]) -> Result<Option<ByteView>> {
-        let find_in = |space, shape: Shape| {
-            let Some(key) = shape.key::<4>(key) else {
-                return Ok(None);
-            };
-            let range = shape.stored_from(&key);
-            find((state.stored_range(space, as_slices(&range)), shape), &key)
-        };
-        if let Some((space, shape)) = self.blocks_of(key) {
-            return find_in(space, shape);
-        }
-        if let Layout::Graphs(part, spaces) = &self.layout
-            && let Some((graph, rest)) = part.split(key)
-            && let Some(row) = state.graph_row(spaces, graph)?
-        {
-            return row.get(*part, rest);
-        }
-        if let Layout::Terms(face, texts) = &self.layout {
-            let show = |row: Option<ByteView>| -> Result<Option<ByteView>> {
-                Ok((row.map(TermRow::open).transpose()?).and_then(|row| row.show(*face)))
-            };
-            let shown = show(state.stored(&self.rows, key)?)?;
-            if shown.is_some() || *face != Face::Text {
-                return Ok(shown);
+        match &self.layout {
+            Layout::Plain | Layout::Slots => state.stored(&self.rows, key),
+            Layout::Graphs(part, spaces) => match part.split(key) {
+                Some(place) => self.read_part(state, (*part, spaces), (key, place)),
+                None => match self.blocks_of(key) {
+                    Some(blocks) => read_block(state, blocks, key),
+                    None => state.stored(&self.rows, key),
+                },
+            },
+            Layout::Blocks(shape) => read_block(state, (&self.rows, *shape), key),
+            Layout::Counters(counts) => match count_place(key) {
+                Some((page, place)) => {
+                    let page = state.stored(counts, page)?;
+                    page.map_or(Ok(None), |page| count_in(&page, place))
+                }
+                None => state.stored(&self.rows, key),
+            },
+            Layout::Queue => {
+                let mut rows = self.read_range(state, (Bound::Included(key), Bound::Included(key)));
+                rows.next().map(Row::value).transpose()
             }
-            // A text belongs to its key for ever, so a later state may give it too.
-            let id = key.try_into().map(TermId::from_be_bytes);
-            return match id.ok().and_then(|id| texts.text(id)) {
-                Some(text) => Ok(Some(text.as_bytes().into())),
-                None => show(self.rows.get(key)?),
-            };
+            Layout::Names => {
+                let Some(page) = page_key(key) else {
+                    return Ok(None);
+                };
+                let page = state.stored(&self.rows, &page)?;
+                Ok(page.and_then(|page| name_in(&page, key)))
+            }
+            Layout::Terms(face, texts) => {
+                let show = |row: Option<ByteView>| -> Result<Option<ByteView>> {
+                    Ok((row.map(TermRow::open).transpose()?).and_then(|row| row.show(*face)))
+                };
+                let shown = show(state.stored(&self.rows, key)?)?;
+                if shown.is_some() || *face != Face::Text {
+                    return Ok(shown);
+                }
+                // A text belongs to its key for ever, so a later state may give it too.
+                let id = key.try_into().map(TermId::from_be_bytes);
+                match id.ok().and_then(|id| texts.text(id)) {
+                    Some(text) => Ok(Some(text.as_bytes().into())),
+                    None => show(self.rows.get(key)?),
+                }
+            }
         }
-        if self.is_queue() {
-            let mut rows = self.read_range(state, (Bound::Included(key), Bound::Included(key)));
-            return rows.next().map(Row::value).transpose();
+    }
+
+    /// Reads a part of a graph, first where the graph had it the last time. It never has rows in
+    /// both forms.
+    fn read_part(
+        &self,
+        state: &impl State,
+        (part, spaces): (Part, &GraphSpaces),
+        (key, (graph, rest)): (&[u8], (GraphKey, &[u8])),
+    ) -> Result<Option<ByteView>> {
+        let seems_large = part == Part::State && spaces.large.has(graph);
+        if seems_large && let Some(value) = state.stored(&self.rows, key)? {
+            return Ok(Some(value));
         }
-        state.stored(&self.rows, key)
+        if let Some(row) = state.graph_row(spaces, graph)? {
+            if seems_large {
+                spaces.large.forget(graph);
+            }
+            return row.get(part, rest);
+        }
+        if seems_large {
+            return Ok(None);
+        }
+        let value = state.stored(&self.rows, key)?;
+        if value.is_some() {
+            spaces.large.note(graph);
+        }
+        Ok(value)
     }
 
     pub(super) fn read_range(
@@ -367,16 +419,39 @@ impl Keyspace {
                 let rows = BlockRows::new(stored, Shape::Queue, keys);
                 return Rows(Source::Queue(Box::new(rows)));
             }
+            Layout::Names => {
+                let page = |key: &[u8]| {
+                    let mut id = [0; 8];
+                    let size = key.len().min(8);
+                    id[..size].copy_from_slice(&key[..size]);
+                    page_key(&id).unwrap_or_default()
+                };
+                // The last page may hold ids behind the range, which are left out one by one.
+                let ends = (range.0.map(page), range.1.map(page));
+                let from = match &ends.0 {
+                    Bound::Included(page) | Bound::Excluded(page) => Bound::Included(&page[..]),
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                let to = match &ends.1 {
+                    Bound::Included(page) | Bound::Excluded(page) => Bound::Included(&page[..]),
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                let pages = state.stored_range(&self.rows, (from, to));
+                let rows = NameRows::new(pages, Bounds::of(range));
+                return Rows(Source::Names(Box::new(rows)));
+            }
             Layout::Terms(face, _) => {
                 return Rows(Source::Terms(state.stored_range(&self.rows, range), *face));
             }
             Layout::Blocks(shape) => return blocks(&self.rows, *shape),
             Layout::Counters(counts) => {
                 let stored = Rows(Source::Stored(state.stored_range(&self.rows, range)));
-                return match Shape::Counter.covers(range) {
-                    Some(false) => stored,
-                    _ => Rows::merged(vec![stored, blocks(counts, Shape::Counter)]),
-                };
+                if covers_counts(range) == Some(false) {
+                    return stored;
+                }
+                let pages = state.stored_range(counts, count_pages(range));
+                let counts = CountRows::new(pages, Bounds::of(range));
+                return Rows::merged(vec![stored, Rows(Source::Counts(Box::new(counts)))]);
             }
         };
         let bounds = Bounds::of(range);
@@ -536,8 +611,10 @@ impl State for Committed {
 
 impl From<commonstorage::Snapshot> for Snapshot {
     fn from(snapshot: commonstorage::Snapshot) -> Self {
-        let rows = RowCache::default();
-        Self::Committed(Arc::new(Committed { snapshot, rows }))
+        Self::Committed(Arc::new(Committed {
+            snapshot,
+            rows: RowCache::default(),
+        }))
     }
 }
 
@@ -564,6 +641,16 @@ impl Snapshot {
         }
     }
 
+    /// Whether the stored row of a term has this text. Without a row it may still wait in memory.
+    #[inline]
+    pub(crate) fn has_text(&self, terms: &Keyspace, id: TermId, text: &[u8]) -> Result<bool> {
+        let Self::Committed(state) = self else {
+            return Ok(false);
+        };
+        let row = state.stored(&terms.rows, &id.to_be_bytes())?;
+        row.map_or(Ok(false), |row| Ok(TermRow::text_in(&row)? == text))
+    }
+
     /// The values of `keys`, which are of one graph if the keyspace holds graphs.
     pub(crate) fn get_many<K: AsRef<[u8]>>(
         &self,
@@ -579,7 +666,7 @@ impl Snapshot {
         if row.is_some()
             || matches!(
                 space.layout,
-                Layout::Blocks(_) | Layout::Counters(_) | Layout::Terms(..)
+                Layout::Blocks(_) | Layout::Counters(_) | Layout::Terms(..) | Layout::Names
             )
         {
             return keys.iter().map(|key| self.get(space, key)).collect();
@@ -588,6 +675,39 @@ impl Snapshot {
             Self::Committed(state) => state.snapshot.get_many(space, keys),
             Self::Within(lent) => lent.get_many(space, keys),
         }
+    }
+
+    fn stored_range(
+        &self,
+        space: &commonstorage::Keyspace,
+        range: (Bound<&[u8]>, Bound<&[u8]>),
+    ) -> commonstorage::Rows {
+        match self {
+            Self::Committed(state) => state.stored_range(space, range),
+            Self::Within(lent) => lent.stored_range(space, range),
+        }
+    }
+
+    /// The state rows of all graphs, first of the large and then of the small ones, whose other
+    /// rows would else be read once for each kind.
+    pub(crate) fn graph_states(&self, space: &Keyspace) -> impl Iterator<Item = Row> {
+        let small = match &space.layout {
+            Layout::Graphs(part, spaces) => Some(Rows(Source::Small(Box::new(SmallScan {
+                graphs: self.stored_range(&spaces.rows, (Bound::Unbounded, Bound::Unbounded)),
+                part: (*part, None),
+                bounds: Bounds(Bound::Unbounded, Bound::Unbounded),
+                open: None,
+            })))),
+            _ => None,
+        };
+        let stored = Part::State.kinds().iter().flatten().map(|kind| {
+            let (from, to) = ([*kind], [*kind + 1]);
+            let range = (Bound::Included(&from[..]), Bound::Excluded(&to[..]));
+            self.stored_range(&space.rows, range)
+        });
+        let stored: Vec<_> = stored.collect();
+        let stored = stored.into_iter().flatten().map(Row::Stored);
+        stored.chain(small.into_iter().flatten())
     }
 
     #[inline]
@@ -682,6 +802,8 @@ impl Iterator for Rows {
             Source::Small(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Blocks(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Queue(rows) => rows.next_pair().transpose().map(Row::Made),
+            Source::Names(rows) => rows.next_pair().transpose().map(Row::Made),
+            Source::Counts(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Terms(rows, face) => rows.find_map(|row| shown_row(row, *face)),
             Source::Merged(rows) => rows.next_pair().transpose().map(Row::Made),
             Source::Failed(error) => error.take().map(|error| Row::Made(Err(error))),
@@ -758,6 +880,19 @@ impl Row {
             Self::Made(pair) => pair,
         }
     }
+}
+
+fn read_block(
+    state: &impl State,
+    (space, shape): (&commonstorage::Keyspace, Shape),
+    key: &[u8],
+) -> Result<Option<ByteView>> {
+    let Some(key) = shape.key::<4>(key) else {
+        return Ok(None);
+    };
+    let range = shape.stored_from(&key);
+    let stored = state.stored_range(space, as_slices(&range));
+    find((stored, shape), &key)
 }
 
 fn as_slices<'a, K: AsRef<[u8]> + 'a>(
