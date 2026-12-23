@@ -108,6 +108,8 @@ which states it in receipts and uses it for commits of its own. The steps of a c
 1. [`CraqleNode::begin_change`] names all graphs of the transaction and waits for their turns.
 2. The caller opens a transaction and stages with [`StagedChange::stage`], before or after writing
    rows of its own. Every row a decision depends on is read through that transaction.
+   [`ChangeWriter::graph_state`] and the exports beside it read a graph with all that is staged so
+   far, so that rows made from it can be part of the same commit.
 3. The caller commits it, at least as durable as [`StagedChange::durability`], alone or together
    with others in `Database::commit_joined`.
 4. [`StagedChange::publish`] follows a commit and [`StagedChange::refuse`] a failed one, before
@@ -236,21 +238,28 @@ loop {
         actor: None,
         commit: None,
     };
-    change
-        .stage(&mut transaction)
-        .apply_rocrate(&AllowAllAuthorizer, write)?;
-    transaction.insert(&documents, graph.as_str(), "registered");
+    let mut writer = change.stage(&mut transaction);
+    writer.apply_rocrate(&AllowAllAuthorizer, write)?;
+    // What the caller makes from the new graph becomes part of the same commit.
+    let summary = writer.export_summary(&AllowAllAuthorizer, &graph)?;
+    let version = writer.graph_state(&graph)?.clock;
+    transaction.insert(&documents, graph.as_str(), summary.as_bytes());
     let (answer, outcome) = mpsc::channel();
     sender
         .send(Commit { change, transaction, answer })
         .map_err(std::io::Error::other)?;
     match outcome.recv().map_err(std::io::Error::other)? {
-        Ok(()) => break,
+        Ok(()) => {
+            assert_eq!(node.vector_clock(&graph)?, version);
+            break;
+        }
         Err(error) if error.is_conflict() => continue,
         Err(error) => return Err(std::io::Error::other(error).into()),
     }
 }
-assert!(node.contains_graph(&graph)?);
+let stored = documents.get(graph.as_str()).map_err(std::io::Error::other)?;
+let exported = node.export_rocrate_summary(&AllowAllAuthorizer, &graph)?;
+assert_eq!(stored.as_deref(), Some(exported.as_bytes()));
 # drop(sender);
 # thread.join().unwrap();
 # Ok(())
