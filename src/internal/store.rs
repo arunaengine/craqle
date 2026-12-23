@@ -87,6 +87,7 @@ use reading::Role;
 pub(crate) use reading::{Keyspace, Rows, Snapshot};
 pub(crate) use receipts::BatchReceiptLink;
 use receipts::{BatchName, ReceiptNames};
+pub use single_row::stored_graph_clock;
 use single_row::{GraphSpaces, Part};
 use small_graphs::GraphRows;
 pub(crate) use small_graphs::SmallGraphs;
@@ -380,6 +381,20 @@ fn decode_disk_format(bytes: &[u8]) -> Result<DiskFormatVersion> {
         major: u16::from_be_bytes(bytes[..2].try_into().unwrap()),
         minor: u16::from_be_bytes(bytes[2..].try_into().unwrap()),
     })
+}
+
+/// The format of a store, unless this release does not know it.
+fn known_disk_format(bytes: &[u8]) -> Result<DiskFormatVersion> {
+    let found = decode_disk_format(bytes)?;
+    if found.major != DISK_FORMAT_VERSION.major || found.minor > DISK_FORMAT_VERSION.minor {
+        return Err(StoreError::UnsupportedAuthoritativeFormat {
+            found_major: found.major,
+            found_minor: found.minor,
+            supported_major: DISK_FORMAT_VERSION.major,
+            supported_minor: DISK_FORMAT_VERSION.minor,
+        });
+    }
+    Ok(found)
 }
 
 /// Source terms of dense IDs by query-ID generation, shared by all readers of one store.
@@ -8294,17 +8309,7 @@ impl GraphStore {
     fn ensure_disk_format(&self) -> Result<()> {
         match self.graphs.get(DISK_FORMAT_KEY)? {
             Some(bytes) => {
-                let found = decode_disk_format(bytes.as_ref())?;
-                if found.major != DISK_FORMAT_VERSION.major
-                    || found.minor > DISK_FORMAT_VERSION.minor
-                {
-                    return Err(StoreError::UnsupportedAuthoritativeFormat {
-                        found_major: found.major,
-                        found_minor: found.minor,
-                        supported_major: DISK_FORMAT_VERSION.major,
-                        supported_minor: DISK_FORMAT_VERSION.minor,
-                    });
-                }
+                let found = known_disk_format(bytes.as_ref())?;
                 if found.minor < DISK_FORMAT_VERSION.minor {
                     // Its graphs stay as they are, but older releases must not open it any more.
                     self.convert_dirty_rows()?;

@@ -26,6 +26,8 @@ All notable changes to Craqle are documented here.
 - `CraqleNode::begin_change` starts a `StagedChange`. Its documents, policies and deletions are
   staged in a transaction that the caller owns and commits with rows of its own. The caller then
   publishes the change. See "Changes in a transaction of the caller" in the crate documentation.
+- `stored_graph_clock` reads the clock of a graph from a database of format `1.0` or `1.1` without
+  opening the store as a node, so that nothing is written or converted.
 - `ChangeWriter::export_rocrate`, `export_summary`, `graph_state` and `graph_snapshot` read a graph
   as the change leaves it, so that rows made from the new graph can be part of the same commit.
 - `CraqleNode::wait_query_index` waits until the query index covers every finished commit, and

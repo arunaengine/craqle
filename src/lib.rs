@@ -135,6 +135,7 @@ pub use crate::sparql::{
     UpdateOptions,
 };
 pub use crate::sparql_fast_path::{QueryFastPathKind, QueryFastPathMode};
+pub use crate::store::stored_graph_clock;
 pub use crate::sync::{
     BackupProof, CommitInfo, CraqleGraphEvent, CraqleIrokleOptions, CraqleSyncError,
     DenyRemotePolicyChanges, GraphHints, GraphRenderHints, HistoryPoint, HistoryRequest,

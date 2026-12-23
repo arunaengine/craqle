@@ -16,10 +16,11 @@ use super::dictionary::{TermChanges, write_terms};
 use super::pages::{CountChanges, NameChanges, id_of, write_counts, write_names};
 use super::receipts::write_slot;
 use super::{
-    GRAPH_CLOCK_PREFIX, GRAPH_DIAGNOSTICS_PREFIX, GRAPH_META_PREFIX, LOG_HEAD_PREFIX, decode_dots,
-    dots_empty,
+    DISK_FORMAT_KEY, GRAPH_CLOCK_PREFIX, GRAPH_DIAGNOSTICS_PREFIX, GRAPH_META_PREFIX,
+    LOG_HEAD_PREFIX, StoreError, StoredGraphMeta, decode_dots, decode_row, dots_empty,
+    graph_clock_key, graph_meta_key, hash_term, known_disk_format,
 };
-use crate::core::{ActorId, Dot};
+use crate::core::{ActorId, Dot, EncodedTerm, GraphId, VectorClock};
 
 /// Most quads of a graph that is one row. A change of a larger one would write too much again.
 pub(super) const ROW_QUADS: usize = 128;
@@ -935,6 +936,40 @@ pub(super) fn place_rows(
     Ok(())
 }
 
+/// Reads the applied clock of a graph from the stored rows of format 1.0 or 1.1, or `None` if the
+/// graph is not there. It writes and converts nothing, so no node has to open the store. `prefix`
+/// is the one that the keyspaces of the store have in `database`, or empty.
+pub fn stored_graph_clock(
+    database: &Database,
+    prefix: &str,
+    graph: &GraphId,
+) -> crate::Result<Option<VectorClock>> {
+    let read = || {
+        let space = |name: &str| database.existing_keyspace(&format!("{prefix}{name}"));
+        let Some(states) = space("graphs")? else {
+            return Ok(None);
+        };
+        let rows = space("graph_rows")?;
+        let view = database.snapshot();
+        let format = view.get(&states, DISK_FORMAT_KEY)?;
+        known_disk_format(&format.ok_or(StoreError::MissingAuthoritativeFormat)?)?;
+        let id = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let row = match &rows {
+            Some(rows) => view.get(rows, id.to_be_bytes())?,
+            None => None,
+        };
+        let row = row.map(GraphRow::open).transpose()?;
+        let part = |key: [u8; 17]| match &row {
+            Some(row) => row.get(Part::State, &key[..1]),
+            None => view.get(&states, key),
+        };
+        let meta: Option<StoredGraphMeta> = decode_row(part(graph_meta_key(id))?)?;
+        let clock = decode_row(part(graph_clock_key(id))?)?;
+        Ok::<_, StoreError>(meta.map(|meta| clock.unwrap_or(meta.clock)))
+    };
+    Ok(read()?)
+}
+
 impl super::StoreCore {
     /// Most quads of a graph that is one row.
     #[cfg(not(test))]
@@ -1105,6 +1140,61 @@ mod tests {
     fn forms(store: &GraphStore) -> [usize; 2] {
         let quads = store.quads.committed().iter().count();
         [store.graph_rows.iter().count(), quads]
+    }
+
+    /// The clock is read from both forms of a graph and from stores of both formats, and nothing
+    /// is written.
+    #[test]
+    fn stored_clocks_read() {
+        each_database(|folder, kind| {
+            let database = open_database(folder, kind);
+            let read = |prefix: &str, graph: &GraphId| stored_graph_clock(&database, prefix, graph);
+            let [small, unknown] = ["urn:small", "urn:unknown"].map(GraphId::new);
+            assert_eq!(read("graphs/", &small).unwrap(), None);
+            let node = open_node(&database, "graphs/").unwrap();
+            for counter in 0..3 {
+                let object = format!("urn:o{counter}");
+                let change = insert(&small, ["urn:s", "urn:p", &object]);
+                node.apply_unchecked(&small, vec![change]).unwrap();
+            }
+            write_crate(&node, 200);
+            node.wait_query_index().unwrap();
+            assert_eq!(forms(&node.store)[0], 1);
+            let clocks = [small, crate_graph()].map(|graph| {
+                let clock = node.vector_clock(&graph).unwrap();
+                assert!(!clock.0.is_empty());
+                (graph, clock)
+            });
+            let (states, format) = (node.store.graphs.plain().remove(0), DISK_FORMAT_KEY);
+            drop(node);
+            let before = database.sequence().unwrap();
+            for (graph, clock) in &clocks {
+                assert_eq!(read("graphs/", graph).unwrap().as_ref(), Some(clock));
+            }
+            assert_eq!(read("graphs/", &unknown).unwrap(), None);
+            assert_eq!(read("other/", &unknown).unwrap(), None);
+            assert_eq!(database.sequence().unwrap(), before);
+            assert!(
+                database
+                    .existing_keyspace("other/graphs")
+                    .unwrap()
+                    .is_none()
+            );
+
+            // Format 1.0 knew the clock of the metadata as well, and only large graphs.
+            let (large, clock) = &clocks[1];
+            let id = hash_term(&EncodedTerm::from_named_node(&large.0));
+            let mut meta = StoredGraphMeta::default();
+            meta.clock = clock.clone();
+            let states = states.committed();
+            let meta = postcard::to_allocvec(&meta).unwrap();
+            states.insert(graph_meta_key(id), meta).unwrap();
+            states.remove(graph_clock_key(id)).unwrap();
+            states.insert(format, [0, 1, 0, 0]).unwrap();
+            assert_eq!(read("graphs/", large).unwrap().as_ref(), Some(clock));
+            states.insert(format, [0, 1, 0, 9]).unwrap();
+            assert!(read("graphs/", large).is_err());
+        });
     }
 
     fn crate_graph() -> GraphId {
