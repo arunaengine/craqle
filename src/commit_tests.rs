@@ -218,6 +218,14 @@ fn parallel_matches_serial() {
     assert_same(&parallel, &serial);
 }
 
+/// Ends search in the background, which settles the index and commits whenever a change wakes it.
+pub(crate) fn stop_search(node: &CraqleNode) {
+    node.search_worker.stop();
+    while (node.search_worker.handle.as_ref()).is_some_and(|handle| !handle.is_finished()) {
+        std::thread::yield_now();
+    }
+}
+
 /// A document and its policy are one commit, and one that fails leaves no part of them.
 #[test]
 fn document_commits_once() {
@@ -228,11 +236,7 @@ fn document_commits_once() {
         public: true,
         permission_paths: vec!["/test/path".to_owned()],
     };
-    // Search in the background makes commits too, whenever a change wakes it.
-    node.search_worker.stop();
-    while (node.search_worker.handle.as_ref()).is_some_and(|handle| !handle.is_finished()) {
-        std::thread::yield_now();
-    }
+    stop_search(&node);
     let settle = || {
         node.wait_query_index().unwrap();
         node.store.read_snapshot().sequence()

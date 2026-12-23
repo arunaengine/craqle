@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 use commonstorage::{Database, DatabaseKind, Keyspace, KeyspaceOptions, WriteTransaction};
 
 use crate::commit_tests::{
-    Choices, SHARED_GRAPHS, answers, assert_same, author_batches, insert, shared_graph,
+    Choices, SHARED_GRAPHS, answers, assert_same, author_batches, insert, shared_graph, stop_search,
 };
 use crate::shared_tests::{each_database, open_database, open_node};
+use crate::store::StoreError;
 use crate::{
-    ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleErrorKind, CraqleNode,
-    CraqleRequestDurability, CrateWrite, CreateCrateRequest, DenyAllAuthorizer, GraphId,
-    GraphPolicy, PolicyWrite, QuadWrite, RoCrateVersion, RoCrateWrite, StagedChange,
+    ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleError, CraqleErrorKind, CraqleNode,
+    CraqleRequestDurability, CrateWrite, CreateCrateRequest, DenyAllAuthorizer, EncodedTerm,
+    GraphId, GraphPolicy, MaterializedQuadChange, PolicyWrite, QuadOp, QuadWrite, RoCrateVersion,
+    RoCrateWrite, StagedChange, UpdateError,
 };
 
 const WAL: CraqleRequestDurability = CraqleRequestDurability::WalAlreadyDurable;
@@ -248,6 +250,28 @@ fn writes_build_up() {
     };
     let denied = change.stage(&mut tx).set_policy(&DenyAllAuthorizer, write);
     assert_eq!(denied.unwrap_err().kind(), CraqleErrorKind::Unauthorized);
+    // The rules know the document although only this transaction holds it.
+    let gone = QuadWrite {
+        graph: &graph,
+        changes: vec![MaterializedQuadChange::Delete {
+            graph: graph.clone(),
+            subject: EncodedTerm::from_named_node(&graph.0),
+            predicate: EncodedTerm("<http://schema.org/name>".to_owned()),
+            object: EncodedTerm("\"Third\"".to_owned()),
+        }],
+        durability: WAL,
+        actor: None,
+    };
+    let gone = change
+        .stage(&mut tx)
+        .apply_changes(&AllowAllAuthorizer, gone);
+    assert!(
+        matches!(
+            &gone,
+            Err(CraqleError::Update(UpdateError::ValidationFailed(_)))
+        ),
+        "{gone:?}"
+    );
     let unnamed = GraphId::new("https://example.org/unnamed/");
     let write = PolicyWrite {
         graph: &unnamed,
@@ -348,6 +372,77 @@ fn publish_order_free() {
     }
 }
 
+/// Rows that were cached before a change are out of reach once it is published. A view of a change
+/// on an older state neither uses newer cached rows nor leaves its own there.
+#[test]
+fn caches_follow_publish() {
+    let database = Database::memory();
+    let node = open_node(&database, "graphs/").unwrap();
+    // A pass of the worker drops cached rows too, which would hide a stale one.
+    stop_search(&node);
+    node.store.pause_index_worker(true);
+    let graph = GraphId::new("https://example.org/cached/");
+    let id = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let write = |tx: &mut WriteTransaction, name: &str| {
+        let mut change = node.begin_change([graph.clone()]).unwrap();
+        write_document(&mut change, tx, (&graph, name));
+        change
+    };
+    let named = |store: &crate::store::GraphStore, name: &str| {
+        let name = EncodedTerm(format!("\"{name}\""));
+        let triples = store.triples_for_subject(id, id).unwrap();
+        triples.iter().any(|(_, object)| *object == name)
+    };
+    let mut tx = database.transaction().unwrap();
+    let change = write(&mut tx, "First");
+    tx.commit().unwrap();
+    let _ = change.publish();
+    assert!(named(&node.store, "First"));
+
+    let mut old = database.transaction().unwrap();
+    let mut tx = database.transaction().unwrap();
+    let change = write(&mut tx, "Second");
+    tx.commit().unwrap();
+    let _ = change.publish();
+    let seen = |view: &std::sync::Arc<crate::store::GraphStore>| {
+        Ok::<_, StoreError>(["First", "Second"].map(|name| named(view, name)))
+    };
+    let store = node.store.clone();
+    let mut change = node.begin_change([graph.clone()]).unwrap();
+    let before = change.part().lend((&store, &mut old), seen).unwrap();
+    assert_eq!(before, [true, false], "a view shows another state");
+    assert!(named(&node.store, "Second"), "cached rows are stale");
+    let before = change.part().lend((&store, &mut old), seen).unwrap();
+    assert_eq!(before, [true, false], "a view shows cached rows");
+    drop((change, old));
+    assert!(named(&node.store, "Second"));
+    node.store.pause_index_worker(false);
+}
+
+/// A function of the node whose commit meets a conflict decides again on what is there now.
+#[test]
+fn conflict_decides_again() {
+    let database = Database::memory();
+    let node = open_node(&database, "graphs/").unwrap();
+    let [graph, other] = ["graph", "other"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+    let id = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let tries = std::cell::Cell::new(0);
+    let seen = node.store.commit_change(id, |view| {
+        tries.set(tries.get() + 1);
+        let seen = view.graph_policy(&other)?;
+        if tries.get() == 1 {
+            let set = node.set_graph_policy(&AllowAllAuthorizer, &other, policy("/other"));
+            set.unwrap();
+        }
+        view.create_graph(&graph)?;
+        Ok::<_, StoreError>(seen)
+    });
+    assert_eq!(seen.unwrap(), policy("/other"));
+    assert_eq!(tries.get(), 2);
+    assert!(node.contains_graph(&graph).unwrap());
+    await_settled(&node);
+}
+
 /// A refused change gives its graph back at once and leaves no trace.
 #[test]
 fn refused_change_frees() {
@@ -441,7 +536,14 @@ fn dropped_terms_absent() {
         let mut tx = database.transaction().unwrap();
         assert!(merge(&mut change, &mut tx, &batches[0]).unwrap());
         // A second write reads the terms of the first one.
-        assert!(!merge(&mut change, &mut tx, &batches[0]).unwrap());
+        let mut second = batches[0].clone();
+        second.counter = 2;
+        for op in &mut second.ops {
+            if let QuadOp::Add { dot, .. } = op {
+                dot.counter = 2;
+            }
+        }
+        assert!(merge(&mut change, &mut tx, &second).unwrap());
         drop((change, tx));
         assert!(node.merge_batch(&batches[1]).unwrap().applied);
     }
@@ -472,7 +574,7 @@ fn broken_stage_spoils() {
                 view.enqueue_fts_reindex(&mut batch, crate::store::TermId(1))?;
                 view.commit(batch)?;
                 assert!(!panics, "a stage that panics");
-                Err::<(), _>(crate::store::StoreError::ReceiptConflict)
+                Err::<(), _>(StoreError::ReceiptConflict)
             })
         }));
         assert_eq!(broken.is_err(), panics);
@@ -490,6 +592,15 @@ struct Waiting {
     change: StagedChange,
     tx: WriteTransaction,
     answer: mpsc::Sender<commonstorage::Result<()>>,
+}
+
+/// Ends the threads that watch it, also after a panic.
+struct Ended<'a>(&'a AtomicBool);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Commits all that wait as one, publishes them in their order and only then answers. Some
@@ -605,16 +716,17 @@ fn joined_documents_commit() {
 /// Publishing needs neither a commit nor a lock that others hold while they commit.
 #[test]
 fn publish_waits_never() {
-    let database = Database::memory();
-    let node = open_node(&database, "graphs/").unwrap();
-    let graphs = [0, 1].map(|index| GraphId::new(&format!("https://example.org/free/{index}/")));
-    for graph in &graphs {
+    let (sender, ended) = mpsc::channel();
+    // In a thread of its own, so that waiting for ever fails instead of hanging.
+    std::thread::spawn(move || {
+        let database = Database::memory();
+        let node = open_node(&database, "graphs/").unwrap();
+        let graph = GraphId::new("https://example.org/free/");
         let mut change = node.begin_change([graph.clone()]).unwrap();
         let mut tx = database.transaction().unwrap();
-        write_document(&mut change, &mut tx, (graph, "Free"));
+        write_document(&mut change, &mut tx, (&graph, "Free"));
         tx.commit().unwrap();
         let mut change = Some(change);
-        let started = Instant::now();
         std::thread::scope(|scope| {
             let member = database.transaction().unwrap();
             // Every other commit waits until this closure ends, also those of the workers.
@@ -622,18 +734,20 @@ fn publish_waits_never() {
             let _ = database.commit_joined(vec![member], durability, |_, _, _| {
                 let writer = scope.spawn(|| {
                     let other = insert(&shared_graph(1), ["urn:a", "urn:b", "urn:c"]);
-                    let _ = node.apply_changes(&AllowAllAuthorizer, &shared_graph(1), vec![other]);
+                    node.apply_changes(&AllowAllAuthorizer, &shared_graph(1), vec![other])
                 });
                 std::thread::sleep(Duration::from_millis(50));
-                assert!(!writer.is_finished() || graph == &graphs[1]);
+                assert!(!writer.is_finished());
                 let _ = change.take().map(StagedChange::publish);
                 Ok(())
             });
         });
-        assert!(started.elapsed() < DEADLINE);
-    }
-    await_settled(&node);
-    assert_whole(&node);
+        await_settled(&node);
+        assert_whole(&node);
+        sender.send(()).unwrap();
+    });
+    let ended = ended.recv_timeout(DEADLINE / 3);
+    assert!(ended.is_ok(), "publishing waits for a commit");
 }
 
 /// Authors whose changes are staged, joined, lost, refused or written by the node itself end with
@@ -652,6 +766,7 @@ fn parallel_changes_agree() {
         let done = AtomicBool::new(false);
         let written = AtomicU64::new(0);
         std::thread::scope(|scope| {
+            let _ended = Ended(&done);
             let (sender, receiver) = mpsc::channel();
             scope.spawn(|| run_writer(&database, receiver, Choices(7)));
             let mut lanes = Vec::new();
@@ -835,10 +950,15 @@ fn killed_process_recovers() {
 
 #[cfg(feature = "shacl-core")]
 mod rules {
-    use super::*;
+    use std::time::Duration;
+
+    use commonstorage::{Database, WriteTransaction};
+
+    use super::{StagedChange, insert, open_node};
     use crate::commit_tests::rules::{binding, shape};
     use crate::{
-        CraqleError, MaterializedQuadChange, PersistenceOutcome, RepairOutcome, ShaclBinding,
+        AllowAllAuthorizer, Batch, CraqleError, CraqleNode, CraqleRequestDurability, GraphId,
+        MaterializedQuadChange, PersistenceOutcome, QuadWrite, RepairOutcome, ShaclBinding,
         ShaclValidationState, ShaclWritePolicy, SourceOutcome, UpdateError,
     };
 

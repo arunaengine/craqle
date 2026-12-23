@@ -101,7 +101,9 @@ assert_eq!(denied.unwrap_err().kind(), CraqleErrorKind::Unauthorized);
 # Changes in a transaction of the caller
 
 [`CraqleNode::open_shared`] opens a node in a database that its owner uses for other rows too. The
-owner can then store a document and its own rows in one commit, in these steps:
+owner can then store a document and its own rows in one commit. The owner chooses how durable its
+commits are. [`CraqleOptions::with_graph_store_persist_mode`] names that durability to the node,
+which states it in receipts and uses it for commits of its own. The steps of a change are:
 
 1. [`CraqleNode::begin_change`] names all graphs of the transaction and waits for their turns.
 2. The caller opens a transaction and stages with [`StagedChange::stage`], before or after writing
