@@ -75,7 +75,7 @@ mod small_graphs;
 #[path = "turns.rs"]
 mod turns;
 
-use blocks::Shape;
+use blocks::{KEEPS_PLACE, Shape};
 #[cfg(feature = "shacl-core")]
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
@@ -12443,6 +12443,7 @@ impl GraphStore {
     }
 
     /// Coalesces a newly tokenized entry while the caller holds the queue lock.
+    #[cfg(feature = "search")]
     fn stage_fts_entry(&self, batch: &mut RowBatch, key: FtsQueueKey) -> Result<u64> {
         let stored = self
             .graphs
@@ -12452,6 +12453,32 @@ impl GraphStore {
         self.stage_fts_tokens(batch, (key, stored))
     }
 
+    fn next_fts_token(&self) -> Result<u64> {
+        self.dirty_counter
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                current.checked_add(1)
+            })
+            .map_err(|_| StoreError::InvalidSearchState("search-token-exhausted"))
+    }
+
+    /// Queues an entry, which keeps its place if it waits already. Only the commit finds that out,
+    /// so nothing else in the batch may change the entry.
+    fn stage_fts_join(&self, batch: &mut RowBatch, key: FtsQueueKey) -> Result<u64> {
+        let token = self.next_fts_token()?;
+        let tokens = DirtyTokens {
+            oldest: KEEPS_PLACE,
+            latest: token,
+        };
+        batch.insert(&self.graphs, key.bytes(), encode_dirty_tokens(tokens));
+        self.queue_floor.fetch_min(token, Ordering::SeqCst);
+        batch.insert(
+            &self.search_queue,
+            search_order_key(key.cursor(token)),
+            key.bytes(),
+        );
+        Ok(token)
+    }
+
     /// Queues an entry whose stored tokens the caller knows.
     fn stage_fts_tokens(
         &self,
@@ -12459,12 +12486,7 @@ impl GraphStore {
         entry: (FtsQueueKey, Option<DirtyTokens>),
     ) -> Result<u64> {
         let (key, stored) = entry;
-        let token = self
-            .dirty_counter
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                current.checked_add(1)
-            })
-            .map_err(|_| StoreError::InvalidSearchState("search-token-exhausted"))?;
+        let token = self.next_fts_token()?;
         let bytes = key.bytes();
         let tokens = match stored {
             Some(stored) => {

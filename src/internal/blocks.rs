@@ -18,6 +18,9 @@ const FULL_KEYS: usize = 128;
 /// A key is written in full after so many, from where a search can begin.
 const RESTART: usize = 16;
 
+/// The first token of search work that keeps the one under which it may wait already.
+pub(super) const KEEPS_PLACE: u64 = u64::MAX;
+
 /// What the rows of a keyspace look like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shape {
@@ -141,6 +144,23 @@ impl Shape {
         }
     }
 
+    /// The value that a change gives a key. Search work that waits already may keep its place in
+    /// the queue, and its new token then goes to `spared`.
+    fn changed(self, value: u128, stored: Option<u128>, spared: &mut Vec<u64>) -> u128 {
+        let [first, last] = [(value >> 64) as u64, value as u64];
+        if self != Self::Dirty || first != KEEPS_PLACE {
+            return value;
+        }
+        let (first, last) = match stored {
+            Some(stored) => {
+                spared.push(last);
+                ((stored >> 64) as u64, last.max(stored as u64))
+            }
+            None => (last, last),
+        };
+        u128::from(first) << 64 | u128::from(last)
+    }
+
     fn key_bytes<const N: usize>(self, key: &BlockKey<N>) -> ByteView {
         let mut bytes = [0; 1 + 6 * 8];
         bytes[0] = key.tag;
@@ -220,6 +240,13 @@ impl Shape {
             leaves_first,
             to,
         }
+    }
+}
+
+impl BlockKey<6> {
+    /// The token under which search work waits in the queue.
+    pub(super) fn token(&self) -> u64 {
+        self.terms[0]
     }
 }
 
@@ -430,13 +457,14 @@ pub(super) fn find<const N: usize>(
 }
 
 /// Writes changes of a keyspace into the blocks that hold their keys. The caller is the only one
-/// who writes there.
+/// who writes there. Returns the tokens of search work that keeps its place in the queue.
 pub(super) fn write_blocks<const N: usize>(
     tx: &mut WriteTransaction,
     (space, shape): (&commonstorage::Keyspace, Shape),
     changes: &BlockChanges<N>,
-) -> Result<()> {
+) -> Result<Vec<u64>> {
     let mut changes = changes.iter().peekable();
+    let mut spared = Vec::new();
     while let Some((first, _)) = changes.peek() {
         let last = shape.last_key(first.tag);
         let stored = tx
@@ -454,23 +482,26 @@ pub(super) fn write_blocks<const N: usize>(
         let mut merged = Vec::with_capacity(MOST_KEYS);
         let mut change = || changes.next_if(|(key, _)| **key <= end);
         let mut next = change();
+        let mut give = |value: &Option<u128>, stored| {
+            value.map(|value| shape.changed(value, stored, &mut spared))
+        };
         if let Some(mut block) = block {
-            while let Some((key, value)) = block.next_entry()? {
+            while let Some((key, stored)) = block.next_entry()? {
                 while let Some((changed, value)) = next.filter(|(changed, _)| **changed < key) {
-                    merged.extend(value.map(|value| (*changed, value)));
+                    merged.extend(give(value, None).map(|value| (*changed, value)));
                     next = change();
                 }
                 match next.filter(|(changed, _)| **changed == key) {
                     Some((_, value)) => {
-                        merged.extend(value.map(|value| (key, value)));
+                        merged.extend(give(value, Some(stored)).map(|value| (key, value)));
                         next = change();
                     }
-                    None => merged.push((key, value)),
+                    None => merged.push((key, stored)),
                 }
             }
         }
         while let Some((changed, value)) = next {
-            merged.extend(value.map(|value| (*changed, value)));
+            merged.extend(give(value, None).map(|value| (*changed, value)));
             next = change();
         }
         if merged.is_empty() && is_stored {
@@ -487,7 +518,7 @@ pub(super) fn write_blocks<const N: usize>(
             tx.insert(space, shape.key_bytes(&key), encode(shape, keys)?);
         }
     }
-    Ok(())
+    Ok(spared)
 }
 
 fn encode<const N: usize>(shape: Shape, keys: &[(BlockKey<N>, u128)]) -> Result<Vec<u8>> {
@@ -590,7 +621,8 @@ mod tests {
             }
             key
         };
-        for round in 0..80 {
+        for round in 0..80_u64 {
+            let (before, mut spared) = (expected.clone(), Vec::new());
             let mut changes = BlockChanges::new();
             for _ in 0..choices.below(400) {
                 let removes = round % 40 > 25 && choices.below(3) > 0;
@@ -610,8 +642,21 @@ mod tests {
                 }
                 changes.insert(key, value);
             }
+            for (key, value) in &mut changes {
+                let Some(new) = value.filter(|_| shape == Shape::Dirty && key.terms[0] % 2 == 0)
+                else {
+                    continue;
+                };
+                // Work that waits already keeps its first token and gets a later last one.
+                let token = u128::from((round + 1) << 41 | new as u64);
+                *value = Some(u128::from(KEEPS_PLACE) << 64 | token);
+                let first = before.get(key).map_or(token, |stored| stored >> 64);
+                spared.extend(before.get(key).map(|_| token as u64));
+                expected.insert(*key, first << 64 | token);
+            }
             let mut tx = database.transaction().unwrap();
-            write_blocks(&mut tx, (&space, shape), &changes).unwrap();
+            let kept = write_blocks(&mut tx, (&space, shape), &changes).unwrap();
+            assert_eq!(kept, spared);
             tx.commit().unwrap();
             let (keys, blocks) = (expected.len(), space.iter().count());
             if round == 25 {

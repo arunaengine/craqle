@@ -2,7 +2,7 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -869,7 +869,11 @@ pub(super) fn place_rows(
         write_slot(tx, (&space, key, value))?;
     }
     for (space, shape, changes) in blocks.values() {
-        write_blocks(tx, (space, *shape), changes)?;
+        let spared = write_blocks(tx, (space, *shape), changes)?;
+        if !spared.is_empty() {
+            let spared: HashSet<_> = spared.into_iter().collect();
+            queued.retain(|key, _| !spared.contains(&key.token()));
+        }
     }
     for (space, changes) in names.into_values() {
         write_names(tx, space.committed(), changes)?;

@@ -591,7 +591,7 @@ impl GraphStore {
                 // The deletion takes the older entries of the graph along.
                 let token = match work.deleted && !matches!(key, FtsQueueKey::Delete(_)) {
                     true => self.stage_fts_tokens(batch, (key, None))?,
-                    false => self.stage_fts_entry(batch, key)?,
+                    false => self.stage_fts_join(batch, key)?,
                 };
                 highest = highest.max(Some(token));
             }
