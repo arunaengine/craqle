@@ -383,3 +383,490 @@ impl QuadList<'_> {
     }
 }
 
+impl GraphEdit {
+    fn of_row(row: &GraphRow) -> Result<Self> {
+        let mut edit = Self {
+            state: [0, 1, 2].map(|kind| row.state(kind)),
+            heads: row.heads()?.into_iter().collect(),
+            quads: BTreeMap::new(),
+        };
+        let mut quads = row.quads();
+        while let Some((tail, _)) = quads.next_quad()? {
+            edit.quads.insert(tail, quads.dots.clone());
+        }
+        Ok(edit)
+    }
+
+    /// Reads a graph with rows of its own as the transaction sees it.
+    fn of_rows(tx: &WriteTransaction, spaces: &GraphSpaces, graph: GraphKey) -> Result<Self> {
+        let mut edit = Self::default();
+        let keys = STATE_KINDS.map(|kind| state_key(kind, graph));
+        for (slot, row) in (edit.state.iter_mut()).zip(tx.get_many(&spaces.state, &keys)?) {
+            *slot = row;
+        }
+        for (part, space, prefix) in [
+            (Part::Heads, &spaces.heads, heads_prefix(graph)),
+            (Part::Quads, &spaces.quads, graph.to_vec()),
+        ] {
+            for row in rows_from(tx, space, &prefix) {
+                let (key, value) = row.into_inner()?;
+                let (_, rest) = part.split(&key).ok_or_else(damaged)?;
+                edit.write((part, rest), Some(&value))?;
+            }
+        }
+        Ok(edit)
+    }
+
+    fn write(&mut self, (part, key): (Part, &[u8]), value: Option<&ByteView>) -> Result<()> {
+        match part {
+            Part::State => {
+                let kind = STATE_KINDS.iter().position(|kind| key == [*kind]);
+                self.state[kind.ok_or_else(damaged)?] = value.cloned();
+            }
+            Part::Heads => {
+                let actor = key.try_into().map_err(|_| damaged())?;
+                match value {
+                    Some(value) => {
+                        let counter = value.as_ref().try_into().map_err(|_| damaged())?;
+                        self.heads.insert(actor, u64::from_be_bytes(counter));
+                    }
+                    None => drop(self.heads.remove(&actor)),
+                }
+            }
+            Part::Quads => {
+                let tail = key.try_into().map_err(|_| damaged())?;
+                match value.filter(|dots| !dots_empty(dots)) {
+                    Some(dots) => {
+                        let dots = decode_dots(dots).map_err(|_| damaged())?;
+                        self.quads.insert(tail, dots);
+                    }
+                    None => drop(self.quads.remove(&tail)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.state.iter().all(Option::is_none) && self.heads.is_empty() && self.quads.is_empty()
+    }
+
+    /// The bytes of the row, or `None` if the graph is too large for one.
+    fn encode(&self, most_quads: usize) -> Option<Vec<u8>> {
+        if self.quads.len() > most_quads {
+            return None;
+        }
+        let mut terms: Vec<&[u8; 16]> = (self.quads.keys())
+            .flat_map(|tail| tail.as_chunks::<16>().0)
+            .collect();
+        terms.sort_unstable();
+        terms.dedup();
+        let mut actors: Vec<[u8; 32]> = self.heads.keys().copied().collect();
+        let mut previous: &[Dot] = &[];
+        for dots in self.quads.values().filter(|dots| !dots.is_empty()) {
+            if dots.as_slice() != previous {
+                actors.extend(dots.iter().map(|dot| *dot.actor.as_bytes()));
+                previous = dots;
+            }
+        }
+        actors.sort_unstable();
+        actors.dedup();
+
+        let [clock, _, diagnostics] = &self.state;
+        let shared = clock.as_ref().zip(diagnostics.as_ref());
+        let shared = shared.filter(|(clock, diagnostics)| diagnostics.ends_with(clock));
+        let mut out = Vec::with_capacity(512);
+        out.push(ROW_FORMAT);
+        let counts = [
+            actors.len(),
+            terms.len(),
+            self.heads.len(),
+            self.quads.len(),
+        ];
+        for count in counts {
+            put_number(&mut out, count as u64);
+        }
+        let own = |kind: usize, value: &ByteView| match shared {
+            Some((clock, _)) if kind == DIAGNOSTICS => value.len() - clock.len(),
+            _ => value.len(),
+        };
+        for (kind, value) in self.state.iter().enumerate() {
+            let size = value.as_ref().map(|value| own(kind, value));
+            let size = size.map(|size| match kind {
+                DIAGNOSTICS => size * 2 + usize::from(shared.is_some()),
+                _ => size,
+            });
+            put_number(&mut out, size.map_or(0, |size| size as u64 + 1));
+        }
+        actors.iter().for_each(|actor| out.extend(actor));
+        terms.iter().for_each(|term| out.extend(*term));
+        for (kind, value) in self.state.iter().enumerate() {
+            if let Some(value) = value {
+                out.extend(&value[..own(kind, value)]);
+            }
+        }
+        let actor_index = |actor: &[u8; 32]| actors.binary_search(actor).ok();
+        for (actor, counter) in &self.heads {
+            put_number(&mut out, actor_index(actor)? as u64);
+            put_number(&mut out, *counter);
+        }
+        let mut previous: &[Dot] = &[];
+        for (tail, dots) in &self.quads {
+            for term in tail.as_chunks::<16>().0 {
+                put_number(&mut out, terms.binary_search(&term).ok()? as u64);
+            }
+            if dots.as_slice() == previous {
+                out.push(0);
+                continue;
+            }
+            put_number(&mut out, dots.len() as u64);
+            for dot in dots {
+                put_number(&mut out, actor_index(dot.actor.as_bytes())? as u64);
+                put_number(&mut out, dot.counter);
+            }
+            previous = dots;
+        }
+        (out.len() <= ROW_BYTES).then_some(out)
+    }
+
+    /// Gives every part a row of its own.
+    fn write_apart(&self, tx: &mut WriteTransaction, spaces: &GraphSpaces, graph: GraphKey) {
+        for (kind, value) in STATE_KINDS.into_iter().zip(&self.state) {
+            if let Some(value) = value {
+                tx.insert(&spaces.state, state_key(kind, graph), value.clone());
+            }
+        }
+        for (actor, counter) in &self.heads {
+            let key = [heads_prefix(graph).as_slice(), actor].concat();
+            tx.insert(&spaces.heads, key, counter.to_be_bytes());
+        }
+        for (tail, dots) in &self.quads {
+            tx.insert(&spaces.quads, quad_key(graph, tail), encoded_dots(dots));
+        }
+    }
+
+    /// Removes the rows that [`Self::write_apart`] wrote.
+    fn remove_apart(&self, tx: &mut WriteTransaction, spaces: &GraphSpaces, graph: GraphKey) {
+        for (kind, value) in STATE_KINDS.into_iter().zip(&self.state) {
+            if value.is_some() {
+                tx.remove(&spaces.state, state_key(kind, graph));
+            }
+        }
+        for actor in self.heads.keys() {
+            let key = [heads_prefix(graph).as_slice(), actor].concat();
+            tx.remove(&spaces.heads, key);
+        }
+        for tail in self.quads.keys() {
+            tx.remove(&spaces.quads, quad_key(graph, tail));
+        }
+    }
+}
+
+impl RowCache {
+    /// The row of `graph`, from the cache or with `read`.
+    pub(super) fn get_or(
+        &self,
+        graph: GraphKey,
+        read: impl FnOnce() -> Result<Option<ByteView>>,
+    ) -> Result<Option<GraphRow>> {
+        let kept = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, row)) = kept().iter().find(|(known, _)| *known == graph) {
+            return Ok(row.clone());
+        }
+        let row = read()?.map(GraphRow::open).transpose()?;
+        self.put(graph, row.clone());
+        Ok(row)
+    }
+
+    fn put(&self, graph: GraphKey, row: Option<GraphRow>) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|(known, _)| *known != graph);
+        if kept.len() == KEPT_ROWS {
+            kept.remove(0);
+        }
+        kept.push((graph, row));
+    }
+}
+
+impl RowScan {
+    pub(super) fn new(
+        (graph, row): (GraphKey, GraphRow),
+        (part, kind): (Part, Option<u8>),
+        bounds: Bounds,
+    ) -> Self {
+        Self {
+            at: row.quads.start,
+            row,
+            graph,
+            part,
+            kind,
+            bounds,
+            read: 0,
+            dots: ByteView::default(),
+        }
+    }
+
+    fn next_pair(&mut self) -> Result<Option<Pair>> {
+        loop {
+            let (key, value) = match self.part {
+                Part::State => {
+                    let Some(kind) = STATE_KINDS.get(self.read) else {
+                        return Ok(None);
+                    };
+                    let value = self.row.state(self.read);
+                    self.read += 1;
+                    match value.filter(|_| self.kind.is_none_or(|only| only == *kind)) {
+                        Some(value) => (ByteView::from(state_key(*kind, self.graph)), value),
+                        None => continue,
+                    }
+                }
+                Part::Heads => {
+                    let heads = self.row.heads()?;
+                    let Some((actor, counter)) = heads.get(self.read) else {
+                        return Ok(None);
+                    };
+                    self.read += 1;
+                    let key = [heads_prefix(self.graph).as_slice(), actor].concat();
+                    (key.into(), counter.to_be_bytes().into())
+                }
+                Part::Quads => {
+                    let mut quads = QuadList {
+                        row: &self.row,
+                        at: self.at,
+                        left: self.row.quads.count - self.read,
+                        dots: Vec::new(),
+                    };
+                    let Some((tail, changed)) = quads.next_quad()? else {
+                        return Ok(None);
+                    };
+                    self.at = quads.at;
+                    self.read += 1;
+                    if changed {
+                        self.dots = encoded_dots(&quads.dots);
+                    }
+                    let key = quad_key(self.graph, &tail);
+                    if self.bounds.is_before(&key) {
+                        continue;
+                    }
+                    (key.into(), self.dots.clone())
+                }
+            };
+            if self.bounds.is_before(&key) {
+                continue;
+            }
+            return Ok((!self.bounds.is_behind(&key)).then_some((key, value)));
+        }
+    }
+}
+
+impl Iterator for RowScan {
+    type Item = Result<Pair>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_pair().transpose()
+    }
+}
+
+/// Writes the rows of the store where they belong: those of a small graph into its one row, and
+/// all others as they are. A graph changes its form here when its size asks for it.
+pub(super) fn place_rows(
+    tx: &mut WriteTransaction,
+    rows: Vec<RowWrite>,
+    (cache, most_quads): (&RowCache, usize),
+) -> Result<()> {
+    let mut graphs = BTreeMap::<GraphKey, Vec<RowWrite>>::new();
+    let mut spaces: Option<Arc<GraphSpaces>> = None;
+    for row in rows {
+        match row.0.graph_of(&row.1) {
+            Some((graph, known)) => {
+                spaces.get_or_insert_with(|| Arc::clone(known));
+                graphs.entry(graph).or_default().push(row);
+            }
+            None => write_row(tx, row),
+        }
+    }
+    let Some(spaces) = spaces else {
+        return Ok(());
+    };
+    for (graph, writes) in graphs {
+        let known = cache.get_or(graph, || tx.get(&spaces.rows, graph))?;
+        if known.is_none() && has_rows(tx, &spaces, graph)? {
+            let shrinks = |row: &RowWrite| row.0.part() == Some(Part::Quads) && row.2.is_none();
+            let shrinks = writes.iter().any(shrinks);
+            writes.into_iter().for_each(|row| write_row(tx, row));
+            let few = most_quads / SHRINK_PART;
+            if shrinks && has_few(tx, &spaces, (graph, few))? {
+                let edit = GraphEdit::of_rows(tx, &spaces, graph)?;
+                if let Some(bytes) = edit.encode(most_quads).filter(|_| !edit.is_empty()) {
+                    edit.remove_apart(tx, &spaces, graph);
+                    cache.put(graph, Some(GraphRow::open(bytes.clone().into())?));
+                    tx.insert(&spaces.rows, graph, bytes);
+                }
+            }
+            continue;
+        }
+        let mut edit = match &known {
+            Some(row) => GraphEdit::of_row(row)?,
+            None => GraphEdit::default(),
+        };
+        for (space, key, value) in &writes {
+            let part = space.part().ok_or_else(damaged)?;
+            let (_, rest) = part.split(key).ok_or_else(damaged)?;
+            edit.write((part, rest), value.as_ref())?;
+        }
+        let bytes = (!edit.is_empty()).then(|| edit.encode(most_quads));
+        match bytes {
+            Some(Some(bytes)) => {
+                let bytes = ByteView::from(bytes);
+                cache.put(graph, Some(GraphRow::open(bytes.clone())?));
+                tx.insert(&spaces.rows, graph, bytes);
+            }
+            large => {
+                if known.is_some() {
+                    tx.remove(&spaces.rows, graph);
+                    cache.put(graph, None);
+                }
+                if large.is_some() {
+                    edit.write_apart(tx, &spaces, graph);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl super::StoreCore {
+    /// Most quads of a graph that is one row.
+    #[cfg(not(test))]
+    pub(super) fn row_quads(&self) -> usize {
+        ROW_QUADS
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_quads(&self) -> usize {
+        self.row_limit.load(std::sync::atomic::Ordering::SeqCst) as usize
+    }
+
+    /// Set the most quads of a graph that is one row. Test-only.
+    #[cfg(test)]
+    pub(crate) fn set_row_quads(&self, limit: usize) {
+        self.row_limit
+            .store(limit as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn write_row(tx: &mut WriteTransaction, (space, key, value): RowWrite) {
+    match value {
+        Some(value) => tx.insert(space, key, value),
+        None => tx.remove(space, key),
+    }
+}
+
+/// Whether a graph that is not one row has rows of its own.
+fn has_rows(tx: &WriteTransaction, spaces: &GraphSpaces, graph: GraphKey) -> Result<bool> {
+    let keys = STATE_KINDS.map(|kind| state_key(kind, graph));
+    if tx
+        .get_many(&spaces.state, &keys)?
+        .iter()
+        .any(Option::is_some)
+    {
+        return Ok(true);
+    }
+    let quads = rows_from(tx, &spaces.quads, &graph);
+    let heads = rows_from(tx, &spaces.heads, &heads_prefix(graph));
+    Ok(quads.has_row()? || heads.has_row()?)
+}
+
+/// Whether at most `few` quads are left of a graph with rows of its own.
+fn has_few(
+    tx: &WriteTransaction,
+    spaces: &GraphSpaces,
+    (graph, few): (GraphKey, usize),
+) -> Result<bool> {
+    let quads = rows_from(tx, &spaces.quads, &graph);
+    let mut count = 0;
+    for row in quads.take(few + 1) {
+        row.key()?;
+        count += 1;
+    }
+    Ok(count <= few)
+}
+
+fn state_key(kind: u8, graph: GraphKey) -> [u8; 17] {
+    let mut key = [kind; 17];
+    key[1..].copy_from_slice(&graph);
+    key
+}
+
+fn heads_prefix(graph: GraphKey) -> Vec<u8> {
+    state_key(LOG_HEAD_PREFIX, graph).to_vec()
+}
+
+fn quad_key(graph: GraphKey, tail: &QuadTail) -> [u8; 64] {
+    let mut key = [0; 64];
+    key[..16].copy_from_slice(&graph);
+    key[16..].copy_from_slice(tail);
+    key
+}
+
+fn rows_from(
+    tx: &WriteTransaction,
+    space: &commonstorage::Keyspace,
+    prefix: &[u8],
+) -> commonstorage::Rows {
+    let end = prefix_end(prefix);
+    let end = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    tx.range::<&[u8], _>(space, (Bound::Included(prefix), end))
+}
+
+fn encoded_dots(dots: &[Dot]) -> ByteView {
+    super::encode_dots(dots).into()
+}
+
+fn damaged() -> Error {
+    Error::new(ErrorKind::Damaged, "the row of a graph is damaged")
+}
+
+/// Reads numbers and lists from the bytes of a row.
+struct Input<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Input<'a> {
+    #[inline]
+    fn number(&mut self) -> Option<u64> {
+        let mut number = 0;
+        for shift in (0..64).step_by(7) {
+            let byte = *self.bytes.get(self.at)?;
+            self.at += 1;
+            number |= u64::from(byte & 0x7f) << shift;
+            if byte < 0x80 {
+                return Some(number);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn count(&mut self) -> Option<usize> {
+        usize::try_from(self.number()?).ok()
+    }
+
+    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(length)?;
+        let taken = self.bytes.get(self.at..end)?;
+        self.at = end;
+        Some(taken)
+    }
+}
+
+/// Writes seven bits per byte, the lowest first.
+#[inline]
+fn put_number(out: &mut Vec<u8>, mut number: u64) {
+    while number >= 0x80 {
+        out.push(number as u8 | 0x80);
+        number >>= 7;
+    }
+    out.push(number as u8);
+}
