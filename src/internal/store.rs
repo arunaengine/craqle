@@ -750,7 +750,7 @@ struct TermResolver<'a> {
     next_query_id: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum IndexCounterKey {
     Total,
     UnionDuplicateFree,
@@ -6629,16 +6629,15 @@ impl GraphStore {
                 self.insertions_keep_union(snapshot, spaces, &query_transitions, &new_terms)?
             };
 
-        let mut deltas = BTreeMap::<Vec<u8>, (IndexCounterKey, i128)>::new();
-        for (quad, is_live) in &query_transitions {
-            let delta = if *is_live { 1 } else { -1 };
-            for counter in live_counter_keys(*quad) {
-                let entry = deltas.entry(counter.bytes()).or_insert((counter, 0));
-                let Some(next) = entry.1.checked_add(delta) else {
-                    return Ok(None);
-                };
-                entry.1 = next;
+        let mut deltas = HashMap::<IndexCounterKey, i128>::new();
+        let add = |deltas: &mut HashMap<_, _>, within: bool, (quad, is_live): &(_, bool)| {
+            let counters = live_counter_keys(*quad).into_iter();
+            for counter in counters.filter(|counter| counter.lies_within() == within) {
+                *deltas.entry(counter).or_insert(0) += if *is_live { 1 } else { -1 };
             }
+        };
+        for transition in &query_transitions {
+            add(&mut deltas, false, transition);
         }
 
         // A new graph gets its form by its size. The others keep theirs until they are unfit.
@@ -6646,8 +6645,8 @@ impl GraphStore {
         let mut ordered = HashSet::new();
         let mut unfit = Vec::new();
         for (graph, (name, rows)) in &graphs {
-            let delta = deltas.get(&IndexCounterKey::Graph(*graph).bytes());
-            let delta = delta.map_or(0, |(_, delta)| *delta);
+            let delta = deltas.get(&IndexCounterKey::Graph(*graph));
+            let delta = delta.map_or(0, |delta| *delta);
             let known = rows.unwrap_or(GraphRows {
                 count: 0,
                 ordered: delta > i128::from(limit),
@@ -6663,12 +6662,16 @@ impl GraphStore {
             }
         }
 
-        let mut counters = Vec::with_capacity(deltas.len() + 1);
-        for (counter, delta) in deltas.values() {
-            let in_order = counter.graph().is_none_or(|graph| ordered.contains(&graph));
-            if counter.lies_within() && !in_order {
-                continue;
+        // Only a graph with rows of its own order has counters for its parts.
+        for transition in &query_transitions {
+            if ordered.contains(&transition.0.graph) {
+                add(&mut deltas, true, transition);
             }
+        }
+
+        let mut counters = Vec::with_capacity(deltas.len() + 1);
+        for (counter, delta) in &deltas {
+            let in_order = counter.graph().is_none_or(|graph| ordered.contains(&graph));
             // The row of a graph also tells which form it has.
             let stated = |count: u64| match counter {
                 IndexCounterKey::Graph(_) => GraphRows {
@@ -6749,10 +6752,8 @@ impl GraphStore {
             });
         }
 
-        let total_delta = deltas
-            .get(QV_TOTAL_KEY.as_slice())
-            .map(|(_, delta)| *delta)
-            .unwrap_or(0);
+        let total_delta = deltas.get(&IndexCounterKey::Total);
+        let total_delta = total_delta.map_or(0, |delta| *delta);
         let Some(source_live_quads) = Self::adjusted_counter(header.source_live_quads, total_delta)
         else {
             return Ok(None);
