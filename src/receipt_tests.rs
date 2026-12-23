@@ -44,6 +44,7 @@ fn merge_covers_receipt() {
     assert!(replica.merge_batch(&batch).unwrap().applied);
     #[cfg(feature = "search")]
     replica.flush_search_updates().unwrap();
+    replica.wait_query_index().unwrap();
     let MutationStatus::Known(receipt) = replica.replication.receipt_for_batch(&batch).unwrap()
     else {
         panic!("accepted batch has no receipt");

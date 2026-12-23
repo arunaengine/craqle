@@ -13167,12 +13167,9 @@ mod tests {
         store.commit(batch).unwrap();
     }
 
-    /// Builds one add exactly as a writer does, but hands back the parts so a
-    /// test can commit source rows without their query-view maintenance.
-    fn source_only_batch(
-        store: &GraphStore,
-        quad: EncodedQuad,
-    ) -> (commonstorage::WriteBatch, PendingPublish, PendingFts) {
+    /// Commits one add with its queue row but tells neither the caches nor the index about it,
+    /// like a process that ends right after the commit.
+    fn commit_unsettled(store: &GraphStore, quad: EncodedQuad) {
         let actor = ActorId::random();
         let dot = Dot { actor, counter: 1 };
         let mut batch = store.new_batch();
@@ -13190,16 +13187,16 @@ mod tests {
                 },
             )
             .unwrap();
-        let WriteBatch {
-            inner,
-            pending_quad_states: _,
-            pending_terms: _,
-            publish,
-            pending_fts,
-            pending_receipts: _,
-            receipt_trim: _,
-        } = batch;
-        (inner, publish, pending_fts)
+        assert!(!store.complete_change(&mut batch).queued.is_empty());
+        batch.inner.commit().unwrap();
+    }
+
+    /// The marker an earlier version left for a commit that its index did not cover.
+    fn leave_debt(store: &GraphStore) {
+        let mut batch = store.buffered_batch();
+        batch.insert(&store.qv2_meta, [&[QV_DEBT_TAG][..], &[0; 8]].concat(), []);
+        store.commit_fjall_batch(batch).unwrap();
+        store.restore_index_queue().unwrap();
     }
 
     #[test]
@@ -13343,9 +13340,7 @@ mod tests {
         store.create_graph(&graph).unwrap();
         let quad = encode_quad(&store, &graph, ("urn:s", "urn:p", "urn:o"));
         commit_add(&store, &graph, quad);
-        let mut batch = store.buffered_batch();
-        store.stage_projection_debt(&mut batch);
-        store.commit_fjall_batch(batch).unwrap();
+        leave_debt(&store);
         assert!(
             !store
                 .snapshot_admission(&store.db.snapshot())
@@ -13356,7 +13351,7 @@ mod tests {
         store.repair_query_indexes().unwrap();
 
         let snapshot = store.db.snapshot();
-        assert!(!store.projection_debt_present(&snapshot).unwrap());
+        assert!(!store.queue_waits(&store.read_snapshot()).unwrap());
         assert!(store.snapshot_admission(&snapshot).unwrap().trusted);
         assert!(store.index_contains(quad));
     }
@@ -13524,17 +13519,7 @@ mod tests {
         // Hold maintenance so the next commit takes the contender path.
         let held = store.qv_gate.try_acquire().expect("gate starts free");
         let second = encode_quad(&store, &graph, ("urn:s:2", "urn:p", "urn:o"));
-        let (mut inner, publish, pending_fts) = source_only_batch(&store, second);
-        let debt = store.stage_projection_debt(&mut inner);
-        store
-            .commit_durable(DurableCommit {
-                batch: inner,
-                pending_fts,
-                pending_receipts: Vec::new(),
-                receipt_trim: ReceiptTrim::default(),
-            })
-            .unwrap();
-        store.indexes_write().publish(&publish);
+        commit_unsettled(&store, second);
 
         // The gap: source holds two rows, the query view holds one.
         let captured = store.read_snapshot();
@@ -13546,7 +13531,7 @@ mod tests {
         );
 
         held.finish();
-        store.repair_projection_debt(&publish, debt).unwrap();
+        store.catch_up_index().unwrap();
 
         let admission = store.snapshot_admission(captured.snapshot_ref()).unwrap();
         assert!(
@@ -13566,20 +13551,7 @@ mod tests {
             store.create_graph(&graph).unwrap();
             let first = encode_quad(&store, &graph, ("urn:s:1", "urn:p", "urn:o"));
             commit_add(&store, &graph, first);
-            let _held = store.qv_gate.try_acquire().expect("gate starts free");
-
-            let second = encode_quad(&store, &graph, ("urn:s:2", "urn:p", "urn:o"));
-            let (mut inner, publish, pending_fts) = source_only_batch(&store, second);
-            store.stage_projection_debt(&mut inner);
-            store
-                .commit_durable(DurableCommit {
-                    batch: inner,
-                    pending_fts,
-                    pending_receipts: Vec::new(),
-                    receipt_trim: ReceiptTrim::default(),
-                })
-                .unwrap();
-            store.indexes_write().publish(&publish);
+            leave_debt(&store);
             store.persist().unwrap();
             // Stop here: the maintenance for this commit never runs.
         }
@@ -13598,7 +13570,7 @@ mod tests {
             QueryIndexState::Failed("projection-debt-unrepaired".to_owned())
         );
         maintenance_round(reopened.clone());
-        assert_index_ready(&reopened, 2);
+        assert_index_ready(&reopened, 1);
         assert!(
             !reopened
                 .snapshot_admission(captured.snapshot_ref())
@@ -13946,9 +13918,7 @@ mod tests {
             while store.qv_gate.waiting() == 0 && !worker.is_finished() {
                 std::thread::yield_now();
             }
-            observed = store
-                .projection_debt_present(&store.read_snapshot().snapshot)
-                .unwrap();
+            observed = store.queue_waits(&store.read_snapshot()).unwrap();
             held.finish();
             worker.join().expect("mutation finished");
         });
@@ -16333,47 +16303,9 @@ mod tests {
             let store = GraphStore::open(directory.path()).unwrap();
             store.create_graph(&graph).unwrap();
             quad = encode_quad(&store, &graph, ("urn:s", "urn:p", "urn:o"));
-            let actor = ActorId::random();
-            let dot = Dot { actor, counter: 1 };
-            let mut batch = store.new_batch();
-            store
-                .insert_quad(&mut batch, QuadAdd { quad, dot })
-                .unwrap();
-            let mut clock = VectorClock::new();
-            clock.advance(actor, 1);
-            store
-                .set_vector_clock(
-                    &mut batch,
-                    ClockUpdate {
-                        graph_id: quad.graph,
-                        clock: &clock,
-                    },
-                )
-                .unwrap();
-            let WriteBatch {
-                inner,
-                pending_quad_states: _,
-                pending_terms: _,
-                publish,
-                pending_fts,
-                pending_receipts: _,
-                receipt_trim: _,
-            } = batch;
-            let mut durable = DurableCommit {
-                batch: inner,
-                pending_fts,
-                pending_receipts: Vec::new(),
-                receipt_trim: ReceiptTrim::default(),
-            };
-            let owner = store.qv_gate.try_acquire().unwrap();
-            store
-                .stage_index_update(&mut durable.batch, &publish)
-                .unwrap();
-            store.commit_durable(durable).unwrap();
-            owner.finish();
+            // The process ends after the commit and before its caches change.
+            commit_unsettled(&store, quad);
             store.persist().unwrap();
-            // Deliberately omit `indexes.publish(&publish)`: this is the crash
-            // window after durable commit and before cache publication.
         }
 
         let reopened = GraphStore::open(directory.path()).unwrap();

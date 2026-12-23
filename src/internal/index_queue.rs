@@ -790,3 +790,244 @@ fn queue_graph(key: &[u8]) -> Option<TermId> {
     key.last_chunk().copied().map(TermId::from_be_bytes)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{ActorId, Dot, EncodedTerm, GraphId, VectorClock};
+    use crate::store::{QuadAdd, QuadRemove, hash_term};
+
+    fn named(value: &str) -> EncodedTerm {
+        EncodedTerm(format!("<{value}>"))
+    }
+
+    fn quad(store: &GraphStore, graph: &GraphId, name: &str) -> EncodedQuad {
+        let term = |value: &str| store.resolve_term(&named(value)).unwrap();
+        EncodedQuad {
+            graph: term(graph.as_str()),
+            subject: term(&format!("urn:test:subject:{name}")),
+            predicate: term("urn:test:predicate"),
+            object: term(&format!("urn:test:object:{name}")),
+        }
+    }
+
+    /// Commits a change and leaves its queue row to whoever comes next.
+    fn commit_queued(store: &GraphStore, change: impl FnOnce(&mut WriteBatch)) {
+        let mut batch = store.new_batch();
+        change(&mut batch);
+        assert!(!store.complete_change(&mut batch).queued.is_empty());
+        batch.inner.commit().unwrap();
+    }
+
+    fn assert_covered(store: &GraphStore, rows: u64) {
+        store.catch_up_index().unwrap();
+        assert!(!store.queue_waits(&store.read_snapshot()).unwrap());
+        assert!(store.follower.rows().graphs.is_empty());
+        let report = store.verify_query_indexes(true).unwrap();
+        assert!(report.valid, "{report:?}");
+        assert_eq!(
+            (report.source_live_quads, report.indexed_quads),
+            (rows, rows)
+        );
+    }
+
+    #[test]
+    fn rows_round_trip() {
+        let graph = hash_term(&named("urn:test:graph"));
+        let term = |value: &str| hash_term(&named(value));
+        let change = |is_live: bool| NetQuadTransition {
+            quad: EncodedQuad {
+                graph,
+                subject: term("urn:s"),
+                predicate: term("urn:p"),
+                object: term("urn:o"),
+            },
+            was_live: !is_live,
+            is_live,
+        };
+        let owed = OwedChange {
+            transitions: vec![change(true), change(false)],
+            search: SearchWork {
+                deleted: true,
+                reindex: false,
+                subjects: [term("urn:s"), term("urn:other")].into(),
+            },
+        };
+        let bytes = owed.encode();
+        let read = OwedChange::decode(graph, &bytes).unwrap();
+        let states = |owed: &OwedChange| -> Vec<_> {
+            let changes = owed.transitions.iter();
+            changes
+                .map(|change| (change.quad, change.is_live))
+                .collect()
+        };
+        assert_eq!(states(&read), states(&owed));
+        assert_eq!(read.search.subjects, owed.search.subjects);
+        assert!(read.search.deleted && !read.search.reindex);
+        assert_eq!(queue_graph(&queue_key(7, graph)), Some(graph));
+        assert_eq!(row_number(&queue_key(7, graph)), Some(7));
+        for broken in [
+            &[][..],
+            &bytes[..bytes.len() - 1],
+            &[&[9], &bytes[1..]].concat(),
+        ] {
+            assert!(OwedChange::decode(graph, broken).is_none());
+        }
+    }
+
+    /// Rows of several commits of one graph settle in commit order after a restart, even when a
+    /// later one takes back what an earlier one added.
+    #[test]
+    fn restart_settles_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let graph = GraphId::new("urn:test:queue:restart");
+        let actor = ActorId::from_bytes([5; 32]);
+        {
+            let store = GraphStore::open(directory.path()).unwrap();
+            store.create_graph(&graph).unwrap();
+            let rows = ["kept", "gone", "back"].map(|name| quad(&store, &graph, name));
+            for (index, row) in rows.into_iter().enumerate() {
+                let dot = Dot {
+                    actor,
+                    counter: index as u64 + 1,
+                };
+                commit_queued(&store, |batch| {
+                    store
+                        .insert_quad(batch, QuadAdd { quad: row, dot })
+                        .unwrap();
+                });
+            }
+            let mut witnessed = VectorClock::new();
+            witnessed.advance(actor, 3);
+            for row in &rows[1..] {
+                commit_queued(&store, |batch| {
+                    let removal = QuadRemove {
+                        quad: *row,
+                        witnessed: &witnessed,
+                    };
+                    store.remove_quad(batch, removal).unwrap();
+                });
+            }
+            commit_queued(&store, |batch| {
+                let dot = Dot { actor, counter: 4 };
+                let add = QuadAdd { quad: rows[2], dot };
+                store.insert_quad(batch, add).unwrap();
+            });
+            assert_eq!(store.waiting_rows(), 6);
+            store.persist().unwrap();
+        }
+        let store = GraphStore::open(directory.path()).unwrap();
+        assert_covered(&store, 2);
+        store.persist().unwrap();
+        drop(store);
+        // Numbers go on after those of the earlier processes, whose rows are gone by now.
+        let store = GraphStore::open(directory.path()).unwrap();
+        assert!(store.follower.lowest_row() > 6);
+        let row = quad(&store, &graph, "later");
+        commit_queued(&store, |batch| {
+            let dot = Dot { actor, counter: 5 };
+            store
+                .insert_quad(batch, QuadAdd { quad: row, dot })
+                .unwrap();
+        });
+        assert_covered(&store, 3);
+    }
+
+    /// A pass that fails changes nothing, and the next one applies each change once.
+    #[test]
+    fn failed_pass_repeats() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:failure");
+        store.create_graph(&graph).unwrap();
+        let actor = ActorId::from_bytes([6; 32]);
+        for counter in 1..=3 {
+            let row = quad(&store, &graph, &format!("row-{counter}"));
+            commit_queued(&store, |batch| {
+                let dot = Dot { actor, counter };
+                store
+                    .insert_quad(batch, QuadAdd { quad: row, dot })
+                    .unwrap();
+            });
+        }
+        // One commit per row, so that the pass ends in its middle.
+        store.follower.pass_changes.store(1, Ordering::SeqCst);
+        store.arm_index_failure(1);
+        assert!(store.catch_up_index().is_err());
+        assert_eq!(store.waiting_rows(), 2);
+        assert!(store.index_position().unwrap() < store.db.sequence().unwrap());
+        assert_covered(&store, 3);
+        assert_eq!(
+            store.index_position().unwrap(),
+            store.db.sequence().unwrap()
+        );
+    }
+
+    /// A query that cannot wait any longer gets a state whose index is refused.
+    #[test]
+    fn busy_index_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:busy");
+        store.create_graph(&graph).unwrap();
+        let row = quad(&store, &graph, "waiting");
+        commit_queued(&store, |batch| {
+            let dot = Dot {
+                actor: ActorId::from_bytes([7; 32]),
+                counter: 1,
+            };
+            store
+                .insert_quad(batch, QuadAdd { quad: row, dot })
+                .unwrap();
+        });
+        let held = store.qv_gate.try_acquire().unwrap();
+        let view = store.query_snapshot(|| Ok::<_, StoreError>(())).unwrap();
+        let admission = view.query_index_admission(&store).unwrap();
+        assert!(!admission.trusted);
+        assert_eq!(
+            admission.fallback_reason,
+            Some("source-commit-projection-pending")
+        );
+        let status = store.index_status_fast().unwrap();
+        assert_eq!(status.state, crate::QueryIndexState::Building);
+        let stopped = store.query_snapshot(|| Err::<(), _>(StoreError::Cancelled));
+        assert!(matches!(stopped, Err(StoreError::Cancelled)));
+        held.finish();
+        let view = store.query_snapshot(|| Ok::<_, StoreError>(())).unwrap();
+        assert!(view.query_index_admission(&store).unwrap().trusted);
+    }
+
+    /// A state that was covered stays usable while later commits wait.
+    #[test]
+    fn covered_state_coherent() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:covered");
+        store.create_graph(&graph).unwrap();
+        let actor = ActorId::from_bytes([8; 32]);
+        let add = |counter: u64| {
+            let row = quad(&store, &graph, &format!("row-{counter}"));
+            commit_queued(&store, |batch| {
+                let dot = Dot { actor, counter };
+                store
+                    .insert_quad(batch, QuadAdd { quad: row, dot })
+                    .unwrap();
+            });
+        };
+        add(1);
+        let source = store.settle_index_queue().unwrap();
+        let index = store.db.snapshot();
+        add(2);
+        let view = StoreReadSnapshot::covered(source, index);
+        assert!(view.query_index_admission(&store).unwrap().trusted);
+        assert_eq!(view.qv_total_count(&store).unwrap(), Some(1));
+        let report = store.verify_index_snapshot(
+            &view,
+            true,
+            crate::store::IndexVerifyState::Ready,
+            None,
+            None,
+        );
+        assert!(report.unwrap().valid);
+        assert_covered(&store, 2);
+    }
+}

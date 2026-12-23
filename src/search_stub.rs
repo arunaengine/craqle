@@ -236,6 +236,7 @@ mod tests {
             crate::CraqleErrorKind::Unsupported
         );
 
+        node.wait_query_index().unwrap();
         let owed = node.store.drain_fts_queue(usize::MAX).unwrap();
         assert!(
             !owed.is_empty(),
