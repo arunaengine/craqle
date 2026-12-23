@@ -484,3 +484,486 @@ fn broken_stage_spoils() {
         assert!(!node.contains_graph(&graph).unwrap());
     }
 }
+
+/// A change that waits for the thread that alone commits.
+struct Waiting {
+    change: StagedChange,
+    tx: WriteTransaction,
+    answer: mpsc::Sender<commonstorage::Result<()>>,
+}
+
+/// Commits all that wait as one, publishes them in their order and only then answers. Some
+/// changes are dropped instead of published, as if the thread had lost them.
+fn run_writer(database: &Database, waiting: mpsc::Receiver<Waiting>, mut losses: Choices) {
+    while let Ok(first) = waiting.recv() {
+        let group = std::iter::once(first).chain(waiting.try_iter().take(31));
+        let mut members = Vec::new();
+        let mut changes = Vec::new();
+        for Waiting { change, tx, answer } in group {
+            members.push(tx);
+            changes.push((change, answer));
+        }
+        let durability = changes.iter().map(|(change, _)| change.durability()).max();
+        let answers = database.commit_joined(members, durability.unwrap(), |_, _, _| Ok(()));
+        let mut published = Vec::new();
+        for ((change, answer), outcome) in changes.into_iter().zip(answers) {
+            match &outcome {
+                _ if losses.below(10) == 0 => drop(change),
+                Ok(()) => published.push(change.publish()),
+                Err(error) => change.refuse(error),
+            }
+            let _ = answer.send(outcome);
+        }
+        for published in published {
+            published.follow_up().unwrap();
+        }
+    }
+}
+
+/// A thread that stages and leaves the commit to the writer.
+struct Lane<'a> {
+    node: &'a CraqleNode,
+    database: &'a Database,
+    writer: mpsc::Sender<Waiting>,
+}
+
+impl Lane<'_> {
+    /// Stages with `stage` until the change is committed.
+    fn commit(&self, graph: &GraphId, stage: impl Fn(&mut StagedChange, &mut WriteTransaction)) {
+        loop {
+            let mut change = self.node.begin_change([graph.clone()]).unwrap();
+            let mut tx = self.database.transaction().unwrap();
+            stage(&mut change, &mut tx);
+            let (answer, outcome) = mpsc::channel();
+            self.writer.send(Waiting { change, tx, answer }).unwrap();
+            match outcome.recv_timeout(DEADLINE).unwrap() {
+                Ok(()) => return,
+                Err(error) => assert!(error.is_conflict(), "{error}"),
+            }
+        }
+    }
+}
+
+/// Documents that wait together commit as one although they share new terms, and one that is
+/// refused leaves the others alone.
+#[test]
+fn joined_documents_commit() {
+    each_database(|folder, kind| {
+        let database = open_database(folder, kind);
+        let node = open_node(&database, "graphs/").unwrap();
+        let rows = owner_rows(&database);
+        let graphs: Vec<GraphId> = (0..12)
+            .map(|index| GraphId::new(&format!("https://example.org/joined/{index}/")))
+            .collect();
+        let stage = |graph: &GraphId| {
+            let mut change = node.begin_change([graph.clone()]).unwrap();
+            let mut tx = database.transaction().unwrap();
+            write_document(&mut change, &mut tx, (graph, "Joined"));
+            tx.insert(&rows, graph.as_str(), "row");
+            (change, tx)
+        };
+        let (changes, members): (Vec<_>, Vec<_>) = graphs.iter().map(stage).unzip();
+        let refused = commonstorage::Error::new(commonstorage::ErrorKind::Invalid, "refused");
+        let durability = node.store.persist_mode();
+        let answers = database.commit_joined(members, durability, |place, _, _| match place {
+            5 => Err(refused.clone()),
+            _ => Ok(()),
+        });
+        // Whoever commits publishes, and no other commit may run meanwhile.
+        let mut changes: Vec<_> = changes.into_iter().zip(answers).collect();
+        let (refused, accepted): (Vec<_>, Vec<_>) = changes
+            .drain(..)
+            .enumerate()
+            .partition(|(place, _)| *place == 5);
+        for (_, (change, answer)) in refused {
+            change.refuse(&answer.unwrap_err());
+        }
+        std::thread::scope(|scope| {
+            let publisher = scope.spawn(|| {
+                database.commit_joined(
+                    vec![database.transaction().unwrap()],
+                    durability,
+                    |_, _, _| Ok(()),
+                );
+                for (_, (change, answer)) in accepted {
+                    answer.unwrap();
+                    let _ = change.publish();
+                }
+            });
+            publisher.join().unwrap();
+        });
+        for (place, graph) in graphs.iter().enumerate() {
+            assert_eq!(node.contains_graph(graph).unwrap(), place != 5);
+            let row = rows.get(graph.as_str()).unwrap();
+            assert_eq!(row.is_some(), place != 5);
+        }
+        await_settled(&node);
+        assert_whole(&node);
+    });
+}
+
+/// Publishing needs neither a commit nor a lock that others hold while they commit.
+#[test]
+fn publish_waits_never() {
+    let database = Database::memory();
+    let node = open_node(&database, "graphs/").unwrap();
+    let graphs = [0, 1].map(|index| GraphId::new(&format!("https://example.org/free/{index}/")));
+    for graph in &graphs {
+        let mut change = node.begin_change([graph.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        write_document(&mut change, &mut tx, (graph, "Free"));
+        tx.commit().unwrap();
+        let mut change = Some(change);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let member = database.transaction().unwrap();
+            // Every other commit waits until this closure ends, also those of the workers.
+            let durability = node.store.persist_mode();
+            let _ = database.commit_joined(vec![member], durability, |_, _, _| {
+                let writer = scope.spawn(|| {
+                    let other = insert(&shared_graph(1), ["urn:a", "urn:b", "urn:c"]);
+                    let _ = node.apply_changes(&AllowAllAuthorizer, &shared_graph(1), vec![other]);
+                });
+                std::thread::sleep(Duration::from_millis(50));
+                assert!(!writer.is_finished() || graph == &graphs[1]);
+                let _ = change.take().map(StagedChange::publish);
+                Ok(())
+            });
+        });
+        assert!(started.elapsed() < DEADLINE);
+    }
+    await_settled(&node);
+    assert_whole(&node);
+}
+
+/// Authors whose changes are staged, joined, lost, refused or written by the node itself end with
+/// the state that the same changes give one by one, also after a restart.
+#[test]
+fn parallel_changes_agree() {
+    each_database(|folder, kind| {
+        let database = open_database(folder, kind);
+        let node = open_node(&database, "parallel/").unwrap();
+        let serial = open_node(&database, "serial/").unwrap();
+        let rows = owner_rows(&database);
+        let authors: Vec<Vec<Batch>> = (1..=6).map(|author| author_batches(author, 25)).collect();
+        for batch in authors.iter().flatten() {
+            assert!(serial.merge_batch(batch).unwrap().applied);
+        }
+        let done = AtomicBool::new(false);
+        let written = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            scope.spawn(|| run_writer(&database, receiver, Choices(7)));
+            let mut lanes = Vec::new();
+            for (author, batches) in authors.iter().enumerate() {
+                let (node, database, rows, written) = (&node, &database, &rows, &written);
+                let writer = sender.clone();
+                lanes.push(scope.spawn(move || {
+                    let lane = Lane {
+                        node,
+                        database,
+                        writer,
+                    };
+                    let mut choices = Choices(author as u64 + 31);
+                    for batch in batches {
+                        match choices.below(6) {
+                            0 => {
+                                node.merge_batch(batch).unwrap();
+                                continue;
+                            }
+                            1 => {
+                                // Somebody else's failure must not end this change.
+                                node.store.arm_index_failure(0);
+                            }
+                            2 => {
+                                let mut change = node.begin_change([batch.graph.clone()]).unwrap();
+                                let mut tx = database.transaction().unwrap();
+                                merge(&mut change, &mut tx, batch).unwrap();
+                                drop(change);
+                                // It may still be committed, but never after the next change.
+                                if choices.below(2) == 0 {
+                                    let _ = tx.commit();
+                                }
+                            }
+                            _ => {}
+                        }
+                        let key = format!("{} {} {}", batch.graph, batch.actor, batch.counter);
+                        lane.commit(&batch.graph, |change, tx| {
+                            merge(change, tx, batch).unwrap();
+                            tx.insert(rows, key.as_str(), "row");
+                        });
+                        written.fetch_add(1, Ordering::SeqCst);
+                    }
+                }));
+            }
+            drop(sender);
+            let (node, done) = (&node, &done);
+            let reader = scope.spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    for index in 0..SHARED_GRAPHS {
+                        let graph = shared_graph(index);
+                        let _ = node.export_rocrate(&AllowAllAuthorizer, &graph);
+                        let listed = format!(
+                            "SELECT ?s ?p ?o WHERE {{ GRAPH <{}> {{ ?s ?p ?o }} }}",
+                            graph.as_str()
+                        );
+                        answers(node, &listed);
+                    }
+                }
+            });
+            lanes.into_iter().for_each(|lane| lane.join().unwrap());
+            done.store(true, Ordering::SeqCst);
+            reader.join().unwrap();
+        });
+        node.store.arm_index_failure(usize::MAX);
+        await_settled(&node);
+        assert_same(&node, &serial);
+        assert_eq!(rows.iter().count() as u64, written.load(Ordering::SeqCst));
+        drop((node, serial));
+        let [node, serial] =
+            ["parallel/", "serial/"].map(|prefix| open_node(&database, prefix).unwrap());
+        assert_same(&node, &serial);
+    });
+}
+
+const KILLED_FOLDER: &str = "CRAQLE_KILLED_FOLDER";
+const KILLED_KIND: &str = "CRAQLE_KILLED_KIND";
+
+fn killed_graph(lane: usize, index: usize) -> GraphId {
+    GraphId::new(&format!("https://example.org/killed/{lane}/{index}/"))
+}
+
+/// Stages documents until the parent kills the process, and prints each one that was answered.
+#[test]
+fn killed_child() {
+    let Ok(folder) = std::env::var(KILLED_FOLDER) else {
+        return;
+    };
+    let kinds = [DatabaseKind::Fjall, DatabaseKind::Sqlite];
+    let kind = kinds[std::env::var(KILLED_KIND)
+        .unwrap()
+        .parse::<usize>()
+        .unwrap()];
+    let database = open_database(Path::new(&folder), kind);
+    let node = open_node(&database, "graphs/").unwrap();
+    let rows = owner_rows(&database);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = mpsc::channel();
+        scope.spawn(|| run_writer(&database, receiver, Choices(3)));
+        for lane in 0..4 {
+            let (node, database, rows) = (&node, &database, &rows);
+            let writer = sender.clone();
+            scope.spawn(move || {
+                let own = Lane {
+                    node,
+                    database,
+                    writer,
+                };
+                for index in 0..1_000_000 {
+                    let graph = killed_graph(lane, index);
+                    own.commit(&graph, |change, tx| {
+                        write_document(change, tx, (&graph, "Killed"));
+                        tx.insert(rows, graph.as_str(), "row");
+                    });
+                    println!("answered {lane} {index}");
+                }
+            });
+        }
+    });
+}
+
+/// After a kill at any moment, every answered document is there with the row of the owner, no
+/// document is there in part, and the index follows without them being written again.
+#[test]
+fn killed_process_recovers() {
+    each_database(|folder, kind| {
+        let mut answered = std::collections::BTreeMap::<usize, usize>::new();
+        for round in 0..3_u64 {
+            let place = folder.join(round.to_string());
+            std::fs::create_dir_all(&place).unwrap();
+            answered.clear();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["staged_tests::killed_child", "--exact", "--nocapture"])
+                .env(KILLED_FOLDER, &place)
+                .env(
+                    KILLED_KIND,
+                    usize::from(kind == DatabaseKind::Sqlite).to_string(),
+                )
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let output = std::io::BufReader::new(child.stdout.take().unwrap());
+            for line in std::io::BufRead::lines(output) {
+                let line = line.unwrap();
+                let Some(place) = line.split_once("answered ").map(|(_, place)| place) else {
+                    continue;
+                };
+                let (lane, index) = place.split_once(' ').unwrap();
+                answered.insert(lane.parse().unwrap(), index.parse().unwrap());
+                if answered.values().sum::<usize>() as u64 > 20 + round * 30 {
+                    // Lines that are printed until it is dead count as well.
+                    let _ = child.kill();
+                }
+            }
+            child.wait().unwrap();
+
+            let database = open_database(&place, kind);
+            let node = open_node(&database, "graphs/").unwrap();
+            let rows = owner_rows(&database);
+            for (lane, last) in &answered {
+                for index in 0..=*last {
+                    assert!(node.contains_graph(&killed_graph(*lane, index)).unwrap());
+                }
+            }
+            let graphs = node.graphs().unwrap();
+            assert!(!graphs.is_empty());
+            assert_eq!(rows.iter().count(), graphs.len());
+            for graph in &graphs {
+                assert!(rows.get(graph.as_str()).unwrap().is_some());
+                assert_eq!(node.graph_snapshot(graph).unwrap().quads.len(), 8);
+                assert_eq!(node.graph_policy(graph).unwrap(), policy("/document"));
+            }
+            assert_whole(&node);
+            assert_eq!(
+                answers(&node, "SELECT ?s WHERE { ?s <http://schema.org/name> ?n }").len(),
+                graphs.len()
+            );
+            await_settled(&node);
+        }
+    });
+}
+
+#[cfg(feature = "shacl-core")]
+mod rules {
+    use super::*;
+    use crate::commit_tests::rules::{binding, shape};
+    use crate::{
+        CraqleError, MaterializedQuadChange, PersistenceOutcome, RepairOutcome, ShaclBinding,
+        ShaclValidationState, ShaclWritePolicy, SourceOutcome, UpdateError,
+    };
+
+    fn value(graph: &GraphId) -> MaterializedQuadChange {
+        insert(graph, ["urn:test:focus", "urn:test:value", "urn:test:one"])
+    }
+
+    fn write(
+        change: &mut StagedChange,
+        tx: &mut WriteTransaction,
+        (graph, changes): (&GraphId, Vec<MaterializedQuadChange>),
+    ) -> crate::Result<Batch> {
+        let write = QuadWrite {
+            graph,
+            changes,
+            durability: CraqleRequestDurability::Durable,
+            actor: None,
+        };
+        change.stage(tx).apply_changes(&AllowAllAuthorizer, write)
+    }
+
+    fn state(node: &CraqleNode, graph: &GraphId) -> ShaclValidationState {
+        node.store.shacl_binding_statuses(graph).unwrap()[0].state
+    }
+
+    /// Rules that must hold refuse a staged write, also by what the transaction holds already.
+    /// Rules that only advise judge it after its commit.
+    #[test]
+    fn rules_judge_staged() {
+        let database = Database::memory();
+        let node = open_node(&database, "graphs/").unwrap();
+        let [strict, advised, shapes] =
+            ["strict", "advised", "shapes"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        for (graph, policy) in [
+            (&strict, ShaclWritePolicy::Enforce),
+            (&advised, ShaclWritePolicy::Advisory),
+        ] {
+            node.apply_unchecked(graph, vec![value(graph)]).unwrap();
+            let binding = ShaclBinding {
+                policy,
+                ..binding(graph, &shapes, false)
+            };
+            node.bind_shacl(&AllowAllAuthorizer, &binding).unwrap();
+            assert_eq!(state(&node, graph), ShaclValidationState::Valid);
+        }
+        let remove = |graph: &GraphId| match value(graph) {
+            MaterializedQuadChange::Insert {
+                graph,
+                subject,
+                predicate,
+                object,
+            } => MaterializedQuadChange::Delete {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+            change => change,
+        };
+        let mut change = node
+            .begin_change([strict.clone(), advised.clone()])
+            .unwrap();
+        let mut tx = database.transaction().unwrap();
+        let broken = write(&mut change, &mut tx, (&strict, vec![remove(&strict)]));
+        assert!(matches!(
+            broken,
+            Err(CraqleError::Update(UpdateError::ShaclValidationFailed(_)))
+        ));
+        let other = insert(
+            &strict,
+            ["urn:test:focus", "urn:test:value", "urn:test:two"],
+        );
+        write(&mut change, &mut tx, (&strict, vec![other])).unwrap();
+        // Only with the staged value in place the first one may go.
+        write(&mut change, &mut tx, (&strict, vec![remove(&strict)])).unwrap();
+        let batch = write(&mut change, &mut tx, (&advised, vec![remove(&advised)])).unwrap();
+        tx.commit().unwrap();
+        let published = change.publish();
+        assert_eq!(state(&node, &strict), ShaclValidationState::Pending);
+        assert_eq!(state(&node, &advised), ShaclValidationState::Pending);
+        published.follow_up().unwrap();
+        assert_eq!(state(&node, &strict), ShaclValidationState::Valid);
+        assert_eq!(state(&node, &advised), ShaclValidationState::Invalid);
+        let crate::MutationStatus::Known(receipt) =
+            node.replication.receipt_for_batch(&batch).unwrap()
+        else {
+            panic!("a staged change has a receipt");
+        };
+        assert_eq!(receipt.source, SourceOutcome::Applied);
+        assert_eq!(receipt.repairs.shacl, RepairOutcome::Complete);
+        assert_eq!(receipt.persistence, PersistenceOutcome::FullySynced);
+    }
+
+    /// A binding waits for staged changes of its graphs and then sees them.
+    #[test]
+    fn binding_awaits_change() {
+        let database = Database::memory();
+        let node = open_node(&database, "graphs/").unwrap();
+        let [data, shapes] =
+            ["data", "shapes"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+        node.apply_unchecked(&data, vec![value(&data)]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let mut change = node.begin_change([shapes.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        let more = insert(&shapes, ["urn:test:more", "urn:test:is", "urn:test:there"]);
+        write(&mut change, &mut tx, (&shapes, vec![more])).unwrap();
+        std::thread::scope(|scope| {
+            let bound = scope.spawn(|| {
+                let binding = binding(&data, &shapes, false);
+                node.bind_shacl(&AllowAllAuthorizer, &binding).unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!bound.is_finished(), "a binding passed a staged change");
+            tx.commit().unwrap();
+            let _ = change.publish();
+            let status = bound.join().unwrap();
+            let version = node.store.graph_version_digest(&shapes).unwrap();
+            assert_eq!(status.shapes_version, version);
+        });
+        let mut change = node.begin_change([data.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        write(&mut change, &mut tx, (&data, vec![value(&data)])).unwrap();
+        tx.commit().unwrap();
+        change.publish().follow_up().unwrap();
+        assert_eq!(state(&node, &data), ShaclValidationState::Valid);
+    }
+}
