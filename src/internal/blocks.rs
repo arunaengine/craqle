@@ -176,7 +176,7 @@ impl Shape {
         bytes[start..start + size].into()
     }
 
-    fn value_bytes<const N: usize>(self, key: &BlockKey<N>, value: u128) -> ByteView {
+    pub(super) fn value_bytes<const N: usize>(self, key: &BlockKey<N>, value: u128) -> ByteView {
         match self {
             Self::Order => ByteView::default(),
             Self::Dirty => value.to_be_bytes().into(),
@@ -456,6 +456,40 @@ pub(super) fn find<const N: usize>(
     Ok(None)
 }
 
+/// The values of sorted keys. Each block that `open` finds for a key is read only once.
+#[cfg(any(test, feature = "search"))]
+pub(super) fn find_sorted<const N: usize>(
+    (open, shape): (impl Fn(&BlockKey<N>) -> commonstorage::Rows, Shape),
+    keys: &[BlockKey<N>],
+) -> Result<Vec<Option<u128>>> {
+    let mut found = Vec::with_capacity(keys.len());
+    let mut block: Option<(BlockKey<N>, Block<N>)> = None;
+    let mut entry = None;
+    for key in keys {
+        if block.as_ref().is_none_or(|(end, _)| end < key) {
+            let stored = open(key).next().map(|row| row.into_inner()).transpose()?;
+            block = match stored {
+                Some((end, bytes)) => {
+                    let end = shape.key(&end).ok_or_else(damaged)?;
+                    Some((end, Block::open(bytes, shape)?))
+                }
+                None => None,
+            };
+            entry = None;
+        }
+        if let Some((_, block)) = &mut block {
+            while entry.is_none_or(|(at, _)| at < *key) {
+                entry = block.next_entry()?;
+                if entry.is_none() {
+                    break;
+                }
+            }
+        }
+        found.push(entry.filter(|(at, _)| at == key).map(|(_, value)| value));
+    }
+    Ok(found)
+}
+
 /// Writes changes of a keyspace into the blocks that hold their keys. The caller is the only one
 /// who writes there. Returns the tokens of search work that keeps its place in the queue.
 pub(super) fn write_blocks<const N: usize>(
@@ -703,6 +737,13 @@ mod tests {
                 let value = value.map(|value| shape.value_bytes(&keys[0], *value));
                 assert_eq!(find((stored, shape), &keys[0]).unwrap(), value);
             }
+            let mut keys: Vec<_> = (0..60).map(|_| pick(&mut choices, &mut next)).collect();
+            keys.extend(expected.keys().step_by(3));
+            keys.sort_unstable();
+            let open = |key: &_| space.range(shape.stored_from::<N>(key));
+            let found = find_sorted((open, shape), &keys).unwrap();
+            let values: Vec<_> = keys.iter().map(|key| expected.get(key).copied()).collect();
+            assert_eq!(found, values);
         }
         assert!(most > 500, "{shape:?} had at most {most} keys");
     }

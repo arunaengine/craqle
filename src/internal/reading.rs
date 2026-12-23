@@ -8,6 +8,8 @@ use std::sync::Arc;
 use commonstorage::{ByteView, Database, Error, ErrorKind, Readable, Result, prefix_end};
 
 use super::TermId;
+#[cfg(feature = "search")]
+use super::blocks::find_sorted;
 use super::blocks::{BlockRows, Shape, find};
 use super::changes::Lent;
 use super::dictionary::{Face, TermRow, WaitingTexts};
@@ -645,6 +647,27 @@ impl Snapshot {
         };
         let row = state.stored(&terms.rows, &id.to_be_bytes())?;
         row.map_or(Ok(false), |row| Ok(TermRow::text_in(&row)? == text))
+    }
+
+    /// The values of `keys`, which are sorted and all lie in blocks.
+    #[cfg(feature = "search")]
+    pub(super) fn get_sorted(
+        &self,
+        space: &Keyspace,
+        keys: &[ByteView],
+    ) -> Result<Vec<Option<ByteView>>> {
+        let Some((blocks, shape)) = keys.first().and_then(|key| space.blocks_of(key)) else {
+            return keys.iter().map(|key| self.get(space, key)).collect();
+        };
+        let known = keys.iter().map(|key| shape.key::<4>(key));
+        let Some(known) = known.collect::<Option<Vec<_>>>() else {
+            return keys.iter().map(|key| self.get(space, key)).collect();
+        };
+        let open = |key: &_| self.stored_range(blocks, as_slices(&shape.stored_from(key)));
+        let found = find_sorted((open, shape), &known)?;
+        let values = known.iter().zip(found);
+        let values = values.map(|(key, value)| Some(shape.value_bytes(key, value?)));
+        Ok(values.collect())
     }
 
     /// The values of `keys`, which are of one graph if the keyspace holds graphs.

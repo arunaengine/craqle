@@ -10675,6 +10675,7 @@ impl GraphStore {
         let range = resume_range(&[SEARCH_ORDER_PREFIX], after.as_ref().map(|key| &key[..]));
         // A concurrent delete removes a queue row and its graph rows together.
         let snapshot = self.snapshot();
+        let mut queued = Vec::new();
         for guard in snapshot.range(&self.search_queue, range) {
             let (key, identity) = guard.into_inner()?;
             let cursor = decode_search_order(key.as_ref())?;
@@ -10690,13 +10691,6 @@ impl GraphStore {
                 page.next = Some(cursor);
                 continue;
             }
-            let current = snapshot
-                .get(&self.graphs, identity.as_ref())?
-                .ok_or(StoreError::InvalidSearchState("queue-order-orphan"))?;
-            let tokens = decode_dirty_tokens(current.as_ref(), "fts queue tokens")?;
-            if tokens.oldest != cursor.token {
-                return Err(StoreError::InvalidSearchState("queue-order-token-mismatch"));
-            }
             let graph_bytes = snapshot
                 .size_of(&self.terms, cursor.graph.to_be_bytes())?
                 .ok_or(StoreError::TermNotFound(cursor.graph.0))?
@@ -10704,20 +10698,37 @@ impl GraphStore {
             let encoded = key
                 .len()
                 .saturating_add(identity.len())
-                .saturating_add(current.len())
+                .saturating_add(std::mem::size_of::<DirtyTokens>())
                 .saturating_add(graph_bytes);
             if page.bytes.saturating_add(encoded) > scan.byte_limit {
                 if encoded > scan.byte_limit {
-                    page.oversized = Some((cursor, tokens.latest, encoded));
+                    queued.push((identity, cursor));
+                    page.oversized = Some((cursor, cursor.token, encoded));
                     page.next = Some(cursor);
                 }
                 page.remaining = true;
                 break;
             }
             page.bytes = page.bytes.saturating_add(encoded);
-            page.rows.push((cursor, tokens));
+            queued.push((identity, cursor));
             page.next = Some(cursor);
         }
+        // The tokens lie in the order of the graphs, where many are read at once.
+        queued.sort_unstable_by(|(one, _), (other, _)| one.cmp(other));
+        let (keys, cursors): (Vec<_>, Vec<_>) = queued.into_iter().unzip();
+        let stored = snapshot.get_sorted(&self.graphs, &keys)?;
+        for (cursor, stored) in cursors.into_iter().zip(stored) {
+            let stored = stored.ok_or(StoreError::InvalidSearchState("queue-order-orphan"))?;
+            let tokens = decode_dirty_tokens(stored.as_ref(), "fts queue tokens")?;
+            if tokens.oldest != cursor.token {
+                return Err(StoreError::InvalidSearchState("queue-order-token-mismatch"));
+            }
+            match &mut page.oversized {
+                Some((oversized, latest, _)) if *oversized == cursor => *latest = tokens.latest,
+                _ => page.rows.push((cursor, tokens)),
+            }
+        }
+        page.rows.sort_unstable_by_key(|(cursor, _)| cursor.token);
         Ok(page)
     }
 
@@ -12043,17 +12054,24 @@ impl GraphStore {
         let _queue = self.fts_queue_guard();
         let mut batch = self.buffered_batch();
         let mut dirty = false;
-        for entry in queued {
-            let Some(graph_id) = self.graph_id_for(&entry.graph)? else {
-                continue;
-            };
-            dirty |= self.settle_fts_entry(
-                &mut batch,
-                AckedEntry {
-                    key: graph_dirty_key(graph_id, entry.subject).to_vec(),
-                    covered: entry.tokens.latest,
-                },
-            )?;
+        let covered = queued.iter().map(|entry| {
+            let graph = hash_term(&EncodedTerm::from_named_node(&entry.graph.0));
+            let key = ByteView::from(graph_dirty_key(graph, entry.subject).as_slice());
+            (key, entry.tokens.latest)
+        });
+        let (keys, covered): (Vec<_>, Vec<_>) =
+            covered.collect::<BTreeMap<_, _>>().into_iter().unzip();
+        let stored = self.snapshot().get_sorted(&self.graphs, &keys)?;
+        let failed = self.has_search_failures()?;
+        for ((key, covered), stored) in keys.iter().zip(covered).zip(stored) {
+            if let Some(stored) = stored {
+                let entry = AckedEntry {
+                    key: key.to_vec(),
+                    covered,
+                };
+                self.settle_stored_entry(&mut batch, entry, (stored, failed))?;
+                dirty = true;
+            }
         }
         #[cfg(test)]
         self.stall_search_ack();
@@ -12355,11 +12373,36 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Retires covered queue debt while preserving later tokens under the queue lock.
     fn settle_fts_entry(&self, batch: &mut RowBatch, entry: AckedEntry) -> Result<bool> {
         let Some(current) = self.graphs.get(&entry.key)? else {
             return Ok(false);
         };
+        self.settle_stored_entry(batch, entry, (current, true))?;
+        Ok(true)
+    }
+
+    /// Whether the search work of any graph failed and waits for its next try.
+    #[cfg(feature = "search")]
+    pub(crate) fn has_search_failures(&self) -> Result<bool> {
+        let failure = self.search_meta.prefix([SEARCH_FAILURE_PREFIX]).next();
+        Ok(failure.map(|row| row.key()).transpose()?.is_some())
+    }
+
+    /// Whether any graph is indexed anew beside its present documents.
+    #[cfg(feature = "search")]
+    pub(crate) fn has_search_stages(&self) -> Result<bool> {
+        let stage = self.search_meta.prefix([SEARCH_STAGE_PREFIX]).next();
+        Ok(stage.map(|row| row.key()).transpose()?.is_some())
+    }
+
+    /// Retires covered queue debt while preserving later tokens under the queue lock. The caller
+    /// read the stored tokens, and knows whether any search work failed.
+    fn settle_stored_entry(
+        &self,
+        batch: &mut RowBatch,
+        entry: AckedEntry,
+        (current, failed): (ByteView, bool),
+    ) -> Result<()> {
         let stored = decode_dirty_tokens(current.as_ref(), "fts queue tokens")?;
         let kind = match entry.key.first().copied() {
             Some(GRAPH_DIRTY_PREFIX) => QueueKind::Subject,
@@ -12376,7 +12419,7 @@ impl GraphStore {
         if stored.latest <= entry.covered {
             batch.remove(&self.graphs, entry.key.clone());
             let failure = search_failure_key(old_cursor);
-            if self.search_meta.contains_key(failure)? {
+            if failed && self.search_meta.contains_key(failure)? {
                 batch.remove(&self.search_meta, failure);
             }
         } else {
@@ -12400,14 +12443,15 @@ impl GraphStore {
                 }),
                 entry.key,
             );
-            if let Some(failure) = self.search_meta.get(search_failure_key(old_cursor))?
+            if failed
+                && let Some(failure) = self.search_meta.get(search_failure_key(old_cursor))?
                 && postcard::from_bytes::<RetryState>(failure.as_ref())
                     .is_ok_and(|state| state.target != narrowed.latest)
             {
                 batch.remove(&self.search_meta, search_failure_key(old_cursor));
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Oldest queued search work. Callers hold the queue lock; every queue insert lowers

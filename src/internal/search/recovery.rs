@@ -616,6 +616,27 @@ fn repeated_pass_unique() {
     assert_eq!((count(), store.current_dirty_token()), (5, token));
 }
 
+/// What changes while its graph is indexed as a whole waits for that and is not lost.
+#[test]
+fn staged_graph_updates() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let graph = GraphId::new(RAW_GRAPH);
+    write_needles(&store, 0..40);
+    drain_all(&index, &store);
+    store.ensure_reindex(&graph).unwrap();
+    let mut few = whole_queue(&store);
+    few.bound.chunk = 50;
+    index.drain_queues(&store, few).unwrap();
+    assert!(store.has_search_stages().unwrap());
+    for number in 0..40 {
+        write_text(&store, &graph, (number, "laterneedle"));
+    }
+    drain_all(&index, &store);
+    assert!(!store.has_search_stages().unwrap());
+    assert_eq!(found(&mut index, "laterneedle"), 40);
+}
+
 /// Graphs that are indexed as a whole wait for each other when they need too much together.
 #[test]
 fn staged_graphs_wait() {

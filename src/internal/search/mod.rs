@@ -3177,6 +3177,9 @@ impl SearchIndex {
         let rebuild_pending = pass.store.search_coverage()?.is_none_or(|coverage| {
             coverage.index_id != self.index_id || coverage.rebuild.is_some()
         });
+        // Nobody else notes a failure or stages one of these graphs while they are locked.
+        let failed = pass.store.has_search_failures()?;
+        let staged = pass.store.has_search_stages()?;
         let mut ready = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
@@ -3190,18 +3193,15 @@ impl SearchIndex {
                 owed_from: entry.tokens.oldest,
                 target: entry.tokens.latest,
             };
-            if let Some(failure) = self.retry_failure(pass.store, input)? {
+            if failed && let Some(failure) = self.retry_failure(pass.store, input)? {
                 pass.progress.failures.push(failure);
                 continue;
             }
-            if pass
-                .store
-                .search_stage(&GenerationRequest {
-                    index_id: self.index_id,
-                    graph: entry.graph.clone(),
-                })?
-                .is_some()
-            {
+            let request = GenerationRequest {
+                index_id: self.index_id,
+                graph: entry.graph.clone(),
+            };
+            if staged && pass.store.search_stage(&request)?.is_some() {
                 pass.progress.remaining = true;
                 continue;
             }
@@ -3318,8 +3318,10 @@ impl SearchIndex {
         }
         let mut covered = Vec::with_capacity(applied.len());
         for entry in applied {
-            let id = subject_queue_id(&entry.graph, entry.subject);
-            self.clear_failure(pass.store, &id)?;
+            if failed {
+                let id = subject_queue_id(&entry.graph, entry.subject);
+                self.clear_failure(pass.store, &id)?;
+            }
             covered.push(entry);
         }
         drop(rebuild_guards);
