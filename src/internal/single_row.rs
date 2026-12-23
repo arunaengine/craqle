@@ -936,9 +936,8 @@ pub(super) fn place_rows(
     Ok(())
 }
 
-/// Reads the applied clock of a graph from the stored rows of format 1.0 or 1.1, or `None` if the
-/// graph is not there. It writes and converts nothing, so no node has to open the store. `prefix`
-/// is the one that the keyspaces of the store have in `database`, or empty.
+/// Reads the applied clock of a stored graph of format 1.0 or 1.1. Writes and converts nothing.
+/// `prefix` begins the names of the store's keyspaces and may be empty.
 pub fn stored_graph_clock(
     database: &Database,
     prefix: &str,
