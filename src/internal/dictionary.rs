@@ -268,7 +268,9 @@ fn damaged() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use commonstorage::DatabaseKind;
+    use std::sync::Barrier;
+
+    use commonstorage::{DatabaseKind, KeyspaceOptions};
 
     use super::*;
     use crate::commit_tests::{answers, insert, stop_search};
@@ -340,34 +342,42 @@ mod tests {
         });
     }
 
-    /// A term is known from its commit on, also at the moment when the index writes its row and
-    /// takes the text out of the queue.
+    /// A term is known from its commit on, also while others see a part of the commit that takes
+    /// its text out of the queue and writes its row.
     #[test]
     fn terms_stay_known() {
         each_database(|folder, kind| {
             let database = open_database(folder, kind);
-            let node = open_node(&database, "graphs/").unwrap();
-            stop_search(&node);
-            let done = std::sync::atomic::AtomicBool::new(false);
-            let ended = || done.load(std::sync::atomic::Ordering::SeqCst);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    while !ended() {
-                        node.wait_query_index().unwrap();
+            let space = |name| database.keyspace(name, KeyspaceOptions::default());
+            let [terms, queue] = ["known", "waits"].map(|name| space(name).unwrap());
+            let texts = WaitingTexts::new(database.clone(), queue.clone());
+            for round in 0..8 {
+                let row = [round; 25];
+                let first = u128::from(round) * 2_000;
+                let ids: Vec<_> = (first..first + 2_000).map(TermId).collect();
+                let brought = ids.iter().map(|id| (*id, Arc::from("text")));
+                texts.add(row, brought.collect());
+                queue.insert(row, []).unwrap();
+                let mut pass = database.batch();
+                pass.remove(&queue, row);
+                for id in &ids {
+                    pass.insert(&terms, id.to_be_bytes(), "text");
+                }
+                let start = Barrier::new(2);
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        start.wait();
+                        pass.commit().unwrap();
+                        texts.close([row].into_iter());
+                    });
+                    start.wait();
+                    // The last row is written last, and only the first look asks the queue.
+                    for id in ids.iter().rev() {
+                        let known = texts.committed(&terms, *id).unwrap();
+                        assert!(known.is_some(), "a term was lost for a moment");
                     }
                 });
-                for index in 0..1_500 {
-                    let graph = graph(&format!("known:{index}"));
-                    let change = insert(&graph, ["urn:s", "urn:p", graph.as_str()]);
-                    node.apply_unchecked(&graph, vec![change]).unwrap();
-                    let name = EncodedTerm::from_named_node(&graph.0);
-                    for _ in 0..40 {
-                        let known = node.store.lookup_term(&name).unwrap();
-                        assert!(known.is_some(), "term {index} was lost for a moment");
-                    }
-                }
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
+            }
         });
     }
 
