@@ -8,9 +8,10 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use crate::{
-    ActorId, AllowAllAuthorizer, Batch, CraqleNode, CraqleOptions, Dot, EncodedTerm, GraphId,
-    MaterializedQuadChange, MutationLookup, MutationStatus, QuadOp, QueryResults, RepairOutcome,
-    SearchStorage, VectorClock,
+    ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleNode, CraqleOptions,
+    CraqleRequestDurability, Dot, EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange,
+    MutationLookup, MutationStatus, QuadOp, QueryResults, RepairOutcome, SearchStorage,
+    VectorClock,
 };
 
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -215,6 +216,69 @@ fn parallel_matches_serial() {
     drop(parallel);
     let parallel = open_node(&directory.path().join("parallel"));
     assert_same(&parallel, &serial);
+}
+
+/// A document and its policy are one commit, and one that fails leaves no part of them.
+#[test]
+fn document_commits_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = open_node(directory.path());
+    node.store.pause_index_worker(true);
+    let policy = GraphPolicy {
+        public: true,
+        permission_paths: vec!["/test/path".to_owned()],
+    };
+    // Work in the background makes commits too. Builds without search refuse the flush.
+    let settle = || {
+        node.wait_query_index().unwrap();
+        let _ = node.flush_search_updates();
+        node.store.read_snapshot().sequence()
+    };
+    let commits = |change: &dyn Fn()| {
+        let before = settle();
+        change();
+        node.store.read_snapshot().sequence() - before
+    };
+    let batch = author_batches(1, 1).remove(0);
+    let merge = || {
+        node.merge_batch_with(BatchWrite {
+            batch: &batch,
+            policy: Some(policy.clone()),
+            durability: CraqleRequestDurability::Durable,
+        })
+    };
+    settle();
+    node.store.arm_commit_failure();
+    assert!(merge().is_err());
+    assert!(!node.contains_graph(&batch.graph).unwrap());
+    assert_eq!(commits(&|| assert!(merge().unwrap().applied)), 1);
+    assert_eq!(node.graph_policy(&batch.graph).unwrap(), policy);
+
+    let created = GraphId::new("https://example.org/created/");
+    let document = serde_json::json!({
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+             "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+             "about": {"@id": created.as_str()}},
+            {"@id": created.as_str(), "@type": "Dataset", "name": "Created",
+             "description": "One commit", "datePublished": "2026-12-23",
+             "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"}}
+        ]
+    });
+    let create = || {
+        node.apply_rocrate_document_checked_with_policy_and_durability_as(
+            &AllowAllAuthorizer,
+            created.clone(),
+            &document.to_string(),
+            policy.clone(),
+            CraqleRequestDurability::WalAlreadyDurable,
+            None,
+        )
+        .unwrap();
+    };
+    assert_eq!(commits(&create), 1);
+    assert_eq!(node.graph_policy(&created).unwrap(), policy);
 }
 
 /// While others write, a query sees every commit that ended before it, and only whole commits.
