@@ -56,6 +56,9 @@ All notable changes to Craqle are documented here.
   second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
   rest at once, and none follows a flush.
 - A search rebuild commits the index once per pass instead of once per subject.
+- The text index finds documents by short hashes of their graph and subject instead of four long
+  names, and the search worker reads its queue in sorted pages. A small document costs more than
+  a third less processor time there.
 - Commits of graphs without a SHACL binding no longer wait for each other. Bindings, their data
   graphs and their shapes graphs keep the exclusion they had.
 - The query index and the search queue follow a commit instead of being part of it. One worker
