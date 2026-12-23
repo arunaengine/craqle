@@ -118,9 +118,13 @@ pub(super) struct RowScan {
     /// The only kind of state to read, if there is one.
     kind: Option<u8>,
     bounds: Bounds,
+    /// The place of the first subject that can lie in the range.
+    from: usize,
     at: usize,
     read: usize,
-    dots: ByteView,
+    dots_at: usize,
+    /// The dots that were made last, and where they are in the row.
+    dots: (usize, ByteView),
 }
 
 impl Part {
@@ -309,18 +313,21 @@ impl GraphRow {
                 found.map(|(_, counter)| counter.to_be_bytes().into())
             }
             Part::Quads => {
-                let mut quads = self.quads();
-                loop {
-                    let Some((tail, changed)) = quads.next_quad()? else {
+                let mut wanted = [0; 3];
+                for (place, term) in wanted.iter_mut().zip(key.as_chunks::<16>().0) {
+                    *place = self.place_from(term);
+                    if self.term(*place) != Some(term) {
                         return Ok(None);
-                    };
-                    let _ = changed;
-                    match tail.as_slice().cmp(key) {
-                        std::cmp::Ordering::Less => {}
-                        std::cmp::Ordering::Equal => return Ok(Some(encoded_dots(&quads.dots))),
-                        std::cmp::Ordering::Greater => return Ok(None),
                     }
                 }
+                let mut quads = self.quads();
+                while let Some(places) = quads.next_places()? {
+                    if places >= wanted {
+                        let found = (places == wanted).then(|| quads.dots());
+                        return found.transpose();
+                    }
+                }
+                None
             }
         })
     }
@@ -343,10 +350,16 @@ impl GraphRow {
         self.bytes[start..start + 32].try_into().ok()
     }
 
-    fn term(&self, index: usize) -> Option<&[u8]> {
+    fn term(&self, index: usize) -> Option<&[u8; 16]> {
         (index < self.terms.count).then_some(())?;
-        let start = self.terms.start + index * 16;
-        Some(&self.bytes[start..start + 16])
+        self.bytes[self.terms.start + index * 16..].first_chunk()
+    }
+
+    /// The place of the first term that is not below `term`. Terms are stored in their order.
+    fn place_from(&self, term: &[u8]) -> usize {
+        let end = self.terms.start + self.terms.count * 16;
+        let terms = self.bytes[self.terms.start..end].as_chunks::<16>().0;
+        terms.partition_point(|known| known.as_slice() < term)
     }
 
     fn heads(&self) -> Result<Vec<([u8; 32], u64)>> {
@@ -366,7 +379,7 @@ impl GraphRow {
             row: self,
             at: self.quads.start,
             left: self.quads.count,
-            dots: Vec::new(),
+            dots_at: self.quads.start,
         }
     }
 }
@@ -376,40 +389,64 @@ pub(super) struct QuadList<'a> {
     row: &'a GraphRow,
     at: usize,
     left: usize,
-    dots: Vec<Dot>,
+    /// Where the dots of the last quad are, which it may share with those before it.
+    dots_at: usize,
 }
 
 impl QuadList<'_> {
-    /// The next quad, and whether its dots differ from those of the one before.
-    pub(super) fn next_quad(&mut self) -> Result<Option<(QuadTail, bool)>> {
+    /// The places of the three terms of the next quad. They rise like the keys of the quads.
+    #[inline]
+    fn next_places(&mut self) -> Result<Option<[usize; 3]>> {
         if self.left == 0 {
             return Ok(None);
         }
         self.left -= 1;
-        self.read_quad().map(Some).ok_or_else(damaged)
+        self.read_places().map(Some).ok_or_else(damaged)
     }
 
-    fn read_quad(&mut self) -> Option<(QuadTail, bool)> {
-        let mut input = Input {
-            bytes: &self.row.bytes,
-            at: self.at,
-        };
-        let mut tail = [0; 48];
-        for slot in tail.as_chunks_mut::<16>().0 {
-            slot.copy_from_slice(self.row.term(input.count()?)?);
+    #[inline]
+    fn read_places(&mut self) -> Option<[usize; 3]> {
+        let mut input = Input::new(&self.row.bytes, self.at);
+        let mut places = [0; 3];
+        for place in &mut places {
+            *place = input.count()?;
         }
-        let count = input.count()?;
-        if count > 0 {
-            self.dots.clear();
-            for _ in 0..count {
-                self.dots.push(Dot {
-                    actor: ActorId::from_bytes(self.row.actor(input.count()?)?),
-                    counter: input.number()?,
-                });
+        let dots_at = input.at;
+        let dots = input.count()?;
+        if dots > 0 {
+            self.dots_at = dots_at;
+            for _ in 0..dots {
+                input.number()?;
+                input.number()?;
             }
         }
         self.at = input.at;
-        Some((tail, count > 0))
+        Some(places)
+    }
+
+    fn tail(&self, places: [usize; 3]) -> Result<QuadTail> {
+        let mut tail = [0; 48];
+        for (term, place) in tail.as_chunks_mut::<16>().0.iter_mut().zip(places) {
+            *term = *self.row.term(place).ok_or_else(damaged)?;
+        }
+        Ok(tail)
+    }
+
+    fn read_dots(&self) -> Result<Vec<Dot>> {
+        let mut input = Input::new(&self.row.bytes, self.dots_at);
+        let count = input.count().ok_or_else(damaged)?;
+        let mut dot = || {
+            Some(Dot {
+                actor: ActorId::from_bytes(self.row.actor(input.count()?)?),
+                counter: input.number()?,
+            })
+        };
+        (0..count).map(|_| dot().ok_or_else(damaged)).collect()
+    }
+
+    /// The dots of the last quad as a row of its own would hold them.
+    fn dots(&self) -> Result<ByteView> {
+        Ok(encoded_dots(&self.read_dots()?))
     }
 }
 
@@ -421,8 +458,8 @@ impl GraphEdit {
             quads: BTreeMap::new(),
         };
         let mut quads = row.quads();
-        while let Some((tail, _)) = quads.next_quad()? {
-            edit.quads.insert(tail, quads.dots.clone());
+        while let Some(places) = quads.next_places()? {
+            edit.quads.insert(quads.tail(places)?, quads.read_dots()?);
         }
         Ok(edit)
     }
@@ -683,6 +720,12 @@ impl RowScan {
         bounds: Bounds,
     ) -> Self {
         Self {
+            from: match &bounds.0 {
+                Bound::Included(key) | Bound::Excluded(key) if part == Part::Quads => {
+                    row.place_from(&key[key.len().min(16)..key.len().min(32)])
+                }
+                _ => 0,
+            },
             at: row.quads.start,
             row,
             graph,
@@ -690,7 +733,8 @@ impl RowScan {
             kind,
             bounds,
             read: 0,
-            dots: ByteView::default(),
+            dots_at: 0,
+            dots: (0, ByteView::default()),
         }
     }
 
@@ -722,21 +766,25 @@ impl RowScan {
                         row: &self.row,
                         at: self.at,
                         left: self.row.quads.count - self.read,
-                        dots: Vec::new(),
+                        dots_at: self.dots_at,
                     };
-                    let Some((tail, changed)) = quads.next_quad()? else {
+                    let Some(places) = quads.next_places()? else {
                         return Ok(None);
                     };
                     self.at = quads.at;
                     self.read += 1;
-                    if changed {
-                        self.dots = encoded_dots(&quads.dots);
+                    self.dots_at = quads.dots_at;
+                    if places[0] < self.from {
+                        continue;
                     }
-                    let key = quad_key(self.graph, &tail);
+                    let key = quad_key(self.graph, &quads.tail(places)?);
                     if self.bounds.is_before(&key) {
                         continue;
                     }
-                    (key.into(), self.dots.clone())
+                    if self.dots.0 != quads.dots_at {
+                        self.dots = (quads.dots_at, quads.dots()?);
+                    }
+                    (key.into(), self.dots.1.clone())
                 }
             };
             if self.bounds.is_before(&key) {
