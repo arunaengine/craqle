@@ -18,13 +18,13 @@ use crate::core::{
 use crate::rdf_read::StoreReadView;
 use crate::rules::{ChangeSet, Rule};
 use crate::sparql::SparqlEngine;
-#[cfg(feature = "shacl-core")]
-use crate::store::BindingGuard;
 use crate::store::{
     BatchReceiptLink, BatchTermCtx, ClockUpdate, CounterKey, EncodedQuad, FtsEnqueue, FtsSubject,
     GraphStore, PolicyReceipt, QuadAdd, QuadRemove, SnapshotLimits, TermId,
 };
-use crate::store::{GraphState, MetaChange, WriteBatch};
+#[cfg(feature = "shacl-core")]
+use crate::store::{BindingGuard, RuleWork};
+use crate::store::{GraphState, MetaChange, ReceiptGuard, WriteBatch};
 use crate::sync::CraqleGraphEvent;
 use chrono::Utc;
 
@@ -298,7 +298,7 @@ const SHACL_WRITE_RETRIES: usize = 3;
 /// The replication engine: local writes and CRDT merge of Irokle records.
 pub(crate) struct ReplicationEngine {
     store: Arc<GraphStore>,
-    rules: Vec<Box<dyn Rule>>,
+    rules: Arc<[Box<dyn Rule>]>,
     actor: ActorId,
     sync: Option<Arc<dyn crate::sync::CraqleGraphSync>>,
     #[cfg(feature = "shacl-core")]
@@ -372,6 +372,35 @@ struct LocalCommit<'a> {
     commit: Option<crate::CommitInfo>,
     request_digest: Option<[u8; 32]>,
     settings: CommitSettings,
+}
+
+/// A local write without an event, as each try to commit it reads it.
+struct LocalChange<'a> {
+    id: crate::sync::MutationId,
+    graph: &'a GraphId,
+    changes: Vec<MaterializedQuadChange>,
+    checks: WriteChecks,
+    prepared_fence: Option<PreparedCommitFence<'a>>,
+    render_hints: Option<CrateRenderHints>,
+    request_digest: Option<[u8; 32]>,
+    settings: CommitSettings,
+}
+
+/// A staged local write with the guards that have to last until its commit has ended.
+struct LocalOutcome<'a> {
+    batch: Batch,
+    receipt: Option<ReceiptGuard<'a>>,
+    #[cfg(feature = "shacl-core")]
+    guard: Option<BindingGuard>,
+    #[cfg(feature = "shacl-core")]
+    rules: Option<LocalRules<'a>>,
+}
+
+/// What the rules said about a write of their graph before it was staged.
+#[cfg(feature = "shacl-core")]
+struct LocalRules<'a> {
+    prepared: PreparedShaclWrite<'a>,
+    concerned: Vec<GraphId>,
 }
 
 /// What a local write publishes next to its quad changes.
@@ -500,7 +529,7 @@ impl ReplicationEngine {
         {
             Self {
                 store,
-                rules: crate::rules::default_rules(),
+                rules: crate::rules::default_rules().into(),
                 actor,
                 sync,
                 #[cfg(test)]
@@ -533,7 +562,7 @@ impl ReplicationEngine {
     ) -> Self {
         Self {
             store,
-            rules: crate::rules::default_rules(),
+            rules: crate::rules::default_rules().into(),
             actor,
             sync,
             shacl,
@@ -548,6 +577,50 @@ impl ReplicationEngine {
 
     pub(crate) fn store(&self) -> &Arc<GraphStore> {
         &self.store
+    }
+
+    /// This engine in the view of a change. It publishes nothing to Irokle.
+    pub(crate) fn within(&self, view: &Arc<GraphStore>) -> Self {
+        Self {
+            store: Arc::clone(view),
+            rules: Arc::clone(&self.rules),
+            actor: self.actor,
+            sync: None,
+            #[cfg(feature = "shacl-core")]
+            shacl: Arc::new(self.shacl.within(view)),
+            #[cfg(test)]
+            armed_apply_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            armed_bind_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, feature = "shacl-core"))]
+            settle_failure_after: std::sync::atomic::AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Runs `work` in one change of `graph`, whose guards the caller holds: in the change of this
+    /// view, or in one that the store commits itself.
+    fn in_change<R, E: From<crate::store::StoreError>>(
+        &self,
+        graph: &GraphId,
+        work: impl Fn(&Self) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if self.store.is_view() {
+            return work(self);
+        }
+        let graph = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+        self.store
+            .commit_change(graph, |view| work(&self.within(view)))
+    }
+
+    /// Lets the rules judge a graph after a change of it was committed and published.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn settle_rules(&self, work: &RuleWork) -> crate::store::Result<()> {
+        let settled = self.settle_current_post(&work.graph);
+        self.settle_shacl_graphs(&work.concerned, (!settled).then_some(&work.graph));
+        match work.receipt {
+            Some(id) => self.complete_shacl(id, settled),
+            None => Ok(()),
+        }
     }
 
     fn refresh_state(
@@ -2529,10 +2602,56 @@ impl ReplicationEngine {
 
         // Guard the complete CRDT read, mutation, commit, and diagnostics cycle.
         let _commit_guard = self.store.graph_commit_guard(graph)?;
-        let mut writes = self.store.new_batch();
-        let state = self.store.load_graph(graph)?;
+        let local = LocalChange {
+            id: mutation_id,
+            graph,
+            changes,
+            checks,
+            prepared_fence,
+            render_hints,
+            request_digest,
+            settings,
+        };
+        let staged = self.in_change(graph, |engine| engine.stage_local(self, &local))?;
+        drop(staged.receipt);
+        #[cfg(feature = "shacl-core")]
+        if let Some(rules) = staged.rules {
+            if self.store.is_view() {
+                self.store.owe_rules(RuleWork {
+                    graph: graph.clone(),
+                    receipt: Some(mutation_id),
+                    concerned: rules.concerned,
+                });
+                return Ok(staged.batch);
+            }
+            let mut evaluations = rules.prepared.enforce_evaluations;
+            let data_version = self
+                .stamp_evaluations(graph, &mut evaluations)
+                .map_err(|error| self.accepted_store(mutation_id, error))?;
+            drop(_commit_guard);
+            drop(staged.guard);
+            drop(_write_guard);
+            let mut settled = self.persist_shacl_post(graph, evaluations);
+            if let Some(work) = rules.prepared.advisory_work {
+                settled &= self.settle_bindings_post(graph, &local.changes, data_version, work);
+            }
+            self.settle_shacl_graphs(&rules.concerned, (!settled).then_some(graph));
+            self.complete_shacl(mutation_id, settled)
+                .map_err(|error| self.accepted_store(mutation_id, error))?;
+        }
+        Ok(staged.batch)
+    }
 
-        if let Some(fence) = prepared_fence.as_ref() {
+    /// Checks a local write and stages it in the change of this view. The guards of `outer` keep
+    /// the rules and the receipt as they are until the outcome is dropped.
+    fn stage_local<'a>(
+        &self,
+        outer: &'a Self,
+        local: &LocalChange<'_>,
+    ) -> Result<LocalOutcome<'a>, UpdateError> {
+        let graph = local.graph;
+        let state = self.store.load_graph(graph)?;
+        if let Some(fence) = local.prepared_fence.as_ref() {
             let current = state
                 .exists()
                 .then(|| clock_digest(&state.clock))
@@ -2543,52 +2662,59 @@ impl ReplicationEngine {
                 });
             }
         }
+        let render_hints = local.render_hints.clone();
         let render_hints = render_hints.and_then(|hints| state.changed_hints(hints, self.actor));
-        if changes.is_empty() && render_hints.is_none() {
-            return self.empty_batch(graph);
+        if local.changes.is_empty() && render_hints.is_none() {
+            return Ok(LocalOutcome {
+                batch: self.empty_batch(graph)?,
+                receipt: None,
+                #[cfg(feature = "shacl-core")]
+                guard: None,
+                #[cfg(feature = "shacl-core")]
+                rules: None,
+            });
         }
-        let request_digest = match request_digest {
+        let request_digest = match local.request_digest {
             Some(digest) => digest,
-            None => mutation_digest(graph, &changes, render_hints.as_ref())?,
+            None => mutation_digest(graph, &local.changes, render_hints.as_ref())?,
         };
 
-        if checks.structural_rules.enabled() {
-            self.validate(graph, &changes)?;
+        if local.checks.structural_rules.enabled() {
+            self.validate(graph, &local.changes)?;
         }
         #[cfg(feature = "shacl-core")]
-        let (binding_guard, prepared_shacl) =
-            self.prepare_shacl_commit(graph, &changes, checks.shacl_enforcement.enabled())?;
+        let (guard, prepared) = outer.prepare_shacl_commit(
+            graph,
+            &local.changes,
+            local.checks.shacl_enforcement.enabled(),
+        )?;
         #[cfg(feature = "shacl-core")]
-        let ruled = !binding_guard.is_shared();
+        let ruled = !guard.is_shared();
         #[cfg(not(feature = "shacl-core"))]
         let ruled = false;
-        if let Some(fence) = prepared_fence.as_ref() {
+        if let Some(fence) = local.prepared_fence.as_ref() {
             self.ensure_shapes_current(fence)?;
         }
         #[cfg(feature = "shacl-core")]
-        let pending_graphs = self.store.affected_shacl_graphs(graph)?;
-        #[cfg(feature = "shacl-core")]
-        let advisory_work = prepared_shacl.advisory_work;
-        #[cfg(feature = "shacl-core")]
-        let advisory_changes = advisory_work.as_ref().map(|_| changes.clone());
-        #[cfg(feature = "shacl-core")]
-        let mut shacl_evaluations = prepared_shacl.enforce_evaluations;
+        let concerned = self.store.affected_shacl_graphs(graph)?;
 
-        let _receipt_guard = self.store.receipt_guard(&mutation_id);
+        // Taken after the turns, as everywhere, and kept until the outcome is known.
+        let receipt = outer.store.receipt_guard(&local.id);
+        let mut writes = self.store.new_batch();
         let key = CounterKey {
             graph_id: state.id,
             actor: self.actor,
         };
         let counter = self.store.next_counter(&mut writes, key)?;
-        let batch = self.local_batch(changes, (&state, counter), graph);
+        let batch = self.local_batch(&local.changes, (&state, counter), graph);
         let apply = ApplyBatch {
             incoming: &batch,
             state: &state,
             plan: ApplyPlan {
-                settings: &settings,
+                settings: &local.settings,
                 hints: render_hints.as_ref(),
-                diagnostics: checks.diagnostics,
-                id: mutation_id,
+                diagnostics: local.checks.diagnostics,
+                id: local.id,
                 event_id: None,
                 request_digest,
                 topic: None,
@@ -2606,31 +2732,24 @@ impl ReplicationEngine {
                 crate::store::StoreError::ReceiptConflict,
             ));
         }
-        self.commit_settled(writes, &settings)?;
-        drop(_receipt_guard);
-        #[cfg(feature = "shacl-core")]
-        if ruled {
-            let data_version = self
-                .stamp_evaluations(graph, &mut shacl_evaluations)
-                .map_err(|error| self.accepted_store(mutation_id, error))?;
-            drop(_commit_guard);
-            drop(binding_guard);
-            drop(_write_guard);
-            let mut source_settled = self.persist_shacl_post(graph, shacl_evaluations);
-            if let (Some(work), Some(changes)) = (advisory_work, advisory_changes) {
-                source_settled &= self.settle_bindings_post(graph, &changes, data_version, work);
-            }
-            self.settle_shacl_graphs(&pending_graphs, (!source_settled).then_some(graph));
-            self.complete_shacl(mutation_id, source_settled)
-                .map_err(|error| self.accepted_store(mutation_id, error))?;
-        }
-        Ok(batch)
+        self.commit_settled(writes, &local.settings)?;
+        Ok(LocalOutcome {
+            batch,
+            receipt: Some(receipt),
+            #[cfg(feature = "shacl-core")]
+            guard: Some(guard),
+            #[cfg(feature = "shacl-core")]
+            rules: ruled.then_some(LocalRules {
+                prepared,
+                concerned,
+            }),
+        })
     }
 
     /// The event of a local change, whose dot is the next one of this actor.
     fn local_batch(
         &self,
-        changes: Vec<MaterializedQuadChange>,
+        changes: &[MaterializedQuadChange],
         base: (&GraphState, u64),
         graph: &GraphId,
     ) -> Batch {
@@ -2641,7 +2760,7 @@ impl ReplicationEngine {
         };
         let mut witnessed = state.clock.clone();
         witnessed.advance(self.actor, counter);
-        let ops = changes.into_iter().map(|change| match change {
+        let ops = changes.iter().cloned().map(|change| match change {
             MaterializedQuadChange::Insert {
                 subject,
                 predicate,
@@ -2781,6 +2900,15 @@ impl ReplicationEngine {
                 return self.apply_irokle_guarded(incoming, plan);
             }
             let pending_graphs = self.store.affected_shacl_graphs(graph)?;
+            if self.store.is_view() {
+                let merged = self.apply_irokle_guarded(incoming, plan)?;
+                self.store.owe_rules(RuleWork {
+                    graph: graph.clone(),
+                    receipt: merged.applied.then_some(plan.id),
+                    concerned: pending_graphs,
+                });
+                return Ok(merged);
+            }
             let binding_work = {
                 let work = self.binding_work(
                     graph,
@@ -2840,12 +2968,14 @@ impl ReplicationEngine {
         plan: ApplyPlan<'_>,
     ) -> Result<MergeResult, MergeError> {
         let _receipt_guard = self.store.receipt_guard(&plan.id);
-        let mut batch = self.store.new_batch();
-        let applied = self.stage_incoming(&mut batch, (incoming, plan))?;
-        if !batch.is_empty() {
-            self.commit_settled(batch, plan.settings)?;
-        }
-        Ok(MergeResult { applied })
+        self.in_change(&incoming.graph, |engine| {
+            let mut batch = engine.store.new_batch();
+            let applied = engine.stage_incoming(&mut batch, (incoming, plan))?;
+            if !batch.is_empty() {
+                engine.commit_settled(batch, plan.settings)?;
+            }
+            Ok(MergeResult { applied })
+        })
     }
 
     /// Commits a change at the durability its receipt states.

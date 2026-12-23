@@ -5227,7 +5227,7 @@ mod tests {
     #[test]
     fn failed_lookup_preserves() {
         let directory = tempfile::tempdir().unwrap();
-        let options = OpenOptions::new().transactions(false);
+        let options = OpenOptions::new();
         let database = Database::open(DatabaseKind::default(), directory.path(), options).unwrap();
         let store = Arc::new(GraphStore::from_database(database.clone()).unwrap());
         let terms = database

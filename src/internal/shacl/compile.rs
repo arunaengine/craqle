@@ -105,9 +105,25 @@ struct ValidationCacheKey {
 
 pub(crate) struct ShaclCompiler {
     store: Arc<GraphStore>,
-    cache: Mutex<BoundedCache<CacheKey, Arc<CompiledSchemaInner>>>,
-    resolved_cache: Mutex<BoundedCache<[u8; 32], Arc<ResolvedSchema>>>,
-    validation_cache: Mutex<BoundedCache<ValidationCacheKey, ShaclValidationReport>>,
+    caches: Arc<CompilerCaches>,
+}
+
+/// Compiled shapes and reports of committed graph versions.
+struct CompilerCaches {
+    schemas: Mutex<BoundedCache<CacheKey, Arc<CompiledSchemaInner>>>,
+    resolved: Mutex<BoundedCache<[u8; 32], Arc<ResolvedSchema>>>,
+    reports: Mutex<BoundedCache<ValidationCacheKey, ShaclValidationReport>>,
+}
+
+impl CompilerCaches {
+    fn for_store(store: &GraphStore) -> Arc<Self> {
+        let limits = cache_limits(store.shacl_cache_bytes());
+        Arc::new(Self {
+            schemas: Mutex::new(BoundedCache::new(CACHE_CAPACITY, limits[0])),
+            resolved: Mutex::new(BoundedCache::new(CACHE_CAPACITY, limits[1])),
+            reports: Mutex::new(BoundedCache::new(CACHE_CAPACITY, limits[2])),
+        })
+    }
 }
 
 struct ValidationTimer<'a> {
@@ -123,12 +139,20 @@ impl Drop for ValidationTimer<'_> {
 
 impl ShaclCompiler {
     pub(crate) fn new(store: Arc<GraphStore>) -> Self {
-        let limits = cache_limits(store.shacl_cache_bytes());
+        let caches = CompilerCaches::for_store(&store);
+        Self { store, caches }
+    }
+
+    /// The compiler on what a change sees. Versions that the change made itself may never be
+    /// committed, so their results stay out of the caches of the others.
+    pub(crate) fn within(&self, view: &Arc<GraphStore>) -> Self {
+        let caches = match view.is_untouched() {
+            true => Arc::clone(&self.caches),
+            false => CompilerCaches::for_store(view),
+        };
         Self {
-            store,
-            cache: Mutex::new(BoundedCache::new(CACHE_CAPACITY, limits[0])),
-            resolved_cache: Mutex::new(BoundedCache::new(CACHE_CAPACITY, limits[1])),
-            validation_cache: Mutex::new(BoundedCache::new(CACHE_CAPACITY, limits[2])),
+            store: Arc::clone(view),
+            caches,
         }
     }
 
@@ -208,7 +232,8 @@ impl ShaclCompiler {
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, BoundedCache<CacheKey, Arc<CompiledSchemaInner>>> {
-        self.cache
+        self.caches
+            .schemas
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -219,7 +244,8 @@ impl ShaclCompiler {
     ) -> Result<(Arc<ResolvedSchema>, bool, std::time::Duration)> {
         let fingerprint = schema.inner.plan_fingerprint();
         let mut cache = self
-            .resolved_cache
+            .caches
+            .resolved
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(resolved) = cache.get_cloned(&fingerprint) {
@@ -844,7 +870,8 @@ impl ShaclCompiler {
     fn validation_cache(
         &self,
     ) -> std::sync::MutexGuard<'_, BoundedCache<ValidationCacheKey, ShaclValidationReport>> {
-        self.validation_cache
+        self.caches
+            .reports
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
