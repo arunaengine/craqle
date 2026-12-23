@@ -1520,7 +1520,7 @@ impl ReplicationEngine {
         enforce_shacl: bool,
     ) -> Result<PreparedShaclWrite<'_>, UpdateError> {
         let (data_version, statuses) = {
-            let _binding_guard = self.store.binding_guard();
+            let _binding_guard = self.store.binding_read();
             (
                 self.store.graph_version_digest(graph)?,
                 self.store.shacl_binding_statuses(graph)?,
@@ -1597,6 +1597,11 @@ impl ReplicationEngine {
         changes: &[MaterializedQuadChange],
         enforce_shacl: bool,
     ) -> Result<(BindingGuard<'_>, PreparedShaclWrite<'_>), UpdateError> {
+        let shared = self.store.rules_guard(graph)?;
+        if shared.is_shared() {
+            return Ok((shared, PreparedShaclWrite::default()));
+        }
+        drop(shared);
         for _ in 0..SHACL_WRITE_RETRIES {
             let prepared = self.prepare_shacl_write(graph, changes, enforce_shacl)?;
             let binding_guard = self.store.binding_guard();
@@ -1711,7 +1716,7 @@ impl ReplicationEngine {
         graph: &GraphId,
     ) -> crate::store::Result<Vec<ShaclEvaluation>> {
         let statuses = {
-            let _binding_guard = self.store.binding_guard();
+            let _binding_guard = self.store.binding_read();
             self.store.shacl_binding_statuses(graph)?
         };
         let data_version = Some(self.store.graph_version_digest(graph)?);
@@ -2035,6 +2040,9 @@ impl ReplicationEngine {
 
     #[cfg(feature = "shacl-core")]
     fn settle_current(&self, graph: &GraphId) -> crate::store::Result<usize> {
+        if !self.store.graph_has_rules(graph)? && !self.store.shacl_graph_pending(graph)? {
+            return Ok(0);
+        }
         let evaluations = self.evaluate_current_bindings(graph)?;
         self.persist_shacl_evaluations(graph, evaluations)
     }
@@ -2118,7 +2126,7 @@ impl ReplicationEngine {
     ) -> crate::PendingReplayFailure {
         self.store.record_settlement_failure();
         let statuses = {
-            let _binding_guard = self.store.binding_guard();
+            let _binding_guard = self.store.binding_read();
             self.store.shacl_binding_statuses(graph)
         };
         let statuses = match statuses {
@@ -2469,7 +2477,7 @@ impl ReplicationEngine {
                 .apply_irokle_guarded(&batch, apply)
                 .map_err(|error| self.accepted_merge(mutation_id, error))?;
             #[cfg(feature = "shacl-core")]
-            {
+            if !binding_guard.is_shared() {
                 let data_version = _merged
                     .applied
                     .then(|| self.stamp_evaluations(graph, &mut shacl_evaluations))
@@ -2836,7 +2844,10 @@ impl ReplicationEngine {
         #[cfg(feature = "shacl-core")]
         let (merged, binding_work, binding_changes, data_version, pending_graphs) = {
             let _commit_guard = self.store.graph_commit_guard(graph);
-            let _binding_guard = self.store.binding_guard();
+            let binding_guard = self.store.rules_guard(graph)?;
+            if binding_guard.is_shared() {
+                return self.apply_irokle_guarded(incoming, plan);
+            }
             let pending_graphs = self.store.affected_shacl_graphs(graph)?;
             let binding_work = {
                 let work = self.binding_work(

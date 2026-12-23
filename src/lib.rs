@@ -2146,7 +2146,7 @@ impl CraqleNode {
     ) -> Result<Vec<ShaclBindingStatus>> {
         self.ensure_graph_action(data_graph, auth, Action::Read)?;
         let mut statuses = {
-            let _binding_guard = self.store.binding_guard();
+            let _binding_guard = self.store.binding_read();
             self.store.shacl_binding_statuses(data_graph)?
         };
         let mut version_checks = 0u64;

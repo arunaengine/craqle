@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard as ReadGuard,
-    RwLockWriteGuard as WriteGuard, TryLockError,
+    RwLockWriteGuard as WriteGuard,
 };
 use std::time::Duration;
 #[cfg(feature = "shacl-core")]
@@ -1355,7 +1355,10 @@ pub struct GraphStore {
     qv_commit_wait: Duration,
     qv_debt_next: AtomicU64,
     #[cfg(feature = "shacl-core")]
-    binding_lock: Mutex<()>,
+    binding_lock: RwLock<()>,
+    /// False only while no binding is stored, so commits skip the binding lookups.
+    #[cfg(feature = "shacl-core")]
+    rules_present: AtomicBool,
     #[cfg(feature = "shacl-core")]
     binding_wait_ns: AtomicU64,
     #[cfg(feature = "shacl-core")]
@@ -1483,10 +1486,23 @@ pub(crate) struct ReceiptGuard<'a>(#[allow(dead_code)] MutexGuard<'a, ()>);
 
 #[cfg(feature = "shacl-core")]
 pub(crate) struct BindingGuard<'a> {
-    #[allow(dead_code)]
-    guard: MutexGuard<'a, ()>,
+    hold: BindingHold<'a>,
     hold_started: Instant,
     hold_ns: &'a AtomicU64,
+}
+
+/// Commits of graphs without rules share the lock. Whoever changes a binding holds it alone.
+#[cfg(feature = "shacl-core")]
+enum BindingHold<'a> {
+    Shared(#[allow(dead_code)] ReadGuard<'a, ()>),
+    Alone(#[allow(dead_code)] WriteGuard<'a, ()>),
+}
+
+#[cfg(feature = "shacl-core")]
+impl BindingGuard<'_> {
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self.hold, BindingHold::Shared(_))
+    }
 }
 
 #[cfg(feature = "shacl-core")]
@@ -3376,18 +3392,59 @@ impl GraphStore {
 
     #[cfg(feature = "shacl-core")]
     pub(crate) fn binding_guard(&self) -> BindingGuard<'_> {
+        self.hold_bindings(|lock| {
+            BindingHold::Alone(lock.write().unwrap_or_else(PoisonError::into_inner))
+        })
+    }
+
+    /// Keeps bindings as they are without holding up commits of graphs that have none.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn binding_read(&self) -> BindingGuard<'_> {
+        self.hold_bindings(|lock| {
+            BindingHold::Shared(lock.read().unwrap_or_else(PoisonError::into_inner))
+        })
+    }
+
+    /// Guard for a commit of `graph`: shared only if no binding names the graph. This is decided
+    /// under the lock, so a binding added at the same time waits for the commit and sees it.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn rules_guard(&self, graph: &GraphId) -> Result<BindingGuard<'_>> {
+        let shared = self.binding_read();
+        if !self.graph_has_rules(graph)? {
+            return Ok(shared);
+        }
+        drop(shared);
+        Ok(self.binding_guard())
+    }
+
+    #[cfg(feature = "shacl-core")]
+    fn hold_bindings<'a>(
+        &'a self,
+        acquire: impl FnOnce(&'a RwLock<()>) -> BindingHold<'a>,
+    ) -> BindingGuard<'a> {
         let wait_started = Instant::now();
-        let guard = self
-            .binding_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let hold = acquire(&self.binding_lock);
         self.binding_wait_ns
             .fetch_add(elapsed_ns(wait_started.elapsed()), Ordering::Relaxed);
         BindingGuard {
-            guard,
+            hold,
             hold_started: Instant::now(),
             hold_ns: &self.binding_hold_ns,
         }
+    }
+
+    /// Whether a binding uses the graph as its data, its shapes or an import of them.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn graph_has_rules(&self, graph: &GraphId) -> Result<bool> {
+        if !self.rules_present.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        Ok(self.graphs.prefix(shacl_binding_prefix(graph)).has_row()?
+            || self
+                .graphs
+                .prefix(binding_reverse_prefix(graph))
+                .has_row()?)
     }
 
     #[cfg(feature = "shacl-core")]
@@ -7693,7 +7750,7 @@ impl GraphStore {
             qv_commit_wait: QV_COMMIT_WAIT,
             qv_debt_next: AtomicU64::new(1),
             #[cfg(feature = "shacl-core")]
-            binding_lock: Mutex::new(()),
+            rules_present: AtomicBool::new(true),
             #[cfg(feature = "shacl-core")]
             binding_wait_ns: AtomicU64::new(0),
             #[cfg(feature = "shacl-core")]
@@ -7773,6 +7830,11 @@ impl GraphStore {
         };
 
         store.ensure_disk_format()?;
+        #[cfg(feature = "shacl-core")]
+        store.rules_present.store(
+            store.graphs.prefix([SHACL_BINDING_PREFIX]).has_row()?,
+            Ordering::Release,
+        );
         store.recover_query_build(None)?;
         store.initialize_indexes()?;
         store.migrate_search_meta()?;
@@ -8288,6 +8350,9 @@ impl GraphStore {
         &self,
         data_graph: &GraphId,
     ) -> Result<Vec<crate::shacl::ShaclBindingStatus>> {
+        if !self.rules_present.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let Some(data_graph_id) = self.graph_id_for(data_graph)? else {
             return Ok(Vec::new());
         };
@@ -8439,6 +8504,9 @@ impl GraphStore {
     /// Active data graphs whose bindings depend on `changed_graph`.
     #[cfg(feature = "shacl-core")]
     pub(crate) fn affected_shacl_graphs(&self, changed_graph: &GraphId) -> Result<Vec<GraphId>> {
+        if !self.rules_present.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
         let Some(changed_graph) = self.graph_id_for(changed_graph)? else {
             return Ok(Vec::new());
         };
@@ -8495,6 +8563,8 @@ impl GraphStore {
                 }
             }
         }
+        // The caller holds the binding lock alone, so no commit can miss the change.
+        self.rules_present.store(true, Ordering::Release);
         batch.insert(&self.graphs, binding_key, postcard::to_allocvec(status)?);
         for dependency in dependencies {
             batch.insert(
@@ -8570,6 +8640,9 @@ impl GraphStore {
         changed_graph: &GraphId,
         data_version: [u8; 32],
     ) -> Result<()> {
+        if !self.rules_present.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let Some(changed_graph_id) = self.graph_id_for(changed_graph)? else {
             return Ok(());
         };
@@ -8602,6 +8675,9 @@ impl GraphStore {
     #[cfg(feature = "shacl-core")]
     fn binding_keys(&self, changed_graph: TermId) -> Result<BTreeSet<[u8; 33]>> {
         let mut binding_keys = BTreeSet::new();
+        if !self.rules_present.load(Ordering::Acquire) {
+            return Ok(binding_keys);
+        }
         for guard in self.graphs.prefix(shacl_binding_prefix(changed_graph)) {
             let (key, _) = guard.into_inner()?;
             let key: [u8; 33] =
@@ -8671,7 +8747,7 @@ impl GraphStore {
         } = request;
         let _commit_guard = self.graph_commit_guard(graph);
         #[cfg(feature = "shacl-core")]
-        let _binding_guard = self.binding_guard();
+        let _binding_guard = self.rules_guard(graph)?;
         let mut batch = self.new_batch();
         let graph_id = match self.graph_id_for(graph)? {
             Some(graph_id) => graph_id,
@@ -8979,7 +9055,7 @@ impl GraphStore {
     pub fn set_tagged_policy(&self, graph: &GraphId, tagged: &TaggedGraphPolicy) -> Result<()> {
         let _commit_guard = self.graph_commit_guard(graph);
         #[cfg(feature = "shacl-core")]
-        let _binding_guard = self.binding_guard();
+        let _binding_guard = self.rules_guard(graph)?;
         let mut batch = self.new_batch();
         let graph_id =
             self.encode_term_internal(Some(&mut batch), &EncodedTerm::from_named_node(&graph.0))?;
@@ -9001,7 +9077,7 @@ impl GraphStore {
     ) -> Result<MutationReceipt> {
         let _commit_guard = self.graph_commit_guard(graph);
         #[cfg(feature = "shacl-core")]
-        let _binding_guard = self.binding_guard();
+        let _binding_guard = self.rules_guard(graph)?;
         let _receipt_guard = self.receipt_guard(&update.receipt.id);
         let mut batch = self.new_batch();
         let graph_id =
