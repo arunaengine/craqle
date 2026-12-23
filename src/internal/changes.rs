@@ -188,6 +188,256 @@ impl Lent {
     }
 }
 
+impl GraphStore {
+    /// Waits for the turns of `graphs`, in the order that all functions of the store take them,
+    /// and keeps them until the change is published or dropped.
+    pub(crate) fn begin_change(&self, graphs: BTreeSet<TermId>) -> Result<GraphChange> {
+        let write = self.write_turns.take(graphs.clone())?;
+        let commit = self.commit_turns.take(graphs.clone())?;
+        let turns = ChangeTurns {
+            #[cfg(feature = "shacl-core")]
+            rules: self.take_rules(&graphs)?,
+            _commit: commit,
+            _write: write,
+        };
+        let mut change = GraphChange::of_caller(self, graphs);
+        change.fence = Some(self.next_fence.fetch_add(1, Ordering::Relaxed));
+        change.turns = Some(turns);
+        Ok(change)
+    }
+
+    /// Runs `work` in a transaction of the store itself, commits it and publishes it. After a
+    /// conflict `work` decides again on the new state. The caller holds the guards of `graph`.
+    pub(crate) fn commit_change<R, E: From<StoreError>>(
+        &self,
+        graph: TermId,
+        work: impl Fn(&Arc<GraphStore>) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        let mut tries = 0;
+        loop {
+            let mut change = GraphChange::of_caller(self, [graph].into());
+            let mut tx = self.db.transaction().map_err(StoreError::from)?;
+            let done = change.lend((self, &mut tx), &work)?;
+            let committed = self.commit_own(tx.durability(change.durability()));
+            tries += 1;
+            match committed {
+                Err(error) if error.is_conflict() && tries < CONFLICT_TRIES => {
+                    change.refuse(&error);
+                }
+                outcome => {
+                    self.finish_change(change, outcome)?;
+                    return Ok(done);
+                }
+            }
+        }
+    }
+
+    fn commit_own(&self, tx: WriteTransaction) -> commonstorage::Result<()> {
+        #[cfg(test)]
+        if self.take_commit_failure() {
+            return Err(injected_failure());
+        }
+        tx.commit()
+    }
+
+    /// Commits a change, then tells the memory of the store and the index worker about it. In a
+    /// view of a change it becomes part of the lent transaction instead.
+    pub fn commit(&self, batch: WriteBatch) -> Result<()> {
+        if let Some(lent) = &self.lent {
+            return self.commit_lent(lent, batch);
+        }
+        #[cfg(test)]
+        if self.take_commit_failure() {
+            return Err(injected_failure().into());
+        }
+        let mut batch = batch;
+        let change = GraphChange::of_caller(self, BTreeSet::new());
+        self.note_effects(&change.effects, &mut batch);
+        let mut writes = self.db.batch().durability(batch.durability);
+        for (space, key, value) in batch.rows {
+            match value {
+                Some(value) => writes.insert(space, key, value),
+                None => writes.remove(space, key),
+            }
+        }
+        self.finish_change(change, writes.commit())
+    }
+
+    /// Commits rows that no cache, index or count of the store depends on.
+    pub(super) fn commit_rows(&self, batch: WriteBatch) -> Result<()> {
+        if let Some(lent) = &self.lent {
+            return self.commit_lent(lent, batch);
+        }
+        let mut writes = self.buffered_batch();
+        for (space, key, value) in batch.rows {
+            match value {
+                Some(value) => writes.insert(space, key, value),
+                None => writes.remove(space, key),
+            }
+        }
+        Ok(writes.commit()?)
+    }
+
+    fn commit_lent(&self, lent: &Lent, mut batch: WriteBatch) -> Result<()> {
+        for graph in batch.publish.graphs() {
+            lent.check_graph(graph)?;
+        }
+        self.note_effects(&lent.effects, &mut batch);
+        let mut tx = lent.write();
+        lent.written.store(true, Ordering::Relaxed);
+        for (space, key, value) in batch.rows {
+            match value {
+                Some(value) => tx.insert(space, key, value),
+                None => tx.remove(space, key),
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the rows that a batch owes the index and keeps readers of its graphs off the caches.
+    fn note_effects(&self, effects: &Mutex<Effects>, batch: &mut WriteBatch) {
+        let queued = self.stage_index_queue(batch);
+        let mut effects = lock(effects);
+        let graphs = batch.publish.graphs().into_iter();
+        let fresh: Vec<TermId> = graphs
+            .filter(|graph| effects.graphs.insert(*graph))
+            .collect();
+        if !fresh.is_empty() {
+            self.indexes_write().begin_changes(&fresh);
+        }
+        effects.queued.join(queued);
+        effects.added.join(std::mem::take(&mut batch.added));
+        effects
+            .terms
+            .extend(std::mem::take(&mut batch.pending_terms));
+        effects.durability = effects.durability.max(Some(batch.durability));
+    }
+
+    /// Publishes a change that the store committed itself, or ends one that failed.
+    fn finish_change(&self, change: GraphChange, outcome: commonstorage::Result<()>) -> Result<()> {
+        if let Err(error) = outcome {
+            change.refuse(&error);
+            return Err(error.into());
+        }
+        #[cfg(test)]
+        if !lock(&change.effects).graphs.is_empty() {
+            self.stall_after_commit();
+        }
+        self.follow_change(&change.publish());
+        Ok(())
+    }
+
+    /// Does what the worker would do later if there is none, or if it would take too long.
+    pub(crate) fn follow_change(&self, published: &Published) {
+        if published.receipts && !self.follower.is_attached() {
+            self.trim_due();
+        }
+        self.follow_commit(&published.queued);
+    }
+
+    /// This store as `lent` sees it. What it commits becomes part of the lent transaction.
+    fn view(&self, lent: &Arc<Lent>) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            terms: self.terms.within(lent),
+            quads: self.quads.within(lent),
+            graphs: self.graphs.within(lent),
+            log: self.log.within(lent),
+            receipts: self.receipts.within(lent),
+            receipt_order: self.receipt_order.within(lent),
+            repair_audits: self.repair_audits.within(lent),
+            repair_backups: self.repair_backups.within(lent),
+            lent: Some(Arc::clone(lent)),
+        }
+    }
+
+    /// Runs `work` in one change of `graph`, whose guards the caller holds: in the change of this
+    /// view, or in one that the store commits itself.
+    pub(crate) fn in_change<R, E: From<StoreError>>(
+        &self,
+        graph: TermId,
+        work: impl Fn(&GraphStore) -> std::result::Result<R, E>,
+    ) -> std::result::Result<R, E> {
+        match self.is_view() {
+            true => work(self),
+            false => self.commit_change(graph, |view| work(view)),
+        }
+    }
+
+    /// Whether a view shows nothing but what is committed.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn is_untouched(&self) -> bool {
+        self.lent.as_ref().is_none_or(|lent| lent.is_empty())
+    }
+
+    /// Leaves `work` to whoever publishes the change of this view.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn owe_rules(&self, work: RuleWork) {
+        if let Some(lent) = &self.lent {
+            lock(&lent.effects).rules.push(work);
+        }
+    }
+
+    /// Whether this is the view of a change and not the store itself.
+    pub(crate) fn is_view(&self) -> bool {
+        self.lent.is_some()
+    }
+
+    /// Settles the changes that were dropped without an answer. Afterwards their transactions are
+    /// committed or never will be, and the memory they touched is in use again.
+    pub(super) fn resolve_doubts(&self) -> Result<()> {
+        let doubts = std::mem::take(&mut *lock(&self.doubts));
+        let mut doubts = doubts.into_iter();
+        while let Some(doubt) = doubts.next() {
+            if let Err(error) = self.resolve_doubt(&doubt) {
+                lock(&self.doubts).extend(std::iter::once(doubt).chain(doubts));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_doubt(&self, doubt: &Doubt) -> Result<()> {
+        if let Some(fence) = doubt.fence {
+            let mut batch = self.buffered_batch();
+            batch.remove(&self.repair_audits, fence_key(fence));
+            match batch.commit() {
+                // Nobody commits any more, so the outcome is certain as well.
+                Err(error) if error.kind() == ErrorKind::Refused => {}
+                fenced => fenced?,
+            }
+        }
+        let newest = self.snapshot();
+        let mut absent = QueuedRows::default();
+        for row in doubt.effects.queued.rows() {
+            if !newest.contains_key(&self.qv2_meta, row.key())? {
+                absent.push(row);
+            }
+        }
+        // Rows that are there belong to a commit, and the worker settles them like all others.
+        self.follower.close_rows(&absent);
+        if doubt.effects.added.holds_any() {
+            self.count_receipts_again();
+        }
+        self.core.end_changing(&doubt.effects.graphs);
+        Ok(())
+    }
+
+    /// Commit a batch and tell nobody, as if the process ended right after. Test-only.
+    #[cfg(test)]
+    pub(crate) fn commit_silently(&self, mut batch: WriteBatch) {
+        let queued = self.stage_index_queue(&mut batch);
+        assert!(!queued.is_empty());
+        self.commit_rows(batch).unwrap();
+    }
+
+    /// Changes that were dropped without an answer and are not settled yet. Test-only.
+    #[cfg(test)]
+    pub(crate) fn doubt_count(&self) -> usize {
+        lock(&self.doubts).len()
+    }
+}
+
 impl StoreCore {
     /// Lets readers of `graphs` use the caches again, which hold none of their older rows.
     fn end_changing(&self, graphs: &BTreeSet<TermId>) {

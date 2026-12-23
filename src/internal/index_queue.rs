@@ -2,7 +2,7 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,9 +64,32 @@ pub(super) struct Follower {
 /// pass over every settled row for a long time.
 #[derive(Default)]
 struct OpenRows {
-    /// Highest number given out. The rows of one graph rise in the order of its commits.
+    /// Highest number given out. The rows of one graph rise in the order of its commits, because
+    /// a change takes its number while it has the turn of the graph.
     last: u64,
     graphs: BTreeMap<u64, TermId>,
+    /// How many of them each graph has.
+    counts: HashMap<TermId, usize>,
+}
+
+impl OpenRows {
+    fn insert(&mut self, number: u64, graph: TermId) {
+        if self.graphs.insert(number, graph).is_none() {
+            *self.counts.entry(graph).or_default() += 1;
+        }
+    }
+
+    fn remove(&mut self, number: u64) {
+        let Some(graph) = self.graphs.remove(&number) else {
+            return;
+        };
+        if let Some(count) = self.counts.get_mut(&graph) {
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(&graph);
+            }
+        }
+    }
 }
 
 /// What the queue held for one graph right before a snapshot was opened.
@@ -81,13 +104,38 @@ pub(super) struct GraphQueue {
 /// The queue rows of one commit and how much they hold.
 #[derive(Default)]
 pub(super) struct QueuedRows {
-    numbers: Vec<u64>,
+    rows: Vec<QueuedRow>,
     changes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct QueuedRow {
+    number: u64,
+    graph: TermId,
+}
+
+impl QueuedRow {
+    pub(super) fn key(self) -> [u8; 25] {
+        queue_key(self.number, self.graph)
+    }
 }
 
 impl QueuedRows {
     pub(super) fn is_empty(&self) -> bool {
-        self.numbers.is_empty()
+        self.rows.is_empty()
+    }
+
+    pub(super) fn rows(&self) -> impl Iterator<Item = QueuedRow> {
+        self.rows.iter().copied()
+    }
+
+    pub(super) fn push(&mut self, row: QueuedRow) {
+        self.rows.push(row);
+    }
+
+    pub(super) fn join(&mut self, later: Self) {
+        self.rows.extend(later.rows);
+        self.changes += later.changes;
     }
 }
 
@@ -122,19 +170,19 @@ impl Follower {
         self.rows.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn open_row(&self, graph: TermId) -> u64 {
+    fn open_row(&self, graph: TermId) -> QueuedRow {
         let mut rows = self.rows();
         rows.last += 1;
         let number = rows.last;
-        rows.graphs.insert(number, graph);
-        number
+        rows.insert(number, graph);
+        QueuedRow { number, graph }
     }
 
     /// Forgets rows that are settled, or that no commit wrote.
     pub(super) fn close_rows(&self, settled: &QueuedRows) {
         let mut rows = self.rows();
-        for number in &settled.numbers {
-            rows.graphs.remove(number);
+        for row in &settled.rows {
+            rows.remove(row.number);
         }
     }
 
@@ -148,12 +196,18 @@ impl Follower {
         let rows = self.rows();
         GraphQueue {
             graph,
-            waits: rows.graphs.values().any(|waiting| *waiting == graph),
+            waits: rows.counts.contains_key(&graph),
             last: rows.last,
         }
     }
 
-    fn wake(&self) {
+    /// Takes note of a commit that the index lacks and has the worker settle it.
+    pub(super) fn note_commit(&self) {
+        self.fall_behind();
+        self.wake();
+    }
+
+    pub(super) fn wake(&self) {
         *self.woken.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.changed.notify_one();
     }
@@ -191,10 +245,15 @@ impl Follower {
         self.attached.load(Ordering::Acquire)
     }
 
-    /// Notes a commit that the index lacks and returns the age of the oldest one.
-    fn fall_behind(&self) -> Duration {
+    fn fall_behind(&self) {
         let mut behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
-        behind.get_or_insert_with(Instant::now).elapsed()
+        behind.get_or_insert_with(Instant::now);
+    }
+
+    /// Whether the oldest commit that the index lacks has waited for too long.
+    fn lags(&self) -> bool {
+        let behind = self.behind.lock().unwrap_or_else(PoisonError::into_inner);
+        behind.is_some_and(|since| since.elapsed() >= LAG_LIMIT)
     }
 
     /// The index now lacks only commits that ended after `since`, or none.
@@ -220,23 +279,33 @@ impl GraphStore {
         let owed = owed_changes(&batch.publish.quad_mutations, &batch.pending_fts);
         let mut queued = QueuedRows::default();
         for (graph, owed) in owed {
-            let number = self.follower.open_row(graph);
-            queued.numbers.push(number);
+            let row = self.follower.open_row(graph);
+            queued.rows.push(row);
             queued.changes += 1 + owed.transitions.len();
-            batch.insert(&self.qv2_meta, queue_key(number, graph), owed.encode());
+            batch.insert(&self.qv2_meta, row.key(), owed.encode());
         }
         queued
     }
 
-    /// Has the rows of a commit settled by the worker. The commit does it itself if there is no
-    /// worker, if the changes are many or if the worker cannot keep up.
+    /// Settles the rows of a commit that is published. The worker does it unless there is none,
+    /// the changes are many or it cannot keep up.
     pub(super) fn follow_commit(&self, queued: &QueuedRows) {
-        let age = self.follower.fall_behind();
-        self.follower.wake();
-        if self.follower.is_attached() && queued.changes < LARGE_CHANGE && age < LAG_LIMIT {
+        if queued.is_empty() {
+            return;
+        }
+        if self.follower.is_attached() && queued.changes < LARGE_CHANGE && !self.follower.lags() {
             return;
         }
         if let Err(error) = self.catch_up_index() {
+            tracing::warn!(%error, "query index stays behind until the next pass");
+        }
+    }
+
+    /// Holds a new change back while the index lacks commits for too long already.
+    pub(crate) fn await_index(&self) {
+        if self.follower.lags()
+            && let Err(error) = self.catch_up_index()
+        {
             tracing::warn!(%error, "query index stays behind until the next pass");
         }
     }
@@ -254,6 +323,7 @@ impl GraphStore {
     /// Brings the query index and the search queue up to every commit that has ended, and returns
     /// the database sequence they cover. After an error the owed work stays queued.
     pub(crate) fn catch_up_index(&self) -> Result<u64> {
+        self.resolve_doubts()?;
         let target = self.db.sequence()?;
         let deadline = Instant::now() + self.qv_commit_wait;
         loop {
@@ -289,10 +359,14 @@ impl GraphStore {
         &self,
         check: impl Fn() -> std::result::Result<(), E>,
     ) -> std::result::Result<StoreReadSnapshot, E> {
+        if self.lent.as_ref().is_some_and(|lent| !lent.is_empty()) {
+            // The index knows nothing of what the change staged before.
+            return Ok(self.read_snapshot());
+        }
         let target = self.db.sequence().map_err(StoreError::from)?;
         let deadline = Instant::now() + QUERY_WAIT.min(self.qv_commit_wait);
         loop {
-            let newest = self.read_snapshot();
+            let newest = self.committed_snapshot();
             if !self.queue_waits(&newest)? {
                 return Ok(newest);
             }
@@ -309,7 +383,7 @@ impl GraphStore {
             };
             if let Err(error) = settled {
                 tracing::warn!(%error, "query reads the source because the index is behind");
-                return Ok(self.read_snapshot());
+                return Ok(self.committed_snapshot());
             }
         }
     }
@@ -327,12 +401,17 @@ impl GraphStore {
         Ok(rows.has_row()?)
     }
 
-    /// The newest state, which knows whether commits of one graph wait for the index.
+    /// The newest state, which knows whether commits of one graph wait for the index. A change
+    /// that has not staged anything for the graph uses it too. It has the turn of the graph and
+    /// has read its clock, so a commit in between is a conflict.
     pub(crate) fn graph_view(&self, graph: TermId) -> StoreReadSnapshot {
+        if self.lent.as_ref().is_some_and(|lent| !lent.is_clean(graph)) {
+            return self.read_snapshot();
+        }
         let queue = self.follower.graph_queue(graph);
         StoreReadSnapshot {
             queue: Some(queue),
-            ..self.read_snapshot()
+            ..self.committed_snapshot()
         }
     }
 
@@ -406,8 +485,13 @@ impl GraphStore {
             let transitions = transitions.filter(|change| change.was_live != change.is_live);
             self.stage_index_update(&mut batch, transitions.collect())?;
         }
+        let settled = pass.keys.iter().filter_map(|key| {
+            let number = row_number(key)?;
+            let graph = queue_graph(key).unwrap_or(TermId(0));
+            Some(QueuedRow { number, graph })
+        });
         let settled = QueuedRows {
-            numbers: pass.keys.iter().filter_map(|key| row_number(key)).collect(),
+            rows: settled.collect(),
             changes: pass.changes,
         };
         for key in pass.keys {
@@ -491,7 +575,7 @@ impl GraphStore {
             if let Some(number) = row_number(&key) {
                 let mut rows = self.follower.rows();
                 rows.last = rows.last.max(number);
-                rows.graphs.insert(number, graph);
+                rows.insert(number, graph);
             }
         }
         Ok(())
@@ -581,6 +665,8 @@ impl Attached {
 
     /// Settles what waits now and tells whether anything did.
     fn settle(&self) -> Result<bool> {
+        self.store.resolve_doubts()?;
+        self.store.trim_due();
         if !self.store.queue_waits(&self.store.read_snapshot())? {
             // The commit that woke this thread may have been settled before it noted its age.
             self.store.follower.catch_up(None);
@@ -814,8 +900,7 @@ mod tests {
     fn commit_queued(store: &GraphStore, change: impl FnOnce(&mut WriteBatch)) {
         let mut batch = store.new_batch();
         change(&mut batch);
-        assert!(!store.complete_change(&mut batch).queued.is_empty());
-        batch.inner.commit().unwrap();
+        store.commit_silently(batch);
     }
 
     fn assert_covered(store: &GraphStore, rows: u64) {
