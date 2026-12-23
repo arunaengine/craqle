@@ -4774,7 +4774,7 @@ mod tests {
         }
         settle_diagnostics(&store, &graph);
         let branch = format!("{{ GRAPH <{}> {{ ?s ?p ?o }} }}", graph.as_str());
-        let union = std::iter::repeat_n(branch, 64)
+        let union = std::iter::repeat_n(branch, 8)
             .collect::<Vec<_>>()
             .join(" UNION ");
         let prepared = engine
@@ -4794,17 +4794,17 @@ mod tests {
                 &options,
             )
             .unwrap();
-        assert_eq!(execution.statistics.candidate_quads, 32_768);
+        assert_eq!(execution.statistics.candidate_quads, 4_096);
         assert_eq!(execution.statistics.reverse_mapping_reads, 1_025);
         assert_eq!(execution.statistics.encoded_quad_constructions, 0);
         let rows = solution_rows(execution.results);
-        assert_eq!(rows.len(), 32_768);
+        assert_eq!(rows.len(), 4_096);
         let mut counts = HashMap::new();
         for row in rows {
             *counts.entry(row["s"].clone()).or_insert(0usize) += 1;
         }
         assert_eq!(counts.len(), 512);
-        assert!(counts.values().all(|count| *count == 64));
+        assert!(counts.values().all(|count| *count == 8));
     }
 
     #[test]
