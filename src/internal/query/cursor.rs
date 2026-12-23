@@ -9,13 +9,13 @@ use std::ops::Bound::{Excluded, Included};
 use std::rc::Rc;
 use std::sync::PoisonError;
 
-use commonstorage::{Keyspace, Readable, Rows, Snapshot};
+use commonstorage::Rows;
 
 use crate::query::context::{QueryCost, ReadContext};
 use crate::rdf_read::{GraphVisibilityInput, QuadPattern, graph_orphans};
 use crate::store::{
-    EncodedQuad, GraphStore, IndexCursorOrder, QueryTermId, Result, SourceCache, StoreReadSnapshot,
-    TermId,
+    EncodedQuad, GraphStore, IndexCursorOrder, Keyspace, QueryTermId, Result, Snapshot,
+    SourceCache, StoreReadSnapshot, TermId,
 };
 use crate::validation_delta::DeltaQuadCursor;
 

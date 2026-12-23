@@ -163,7 +163,7 @@ fn setup_store(path: &Path) -> Arc<GraphStore> {
 }
 
 fn set_state(store: &GraphStore, state: StoredIndexState) {
-    let snapshot = store.db.snapshot();
+    let snapshot = store.snapshot();
     let mut header = match store.snapshot_index_header(&snapshot).unwrap() {
         IndexHeaderRead::Valid(header) => header,
         _ => panic!("fixture query header must be valid"),

@@ -50,15 +50,18 @@ use crate::{
     QueryIndexVerification, QueryIndexVerificationMode as IndexVerifyMode,
 };
 use commonstorage::{
-    AccessPattern, ByteView, Compression, Database, DatabaseKind, Durability, Keyspace,
-    KeyspaceOptions, LevelShape, OpenOptions, Readable, Snapshot,
+    AccessPattern, ByteView, Compression, Database, DatabaseKind, Durability, KeyspaceOptions,
+    LevelShape, OpenOptions,
 };
 
 #[path = "index_queue.rs"]
 mod index_queue;
+#[path = "reading.rs"]
+mod reading;
 
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
+pub(crate) use reading::{Keyspace, Snapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -1465,16 +1468,33 @@ struct OrphanVocab {
 }
 
 pub struct GraphStore {
+    core: Arc<StoreCore>,
+    terms: Keyspace,
+    quads: Keyspace,
+    graphs: Keyspace,
+    log: Keyspace,
+    receipts: Keyspace,
+    receipt_order: Keyspace,
+    repair_audits: Keyspace,
+    repair_backups: Keyspace,
+}
+
+impl std::ops::Deref for GraphStore {
+    type Target = StoreCore;
+
+    fn deref(&self) -> &StoreCore {
+        &self.core
+    }
+}
+
+/// What all handles of an open store share: the query index, locks, numbers and caches.
+pub struct StoreCore {
     _claim: RowsClaim,
     _memory_lease: MemoryLease,
     #[cfg(feature = "shacl-core")]
     shacl_cache_bytes: usize,
     db: Database,
     persist_mode: Durability,
-    terms: Keyspace,
-    quads: Keyspace,
-    graphs: Keyspace,
-    log: Keyspace,
     qv2_gspo: Keyspace,
     qv2_gpos: Keyspace,
     qv2_spog: Keyspace,
@@ -1495,10 +1515,6 @@ pub struct GraphStore {
     qv3_meta: Keyspace,
     search_queue: Keyspace,
     search_meta: Keyspace,
-    receipts: Keyspace,
-    receipt_order: Keyspace,
-    repair_audits: Keyspace,
-    repair_backups: Keyspace,
     /// Guards first-write-wins term interning, sharded by term id.
     term_locks: Vec<Mutex<()>>,
     /// Guards whole read→write→commit cycles of one graph's CRDT state; see
@@ -3984,6 +4000,11 @@ impl GraphStore {
         Ok(true)
     }
 
+    /// The state of the last commit.
+    fn snapshot(&self) -> Snapshot {
+        self.db.snapshot().into()
+    }
+
     /// Captures the durable source/qv authority. Cache publication may follow
     /// it; generation checks keep stale cache entries off this read path.
     pub(crate) fn read_snapshot(&self) -> StoreReadSnapshot {
@@ -3991,14 +4012,14 @@ impl GraphStore {
         let lowest_row = self.follower.lowest_row();
         StoreReadSnapshot {
             lowest_row,
-            ..StoreReadSnapshot::from(&self.db.snapshot())
+            ..StoreReadSnapshot::from(&self.snapshot())
         }
     }
 
     #[cfg(feature = "search")]
     pub(crate) fn search_snapshot(&self) -> SearchSnapshot {
         SearchSnapshot {
-            snapshot: self.db.snapshot(),
+            snapshot: self.snapshot(),
             terms: self.terms.clone(),
             quads: self.quads.clone(),
             graphs: self.graphs.clone(),
@@ -4009,7 +4030,7 @@ impl GraphStore {
     pub(crate) fn search_manifest_snapshot(&self) -> Result<SearchManifestSnapshot> {
         let _queue = self.fts_queue_guard();
         Ok(SearchManifestSnapshot {
-            snapshot: self.db.snapshot(),
+            snapshot: self.snapshot(),
             terms: self.terms.clone(),
             graphs: self.graphs.clone(),
             search_meta: self.search_meta.clone(),
@@ -5251,7 +5272,7 @@ impl GraphStore {
     }
 
     fn clear_query_space(&self, clear: QueryClear<'_>) -> Result<()> {
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let mut batch = self.buffered_batch();
         let mut pending = 0usize;
         for guard in snapshot.iter(clear.keyspace) {
@@ -5279,7 +5300,7 @@ impl GraphStore {
 
     fn clear_query_meta(&self, slot: IndexSlot, stop: Option<&AtomicBool>) -> Result<()> {
         let spaces = self.query_spaces(slot);
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let mut batch = self.buffered_batch();
         let mut pending = 0usize;
         for guard in snapshot.iter(spaces.meta) {
@@ -5541,7 +5562,7 @@ impl GraphStore {
 
     fn clear_query_deltas(&self, stop: Option<&AtomicBool>) -> Result<()> {
         loop {
-            let snapshot = self.db.snapshot();
+            let snapshot = self.snapshot();
             let mut batch = self.buffered_batch();
             let mut removed = 0usize;
             for guard in snapshot.prefix(&self.qv2_meta, [QV_DELTA_TAG]) {
@@ -5563,7 +5584,7 @@ impl GraphStore {
     }
 
     fn recover_query_build(&self, stop: Option<&AtomicBool>) -> Result<()> {
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let active = match self.snapshot_index_header(&snapshot)? {
             IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot),
             IndexHeaderRead::Legacy(_) => Some(IndexSlot::Primary),
@@ -5581,7 +5602,7 @@ impl GraphStore {
                     .qv_gate
                     .acquire_timeout(self.qv_commit_wait)
                     .ok_or(StoreError::QueryIndexBusy)?;
-                let current = self.query_build(&self.db.snapshot())?.ok_or(
+                let current = self.query_build(&self.snapshot())?.ok_or(
                     StoreError::QueryIndexUnavailable("query-index build record missing"),
                 )?;
                 if current.format != build.format
@@ -5602,7 +5623,7 @@ impl GraphStore {
             }
             self.clear_query_deltas(stop)?;
         }
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let cleanup = snapshot
             .get(&self.qv2_meta, QV_CLEANUP_KEY)?
             .map(|value| postcard::from_bytes::<QueryCleanupRecord>(value.as_ref()))
@@ -5619,7 +5640,7 @@ impl GraphStore {
             }
             let slot = IndexSlot::decode(cleanup.slot)
                 .ok_or(StoreError::IndexVerificationFailed("cleanup-slot-invalid"))?;
-            let current = match self.snapshot_index_header(&self.db.snapshot())? {
+            let current = match self.snapshot_index_header(&self.snapshot())? {
                 IndexHeaderRead::Valid(header) => IndexSlot::decode(header.active_slot),
                 IndexHeaderRead::Legacy(_) => Some(IndexSlot::Primary),
                 IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
@@ -5665,7 +5686,7 @@ impl GraphStore {
         candidate: &mut IndexHeader,
         target: u64,
     ) -> Result<()> {
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let current = self
             .query_build(&snapshot)?
             .ok_or(StoreError::QueryIndexUnavailable(
@@ -5735,7 +5756,7 @@ impl GraphStore {
             .unwrap_or_else(PoisonError::into_inner);
         self.recover_query_build(Some(stop))?;
         self.catch_up_index()?;
-        if self.index_admission(&self.db.snapshot())?.trusted {
+        if self.index_admission(&self.snapshot())?.trusted {
             return Ok(());
         }
         match self.rebuild_query_inner(stop) {
@@ -5765,7 +5786,7 @@ impl GraphStore {
                 .qv_gate
                 .acquire_timeout(self.qv_commit_wait)
                 .ok_or(StoreError::QueryIndexBusy)?;
-            let snapshot = self.db.snapshot();
+            let snapshot = self.snapshot();
             if self.query_build(&snapshot)?.is_some() {
                 return Err(StoreError::QueryIndexUnavailable(
                     "query-index capture is not ready",
@@ -5812,7 +5833,7 @@ impl GraphStore {
                 .ok_or(StoreError::QueryIndexBusy)?;
             // The active index covers this state, and every later queue row becomes a delta.
             let source_snapshot = self.settle_index_queue()?;
-            let capture = self.db.snapshot();
+            let capture = self.snapshot();
             let current = self
                 .query_build(&capture)?
                 .ok_or(StoreError::QueryIndexUnavailable(
@@ -5861,7 +5882,7 @@ impl GraphStore {
                     build: &mut build,
                     stop,
                 })?;
-                let union_duplicate_free = self.index_union_unique(&self.db.snapshot(), spaces)?;
+                let union_duplicate_free = self.index_union_unique(&self.snapshot(), spaces)?;
                 let query_id_generation = self.next_generation(previous.query_id_generation);
                 let mut candidate = IndexHeader {
                     active_slot: inactive.encode(),
@@ -5883,7 +5904,7 @@ impl GraphStore {
                 );
                 self.commit_fjall_batch(batch)?;
 
-                let latest = self.query_build(&self.db.snapshot())?.ok_or(
+                let latest = self.query_build(&self.snapshot())?.ok_or(
                     StoreError::QueryIndexUnavailable("query-index build record missing"),
                 )?;
                 build = latest;
@@ -5895,7 +5916,7 @@ impl GraphStore {
                     .acquire_timeout(self.qv_commit_wait)
                     .ok_or(StoreError::QueryIndexBusy)?;
                 let covered_source = self.settle_index_queue()?;
-                build = self.query_build(&self.db.snapshot())?.ok_or(
+                build = self.query_build(&self.snapshot())?.ok_or(
                     StoreError::QueryIndexUnavailable("query-index build record missing"),
                 )?;
                 let verify_target = build.next_delta.saturating_sub(1);
@@ -5905,7 +5926,7 @@ impl GraphStore {
                 let mut state = self.buffered_batch();
                 state.insert(&self.qv2_meta, QV_BUILD_KEY, postcard::to_allocvec(&build)?);
                 self.commit_fjall_batch(state)?;
-                let covered = self.db.snapshot();
+                let covered = self.snapshot();
                 let covered = StoreReadSnapshot::covered(covered_source, covered);
                 owner.finish();
                 let report = self.verify_index_snapshot(
@@ -5926,12 +5947,12 @@ impl GraphStore {
                     .qv_gate
                     .acquire_timeout(self.qv_commit_wait)
                     .ok_or(StoreError::QueryIndexBusy)?;
-                build = self.query_build(&self.db.snapshot())?.ok_or(
+                build = self.query_build(&self.snapshot())?.ok_or(
                     StoreError::QueryIndexUnavailable("query-index build record missing"),
                 )?;
                 let final_target = build.next_delta.saturating_sub(1);
                 self.replay_owned_deltas(&mut build, &mut candidate, final_target, stop)?;
-                let final_snapshot = self.db.snapshot();
+                let final_snapshot = self.snapshot();
                 let active_matches = if build.trusted_active {
                     match self.snapshot_index_header(&final_snapshot)? {
                         IndexHeaderRead::Valid(current) => {
@@ -6652,7 +6673,7 @@ impl GraphStore {
         if transitions.is_empty() {
             return Ok(());
         }
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let build_active = self.query_build(&snapshot)?.is_some();
         match self.snapshot_index_header(&snapshot)? {
             IndexHeaderRead::Absent | IndexHeaderRead::Legacy(_) => {}
@@ -6706,7 +6727,7 @@ impl GraphStore {
             .qv_gate
             .acquire_timeout(self.qv_commit_wait)
             .ok_or(StoreError::QueryIndexBusy)?;
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let mut build = self
             .query_build(&snapshot)?
             .ok_or(StoreError::QueryIndexUnavailable(
@@ -6811,7 +6832,7 @@ impl GraphStore {
 
     #[cfg(test)]
     pub(crate) fn fail_test_indexes(&self) {
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let previous = match self.snapshot_index_header(&snapshot).unwrap() {
             IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
             IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
@@ -6823,7 +6844,7 @@ impl GraphStore {
 
     #[cfg(test)]
     pub(crate) fn set_test_index(&self, state: QueryIndexState) {
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let IndexHeaderRead::Valid(mut header) = self.snapshot_index_header(&snapshot).unwrap()
         else {
             panic!("query-index header must be present before degrading it");
@@ -7095,7 +7116,7 @@ impl GraphStore {
     /// Repairs missing or stale persisted diagnostics before the store opens.
     fn repair_diagnostics(&self) -> Result<()> {
         for graph_id in self.graph_term_ids()? {
-            let clock = self.snapshot_vector_clock(&self.db.snapshot(), graph_id)?;
+            let clock = self.snapshot_vector_clock(&self.snapshot(), graph_id)?;
             let stored = self.read_stored_diagnostics(graph_id)?;
             if stored
                 .as_ref()
@@ -7119,7 +7140,7 @@ impl GraphStore {
             return Ok(());
         }
         let mut aliases = HashMap::new();
-        for guard in self.db.snapshot().iter(&self.terms) {
+        for guard in self.snapshot().iter(&self.terms) {
             let (key, value) = guard.into_inner()?;
             if value.first() != Some(&b'"') {
                 continue;
@@ -7143,7 +7164,7 @@ impl GraphStore {
         let mut batch = self.new_batch();
         let mut subjects: HashMap<TermId, HashSet<TermId>> = HashMap::new();
         let mut staged = 0;
-        for guard in self.db.snapshot().iter(&self.quads) {
+        for guard in self.snapshot().iter(&self.quads) {
             let (key, value) = guard.into_inner()?;
             if key.len() != 64 || dots_empty(value.as_ref()) {
                 continue;
@@ -7848,7 +7869,10 @@ impl GraphStore {
             prefix,
             persist_mode,
         } = shared;
-        let open = |name: &str, options| db.keyspace(&format!("{prefix}{name}"), options);
+        let open = |name: &str, options| {
+            db.keyspace(&format!("{prefix}{name}"), options)
+                .map(Keyspace::new)
+        };
         let point_read_heavy = KeyspaceOptions::default()
             .access(AccessPattern::PresentKeys)
             .buffer_bytes(READ_MEMTABLE_BYTES);
@@ -7862,15 +7886,19 @@ impl GraphStore {
             .buffer_bytes(WRITE_MEMTABLE_BYTES);
         let small_rows = write_heavy.small_rows(true);
 
-        let store = Self {
+        let terms = open("terms", point_read_heavy)?;
+        let quads = open("quads", small_rows)?;
+        let graphs = open("graphs", point_read_heavy)?;
+        let log = open("log", write_heavy)?;
+        let receipts = open("mutation_receipts_v1", point_read_heavy)?;
+        let receipt_order = open("mutation_receipt_order_v1", point_read_heavy)?;
+        let repair_audits = open("repair_audits_v1", point_read_heavy)?;
+        let repair_backups = open("repair_backups_v1", write_heavy)?;
+        let core = StoreCore {
             _claim: claim,
             _memory_lease: lease,
             #[cfg(feature = "shacl-core")]
             shacl_cache_bytes: budget.shacl,
-            terms: open("terms", point_read_heavy)?,
-            quads: open("quads", small_rows)?,
-            graphs: open("graphs", point_read_heavy)?,
-            log: open("log", write_heavy)?,
             qv2_gspo: open("qv2_gspo", small_rows)?,
             qv2_gpos: open("qv2_gpos", small_rows)?,
             qv2_spog: open("qv2_spog", small_rows)?,
@@ -7891,10 +7919,6 @@ impl GraphStore {
             qv3_meta: open("qv3_meta", point_read_heavy)?,
             search_queue: open("search_queue_v1", write_heavy)?,
             search_meta: open("search_meta_v1", point_read_heavy)?,
-            receipts: open("mutation_receipts_v1", point_read_heavy)?,
-            receipt_order: open("mutation_receipt_order_v1", point_read_heavy)?,
-            repair_audits: open("repair_audits_v1", point_read_heavy)?,
-            repair_backups: open("repair_backups_v1", write_heavy)?,
             db,
             persist_mode,
             term_locks: (0..TERM_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
@@ -7993,6 +8017,17 @@ impl GraphStore {
             index_verification_runs: AtomicU64::new(0),
             #[cfg(test)]
             persists: AtomicU64::new(0),
+        };
+        let store = Self {
+            core: Arc::new(core),
+            terms,
+            quads,
+            graphs,
+            log,
+            receipts,
+            receipt_order,
+            repair_audits,
+            repair_backups,
         };
 
         store.ensure_disk_format()?;
@@ -8488,7 +8523,7 @@ impl GraphStore {
             graph_diagnostics_key(id),
             graph_tombstone_key(id),
         ];
-        let rows = self.db.snapshot().get_many(&self.graphs, &keys)?;
+        let rows = self.snapshot().get_many(&self.graphs, &keys)?;
         let [meta, clock, diagnostics, tombstone] =
             <[Option<ByteView>; 4]>::try_from(rows).unwrap_or_default();
         let meta: Option<StoredGraphMeta> = decode_row(meta)?;
@@ -9718,7 +9753,7 @@ impl GraphStore {
                 quads: Vec::new(),
             });
         };
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let vector_clock = self.snapshot_vector_clock(&snapshot, graph_id)?;
 
         let mut quads = Vec::new();
@@ -9770,7 +9805,7 @@ impl GraphStore {
                 quads: Vec::new(),
             });
         };
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         let clock = self.snapshot_vector_clock(&snapshot, graph_id)?;
         let mut rows = 0u64;
         let mut bytes = 0u64;
@@ -9987,7 +10022,7 @@ impl GraphStore {
         let mut count = 0u64;
         let mut xor = [0u8; 32];
         let mut sum = [0u8; 32];
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         for guard in snapshot.prefix(&self.quads, graph_id.to_be_bytes()) {
             let (key, value) = guard.into_inner()?;
             if dots_empty(value.as_ref()) {
@@ -10162,7 +10197,7 @@ impl GraphStore {
 
     /// Reads one graph clock from a coherent database snapshot.
     pub(crate) fn vector_clock_id(&self, graph_id: TermId) -> Result<VectorClock> {
-        self.snapshot_vector_clock(&self.db.snapshot(), graph_id)
+        self.snapshot_vector_clock(&self.snapshot(), graph_id)
     }
 
     /// Stages only the graph clock while the caller holds the graph guard.
@@ -10358,7 +10393,7 @@ impl GraphStore {
         };
         let range = resume_range(&[SEARCH_ORDER_PREFIX], after.as_ref().map(|key| &key[..]));
         // A concurrent delete removes a queue row and its graph rows together.
-        let snapshot = self.db.snapshot();
+        let snapshot = self.snapshot();
         for guard in snapshot.range(&self.search_queue, range) {
             let (key, identity) = guard.into_inner()?;
             let cursor = decode_search_order(key.as_ref())?;
@@ -13552,7 +13587,7 @@ mod tests {
         let old = store.read_snapshot();
 
         store.rebuild_query_indexes().unwrap();
-        let first = match store.snapshot_index_header(&store.db.snapshot()).unwrap() {
+        let first = match store.snapshot_index_header(&store.snapshot()).unwrap() {
             IndexHeaderRead::Valid(header) => header,
             _ => panic!("rebuilt header is valid"),
         };
@@ -13561,7 +13596,7 @@ mod tests {
         assert_eq!(old.qv_total_count(&store).unwrap(), Some(1));
 
         store.rebuild_query_indexes().unwrap();
-        let second = match store.snapshot_index_header(&store.db.snapshot()).unwrap() {
+        let second = match store.snapshot_index_header(&store.snapshot()).unwrap() {
             IndexHeaderRead::Valid(header) => header,
             _ => panic!("rebuilt header is valid"),
         };
@@ -13584,12 +13619,7 @@ mod tests {
         store.rebuild_query_indexes().unwrap();
 
         assert_index_ready(&store, 1);
-        assert!(
-            store
-                .snapshot_admission(&store.db.snapshot())
-                .unwrap()
-                .trusted
-        );
+        assert!(store.snapshot_admission(&store.snapshot()).unwrap().trusted);
     }
 
     #[test]
@@ -13623,7 +13653,7 @@ mod tests {
             store.create_graph(&graph).unwrap();
             let quad = encode_quad(&store, &graph, ("urn:s", "urn:p", "urn:o"));
             commit_add(&store, &graph, quad);
-            let header = match store.snapshot_index_header(&store.db.snapshot()).unwrap() {
+            let header = match store.snapshot_index_header(&store.snapshot()).unwrap() {
                 IndexHeaderRead::Valid(header) => header,
                 _ => panic!("header is valid"),
             };
@@ -13631,7 +13661,7 @@ mod tests {
             let build = QueryBuildRecord {
                 format: QV_SCHEMA_VERSION,
                 slot: IndexSlot::decode(active_slot).unwrap().other().encode(),
-                source_sequence: store.db.snapshot().sequence(),
+                source_sequence: store.snapshot().sequence(),
                 source_epoch: header.source_epoch,
                 control_digest: [0; 32],
                 trusted_active: false,
@@ -13655,12 +13685,12 @@ mod tests {
         let reopened = GraphStore::open(directory.path()).unwrap();
         assert!(
             reopened
-                .query_build(&reopened.db.snapshot())
+                .query_build(&reopened.snapshot())
                 .unwrap()
                 .is_none()
         );
         let header = match reopened
-            .snapshot_index_header(&reopened.db.snapshot())
+            .snapshot_index_header(&reopened.snapshot())
             .unwrap()
         {
             IndexHeaderRead::Valid(header) => header,
@@ -13669,7 +13699,7 @@ mod tests {
         assert_eq!(header.active_slot, active_slot);
         assert!(
             reopened
-                .snapshot_admission(&reopened.db.snapshot())
+                .snapshot_admission(&reopened.snapshot())
                 .unwrap()
                 .trusted
         );
@@ -13684,16 +13714,11 @@ mod tests {
         let quad = encode_quad(&store, &graph, ("urn:s", "urn:p", "urn:o"));
         commit_add(&store, &graph, quad);
         leave_debt(&store);
-        assert!(
-            !store
-                .snapshot_admission(&store.db.snapshot())
-                .unwrap()
-                .trusted
-        );
+        assert!(!store.snapshot_admission(&store.snapshot()).unwrap().trusted);
 
         store.repair_query_indexes().unwrap();
 
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         assert!(!store.queue_waits(&store.read_snapshot()).unwrap());
         assert!(store.snapshot_admission(&snapshot).unwrap().trusted);
         assert!(store.index_contains(quad));
@@ -13705,7 +13730,7 @@ mod tests {
         let (_dir, store) = setup_store();
         let graph = GraphId::new("urn:test:qv-delta-cap");
         store.create_graph(&graph).unwrap();
-        let header = match store.snapshot_index_header(&store.db.snapshot()).unwrap() {
+        let header = match store.snapshot_index_header(&store.snapshot()).unwrap() {
             IndexHeaderRead::Valid(header) => header,
             _ => panic!("header is valid"),
         };
@@ -13715,7 +13740,7 @@ mod tests {
                 .unwrap()
                 .other()
                 .encode(),
-            source_sequence: store.db.snapshot().sequence(),
+            source_sequence: store.snapshot().sequence(),
             source_epoch: header.source_epoch,
             control_digest: [0; 32],
             trusted_active: false,
@@ -13751,19 +13776,14 @@ mod tests {
             .unwrap();
         store.commit(batch).unwrap();
         assert!(store.contains_quad(quad).unwrap());
-        assert!(store.query_build(&store.db.snapshot()).unwrap().is_none());
+        assert!(store.query_build(&store.snapshot()).unwrap().is_none());
         assert!(store.qv2_meta.contains_key(QV_CLEANUP_KEY).unwrap());
 
         store.repair_query_indexes().unwrap();
         assert!(!store.qv2_meta.contains_key(QV_CLEANUP_KEY).unwrap());
         store.rebuild_query_indexes().unwrap();
-        assert!(store.query_build(&store.db.snapshot()).unwrap().is_none());
-        assert!(
-            store
-                .snapshot_admission(&store.db.snapshot())
-                .unwrap()
-                .trusted
-        );
+        assert!(store.query_build(&store.snapshot()).unwrap().is_none());
+        assert!(store.snapshot_admission(&store.snapshot()).unwrap().trusted);
         assert!(store.index_contains(quad));
     }
 
@@ -13940,7 +13960,8 @@ mod tests {
     #[test]
     fn repair_failed_projection() {
         let (_dir, mut store) = setup_store();
-        store.qv_commit_wait = Duration::ZERO;
+        let core = Arc::get_mut(&mut store.core).expect("no other handle is open");
+        core.qv_commit_wait = Duration::ZERO;
         let store = Arc::new(store);
         let graph = GraphId::new("urn:test:projection-repair");
         store.create_graph(&graph).unwrap();
@@ -14416,7 +14437,7 @@ mod tests {
     }
 
     fn test_index_header(store: &GraphStore) -> IndexHeader {
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         match store.snapshot_index_header(&snapshot).unwrap() {
             IndexHeaderRead::Valid(header) => header,
             IndexHeaderRead::Absent | IndexHeaderRead::Legacy(_) | IndexHeaderRead::Malformed => {
@@ -14727,10 +14748,13 @@ mod tests {
             keyspace.flush().unwrap();
         }
 
-        let v2_bytes = v2.iter().map(Keyspace::disk_bytes).sum::<u64>()
+        let v2_bytes = v2.iter().map(|space| space.disk_bytes()).sum::<u64>()
             + term_to_query.disk_bytes()
             + query_to_term.disk_bytes();
-        let u128_bytes = u128_layout.iter().map(Keyspace::disk_bytes).sum::<u64>();
+        let u128_bytes = u128_layout
+            .iter()
+            .map(|space| space.disk_bytes())
+            .sum::<u64>();
         eprintln!("query_index_rows={ROWS} qv2_bytes={v2_bytes} u128_bytes={u128_bytes}");
         assert!(
             v2_bytes * 100 <= u128_bytes * 70,
@@ -15440,7 +15464,7 @@ mod tests {
         ] {
             assert_eq!(test_index_counter(&store, key), None);
         }
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         for keyspace in [
             &store.qv2_gspo,
             &store.qv2_gpos,
@@ -15460,7 +15484,7 @@ mod tests {
         store.create_graph(&graph).unwrap();
         let quad = encode_quad(&store, &graph, ("urn:test:s", "urn:test:p", "urn:test:o"));
         commit_add(&store, &graph, quad);
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         let query_quad = test_query_quad(&store, quad);
         for (keyspace, key) in [
             (&store.qv2_gspo, gspo_key(query_quad)),
@@ -15623,7 +15647,7 @@ mod tests {
                 store.query_index_status().unwrap().state,
                 QueryIndexState::Missing
             );
-            let before_rebuild_sequence = store.db.snapshot().sequence();
+            let before_rebuild_sequence = store.snapshot().sequence();
             store.rebuild_query_indexes().unwrap();
             let first = test_index_header(&store);
             assert!(matches!(first.state, StoredIndexState::Ready));
@@ -15804,7 +15828,7 @@ mod tests {
             2,
             "the canonical source commit must survive a derived-index anomaly"
         );
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         assert_eq!(snapshot.iter(&store.qv2_gpos).count(), 1);
     }
 
@@ -15816,7 +15840,7 @@ mod tests {
         let first = encode_quad(&store, &graph, ("urn:test:s1", "urn:test:p", "urn:test:o"));
         commit_add(&store, &graph, first);
         let mut header = test_index_header(&store);
-        let ahead = store.db.snapshot().sequence().checked_add(100).unwrap();
+        let ahead = store.snapshot().sequence().checked_add(100).unwrap();
         header.source_epoch = ahead;
         header.index_epoch = ahead;
         stage_test_header(&store, &header);
@@ -15836,7 +15860,7 @@ mod tests {
             2,
             "the canonical source write must survive an ahead metadata hint"
         );
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         assert_eq!(snapshot.iter(&store.qv2_gpos).count(), 1);
     }
 
@@ -15924,7 +15948,7 @@ mod tests {
             2,
             "the canonical source write must survive an orphan counter"
         );
-        let snapshot = store.db.snapshot();
+        let snapshot = store.snapshot();
         assert_eq!(snapshot.iter(&store.qv2_gpos).count(), 1);
     }
 
@@ -16077,7 +16101,7 @@ mod tests {
             let quad = encode_quad(&store, &graph, ("urn:test:s", "urn:test:p", "urn:test:o"));
             commit_add(&store, &graph, quad);
             store.manual_compact().unwrap();
-            let snapshot = store.db.snapshot();
+            let snapshot = store.snapshot();
             let query_quad = test_query_quad(&store, quad);
             for (keyspace, key) in [
                 (&store.qv2_gspo, gspo_key(query_quad)),

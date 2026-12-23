@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use commonstorage::{ByteView, Readable, Snapshot};
+use commonstorage::ByteView;
 
 use super::{
     EncodedQuad, FtsQueueKey, GraphStore, IndexHeaderRead, NetQuadTransition, PendingFts,
-    QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, StoreError, StoreReadSnapshot,
-    TermId, WriteBatch, coalesced_transitions,
+    QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, Snapshot, StoreError,
+    StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions,
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
@@ -396,7 +396,7 @@ impl GraphStore {
     fn commit_index_pass(&self, pass: IndexPass) -> Result<()> {
         let mut batch = self.buffered_batch();
         if pass.unreadable {
-            let previous = match self.snapshot_index_header(&self.db.snapshot())? {
+            let previous = match self.snapshot_index_header(&self.snapshot())? {
                 IndexHeaderRead::Valid(header) | IndexHeaderRead::Legacy(header) => Some(header),
                 IndexHeaderRead::Absent | IndexHeaderRead::Malformed => None,
             };
@@ -1015,7 +1015,7 @@ mod tests {
         };
         add(1);
         let source = store.settle_index_queue().unwrap();
-        let index = store.db.snapshot();
+        let index = store.snapshot();
         add(2);
         let view = StoreReadSnapshot::covered(source, index);
         assert!(view.query_index_admission(&store).unwrap().trusted);
