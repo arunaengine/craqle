@@ -2893,11 +2893,48 @@ impl ReplicationEngine {
         Ok(!duplicate)
     }
 
-        if let Some(pending) = &pending {
-            self.settle_diagnostics(graph, pending)?;
-            self.complete_diagnostics(plan.id)?;
+    /// Stages the receipt of an event that the graph already holds.
+    fn stage_duplicate(
+        &self,
+        batch: &mut WriteBatch,
+        apply: &ApplyBatch<'_>,
+    ) -> Result<(), MergeError> {
+        let ApplyBatch { incoming, plan, .. } = apply;
+        let policy = plan.settings.policy.as_ref();
+        self.store.stage_state(
+            batch,
+            (
+                &incoming.graph,
+                apply.state,
+                MetaChange {
+                    policy,
+                    hints: None,
+                },
+            ),
+        )?;
+        let receipt = crate::sync::MutationReceipt {
+            source: crate::sync::SourceOutcome::Duplicate,
+            repairs: settled_repairs(),
+            ..source_receipt(
+                apply,
+                &apply.state.clock,
+                crate::sync::PersistenceOutcome::Pending,
+            )?
+        };
+        match self.store.mutation_receipt(&plan.id)? {
+            None => self.store.stage_receipt(batch, &receipt).map(drop)?,
+            // Another path already applied this prepared record, so it is finished.
+            Some(existing)
+                if existing.source == crate::sync::SourceOutcome::Prepared
+                    && existing.event_id.is_some()
+                    && existing.event_id == receipt.event_id =>
+            {
+                self.store.stage_receipt_update(batch, &receipt)?;
+            }
+            // Any other receipt stored for this id is kept, even one of a reused id.
+            Some(_) => {}
         }
-        Ok(MergeResult { applied: true })
+        Ok(())
     }
 
     fn complete_diagnostics(&self, id: crate::sync::MutationId) -> crate::store::Result<()> {
@@ -2980,6 +3017,7 @@ impl ReplicationEngine {
                 self.apply_irokle_plan(
                     &mutation.batch,
                     ApplyPlan {
+                        settings: &CommitSettings::default(),
                         hints: mutation.render_hints.as_ref(),
                         diagnostics: DiagnosticsMode::Immediate,
                         id: mutation.mutation_id,
@@ -3364,111 +3402,121 @@ impl ReplicationEngine {
         Ok(true)
     }
 
+    /// Stages a change with its clock, metadata, diagnostics, search work and receipt. Returns
+    /// `false` when the id already has the receipt of another change, which stays.
     #[tracing::instrument(level = "debug", skip_all, fields(graph = %apply.incoming.graph.as_str(), op_count = apply.incoming.ops.len()))]
-    fn apply_single_batch(&self, apply: ApplyBatch<'_>) -> Result<(), MergeError> {
+    fn stage_applied(
+        &self,
+        batch: &mut WriteBatch,
+        apply: ApplyBatch<'_>,
+    ) -> Result<bool, MergeError> {
         let ApplyBatch {
             incoming,
-            clock: vector_clock,
+            state,
             plan,
-        } = apply;
+            ruled,
+        } = &apply;
+        let (incoming, state, ruled) = (*incoming, *state, *ruled);
         let graph = &incoming.graph;
-        let _receipt_guard = self.store.receipt_guard(&plan.id);
-        let mut batch = self.store.new_batch();
+        let graph_id = state.id;
+        let meta = MetaChange {
+            policy: plan.settings.policy.as_ref(),
+            hints: plan.hints,
+        };
+        self.store.stage_state(batch, (graph, state, meta))?;
         let mut affected_subjects = HashSet::new();
         let mut term_cache = HashMap::new();
         let mut cx = BatchTermCtx {
-            batch: &mut batch,
+            batch,
             cache: &mut term_cache,
         };
-
-        self.store.seed_term_cache(
-            &mut cx,
-            incoming.ops.iter().flat_map(|op| match op {
-                QuadOp::Add {
-                    subject,
-                    predicate,
-                    object,
-                    ..
-                }
-                | QuadOp::Remove {
-                    subject,
-                    predicate,
-                    object,
-                    ..
-                } => [subject, predicate, object],
-            }),
-        )?;
-
-        let graph_id = self
-            .store
-            .resolve_term(&EncodedTerm::from_named_node(&graph.0))?;
-
         for op in &incoming.ops {
-            match op {
-                QuadOp::Add {
+            let (QuadOp::Add {
+                subject,
+                predicate,
+                object,
+                ..
+            }
+            | QuadOp::Remove {
+                subject,
+                predicate,
+                object,
+                ..
+            }) = op;
+            // Aliases keep their signed spelling in the dictionary next to the canonical term.
+            self.store
+                .seed_term_cache(&mut cx, [subject, predicate, object])?;
+            let quad = self.resolve_quad(
+                &mut cx,
+                QuadTerms {
+                    graph_id,
                     subject,
                     predicate,
                     object,
-                    dot,
-                } => {
-                    let quad = self.resolve_quad(
-                        &mut cx,
-                        QuadTerms {
-                            graph_id,
-                            subject,
-                            predicate,
-                            object,
-                        },
-                    )?;
+                },
+            )?;
+            match op {
+                QuadOp::Add { dot, .. } => {
                     self.store
                         .insert_quad(cx.batch, QuadAdd { quad, dot: *dot })?;
-                    affected_subjects.insert(quad.subject);
                 }
-                QuadOp::Remove {
-                    subject,
-                    predicate,
-                    object,
-                    witnessed,
-                } => {
-                    let quad = self.resolve_quad(
-                        &mut cx,
-                        QuadTerms {
-                            graph_id,
-                            subject,
-                            predicate,
-                            object,
-                        },
-                    )?;
+                QuadOp::Remove { witnessed, .. } => {
                     self.store
                         .remove_quad(cx.batch, QuadRemove { quad, witnessed })?;
-                    affected_subjects.insert(quad.subject);
                 }
             }
+            affected_subjects.insert(quad.subject);
         }
 
-        vector_clock.advance(incoming.actor, incoming.counter);
+        let mut clock = state.clock.clone();
+        clock.advance(incoming.actor, incoming.counter);
         self.store.set_vector_clock(
-            &mut batch,
+            batch,
             ClockUpdate {
                 graph_id,
-                clock: vector_clock,
+                clock: &clock,
             },
         )?;
         self.store.enqueue_fts_subjects(
-            &mut batch,
+            batch,
             FtsEnqueue {
                 graph_id,
                 subjects: &affected_subjects,
             },
         )?;
-        if let Some(render_hints) = plan.hints {
+        if plan.diagnostics == DiagnosticsMode::Immediate {
+            let reachability =
+                crate::rules::summarize_ops(graph, &incoming.ops).touches_reachability();
             self.store
-                .stage_graph_context(&mut batch, graph_id, render_hints)?;
+                .stage_diagnostics(batch, (state, &clock, reachability))?;
         }
         #[cfg(feature = "shacl-core")]
-        self.store
-            .stage_pending_bindings(&mut batch, graph, clock_digest(vector_clock)?)?;
-        let receipt = source_receipt(graph, plan, vector_clock)?;
+        if ruled {
+            self.store
+                .stage_pending_bindings(batch, graph, clock_digest(&clock)?)?;
+        }
+        // Work that follows a change of a ruled graph is synced together with it later.
+        let persistence = if plan.settings.persist && !ruled {
+            self.store.persistence_outcome()
+        } else {
+            crate::sync::PersistenceOutcome::Pending
+        };
+        self.stage_source_receipt(batch, (&apply, &clock, persistence))
+    }
+
+    /// Stages the receipt of an applied change, or keeps the one its id already has.
+    fn stage_source_receipt(
+        &self,
+        batch: &mut WriteBatch,
+        source: (
+            &ApplyBatch<'_>,
+            &VectorClock,
+            crate::sync::PersistenceOutcome,
+        ),
+    ) -> Result<bool, MergeError> {
+        let (apply, clock, persistence) = source;
+        let plan = &apply.plan;
+        let receipt = source_receipt(apply, clock, persistence)?;
         let existing = self.store.mutation_receipt(&plan.id)?;
         if let Some(existing) = existing.as_ref().filter(|existing| {
             existing.graph != receipt.graph
@@ -3482,45 +3530,23 @@ impl ReplicationEngine {
                 receipt_event = ?existing.event_id,
                 "kept the first receipt of a reused mutation id",
             );
-            self.store.commit(batch)?;
-            return Ok(());
+            return Ok(false);
         }
         if existing.is_some() {
-            self.store.stage_receipt_update(&mut batch, &receipt)?;
-        } else if self.store.stage_receipt(&mut batch, &receipt)?.is_some() {
-            return Err(MergeError::Store(
-                crate::store::StoreError::InvalidEncoding {
-                    context: "mutation receipt",
-                    message: "receipt exists without applied source clock".to_owned(),
-                },
-            ));
+            self.store.stage_receipt_update(batch, &receipt)?;
+        } else {
+            self.store.stage_receipt(batch, &receipt)?;
         }
         self.store.stage_batch_receipt(
-            &mut batch,
+            batch,
             &BatchReceiptLink {
-                graph: graph_id,
-                actor: incoming.actor,
-                counter: incoming.counter,
+                graph: apply.state.id,
+                actor: apply.incoming.actor,
+                counter: apply.incoming.counter,
                 id: plan.id,
             },
         )?;
-        self.store.commit(batch)?;
-        Ok(())
-    }
-
-    /// Settle diagnostics under the graph commit guard, restamping only when reachability is unchanged.
-    fn settle_diagnostics(
-        &self,
-        graph: &GraphId,
-        pending: &PendingDiagnostics,
-    ) -> crate::store::Result<()> {
-        // Only data-entity type and `hasPart` shapes can change the orphan set.
-        if !pending.summary.touches_reachability() {
-            return self.publish_graph_diagnostics(graph, &pending.previous);
-        }
-
-        // Case 2. `pending.previous` is not the post-write set, so recompute.
-        self.recompute_graph_diagnostics(graph)
+        Ok(true)
     }
 
     /// Recompute and publish the post-write orphan set.
@@ -3604,14 +3630,6 @@ struct QuadTerms<'a> {
     subject: &'a EncodedTerm,
     predicate: &'a EncodedTerm,
     object: &'a EncodedTerm,
-}
-
-/// Diagnostics inputs captured before a write, under the commit guard.
-struct PendingDiagnostics {
-    /// The record as it stood before the commit.
-    previous: GraphDiagnostics,
-    /// What the write touches, in the terms the orphan set depends on.
-    summary: DeltaSummary,
 }
 
 /// The orphan set before and after a recompute.
