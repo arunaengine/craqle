@@ -1401,8 +1401,6 @@ pub struct GraphStore {
     receipt_writes: AtomicU64,
     #[cfg(test)]
     receipt_persists: AtomicU64,
-    /// Commits share this guard; rebuilds exclude them before owning the qv gate.
-    projection_lock: RwLock<()>,
     qv_maintenance: Mutex<()>,
     /// Held by whoever writes query-index rows. Commits only queue what they owe.
     qv_gate: QvCommitGate,
@@ -5384,10 +5382,6 @@ impl GraphStore {
             }
             self.clear_query_slot(slot, stop)?;
             {
-                let _projection = self
-                    .projection_lock
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner);
                 let owner = self
                     .qv_gate
                     .acquire_timeout(self.qv_commit_wait)
@@ -5545,18 +5539,8 @@ impl GraphStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.recover_query_build(Some(stop))?;
-        {
-            // Commits hold this lock until their debt is settled, so debt seen here is stranded.
-            let _projection = self
-                .projection_lock
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
-            self.fail_unrepaired_debt(&self.db.snapshot())?;
-        }
-        if self
-            .snapshot_admission(self.read_snapshot().snapshot_ref())?
-            .trusted
-        {
+        self.catch_up_index()?;
+        if self.index_admission(&self.db.snapshot())?.trusted {
             return Ok(());
         }
         match self.rebuild_query_inner(stop) {
@@ -5582,23 +5566,12 @@ impl GraphStore {
             return Err(StoreError::Cancelled);
         }
         let (active, inactive) = {
-            let _projection = match self.projection_lock.try_write() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(TryLockError::WouldBlock) => {
-                    return Err(StoreError::QueryIndexUnavailable(
-                        "query-index rebuild overlaps a graph commit",
-                    ));
-                }
-            };
             let owner = self
                 .qv_gate
-                .try_acquire()
-                .ok_or(StoreError::QueryIndexUnavailable(
-                    "query-index rebuild overlaps a graph commit",
-                ))?;
+                .acquire_timeout(self.qv_commit_wait)
+                .ok_or(StoreError::QueryIndexBusy)?;
             let snapshot = self.db.snapshot();
-            if self.projection_debt_present(&snapshot)? || self.query_build(&snapshot)?.is_some() {
+            if self.query_build(&snapshot)?.is_some() {
                 return Err(StoreError::QueryIndexUnavailable(
                     "query-index capture is not ready",
                 ));
@@ -5638,30 +5611,19 @@ impl GraphStore {
         self.clear_query_slot(inactive, Some(stop))?;
 
         let (previous, source_snapshot, mut build) = {
-            let _projection = match self.projection_lock.try_write() {
-                Ok(guard) => guard,
-                Err(TryLockError::Poisoned(error)) => error.into_inner(),
-                Err(TryLockError::WouldBlock) => {
-                    return Err(StoreError::QueryIndexUnavailable(
-                        "query-index rebuild overlaps a graph commit",
-                    ));
-                }
-            };
             let owner = self
                 .qv_gate
-                .try_acquire()
-                .ok_or(StoreError::QueryIndexUnavailable(
-                    "query-index rebuild overlaps a graph commit",
-                ))?;
+                .acquire_timeout(self.qv_commit_wait)
+                .ok_or(StoreError::QueryIndexBusy)?;
+            // The active index covers this state, and every later queue row becomes a delta.
+            let source_snapshot = self.settle_index_queue()?;
             let capture = self.db.snapshot();
             let current = self
                 .query_build(&capture)?
                 .ok_or(StoreError::QueryIndexUnavailable(
                     "query-index build record missing",
                 ))?;
-            if current.slot != inactive.encode()
-                || !matches!(current.phase, QueryBuildPhase::Clear)
-                || self.projection_debt_present(&capture)?
+            if current.slot != inactive.encode() || !matches!(current.phase, QueryBuildPhase::Clear)
             {
                 return Err(StoreError::QueryIndexUnavailable(
                     "query-index capture changed",
@@ -5680,14 +5642,8 @@ impl GraphStore {
             let mut build = current;
             build.control_digest = self.query_header_digest(&capture)?;
             build.trusted_active = matches!(header_read, IndexHeaderRead::Valid(_))
-                && self
-                    .snapshot_admission(self.read_snapshot().snapshot_ref())?
-                    .trusted;
+                && self.index_admission(&capture)?.trusted;
             build.phase = QueryBuildPhase::Scan;
-            let mut batch = self.buffered_batch();
-            batch.insert(&self.qv2_meta, QV_BUILD_KEY, postcard::to_allocvec(&build)?);
-            self.commit_fjall_batch(batch)?;
-            let source_snapshot = self.db.snapshot();
             build.source_sequence = source_snapshot.sequence();
             build.source_epoch = if build.trusted_active {
                 previous.source_epoch
@@ -5743,6 +5699,7 @@ impl GraphStore {
                     .qv_gate
                     .acquire_timeout(self.qv_commit_wait)
                     .ok_or(StoreError::QueryIndexBusy)?;
+                let covered_source = self.settle_index_queue()?;
                 build = self.query_build(&self.db.snapshot())?.ok_or(
                     StoreError::QueryIndexUnavailable("query-index build record missing"),
                 )?;
@@ -5753,10 +5710,11 @@ impl GraphStore {
                 let mut state = self.buffered_batch();
                 state.insert(&self.qv2_meta, QV_BUILD_KEY, postcard::to_allocvec(&build)?);
                 self.commit_fjall_batch(state)?;
-                let verification_snapshot = self.db.snapshot();
+                let covered = self.db.snapshot();
+                let covered = StoreReadSnapshot::covered(covered_source, covered);
                 owner.finish();
                 let report = self.verify_index_snapshot(
-                    &verification_snapshot,
+                    &covered,
                     true,
                     IndexVerifyState::BuildingCandidate,
                     Some(inactive),
@@ -5830,15 +5788,6 @@ impl GraphStore {
         result
     }
 
-    /// Commit a batch and publish its bounded in-memory cache state.
-    fn apply_commit(&self, commit: DurableCommit, publish: PendingPublish) -> Result<()> {
-        if publish.is_empty() {
-            return self.commit_durable(commit);
-        }
-
-        self.commit_with_index(commit, &publish)
-    }
-
     /// Stall inside the publish window. Test-only.
     #[cfg(test)]
     fn stall_after_commit(&self) {
@@ -5876,7 +5825,7 @@ impl GraphStore {
     }
 
     #[cfg(test)]
-    fn peak_commit_stalls(&self) -> usize {
+    pub(crate) fn peak_commit_stalls(&self) -> usize {
         self.peak_commit_stalls.load(Ordering::SeqCst)
     }
 
@@ -9778,7 +9727,8 @@ impl GraphStore {
             .is_some_and(|value| !dots_empty(value.as_ref())))
     }
 
-    /// Returns the highest committed FTS token under the queue lock.
+    /// Returns the highest committed FTS token under the queue lock. Changes that still wait
+    /// for the index worker get their tokens first.
     pub(crate) fn current_dirty_token(&self) -> u64 {
         if let Err(error) = self.catch_up_index() {
             tracing::warn!(%error, "recent commits reach the search queue later");
