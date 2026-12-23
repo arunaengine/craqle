@@ -441,6 +441,8 @@ pub(crate) struct RoCrateManager {
     engine: Arc<ReplicationEngine>,
     /// Signed into the event of each prepared commit.
     commit: Option<crate::CommitInfo>,
+    /// What a new or replaced document settles together with its content.
+    settings: crate::replication::CommitSettings,
 }
 
 impl RoCrateManager {
@@ -448,7 +450,12 @@ impl RoCrateManager {
         Self {
             engine,
             commit: None,
+            settings: crate::replication::CommitSettings::default(),
         }
+    }
+
+    pub(crate) fn with_settings(self, settings: crate::replication::CommitSettings) -> Self {
+        Self { settings, ..self }
     }
 
     pub(crate) fn with_commit(self, commit: Option<crate::CommitInfo>) -> Self {
@@ -539,15 +546,9 @@ impl RoCrateManager {
                 license_value,
                 version,
             );
-            return Ok(self.engine.apply_changes_hints(
-                &graph_id,
-                changes,
-                CrateRenderHints {
-                    context: None,
-                    license: None,
-                    license_digest: None,
-                },
-            )?);
+            return Ok(self
+                .engine
+                .apply_changes_hints(&graph_id, changes, self.plain_extras())?);
         }
 
         let changes = match license {
@@ -575,15 +576,9 @@ impl RoCrateManager {
                 diff_triples(&graph_id, &self.replacement_base(&cx, &target)?, &target)?
             }
         };
-        Ok(self.engine.apply_changes_hints(
-            &graph_id,
-            changes,
-            CrateRenderHints {
-                context: None,
-                license: None,
-                license_digest: None,
-            },
-        )?)
+        Ok(self
+            .engine
+            .apply_changes_hints(&graph_id, changes, self.plain_extras())?)
     }
 
     /// Validate and materialize the changes for creating a crate without applying them.
@@ -1239,13 +1234,26 @@ impl RoCrateManager {
                 data_version: expected_data_version,
                 shape_versions,
                 extras: crate::replication::EventExtras {
+                    settings: self.settings.clone(),
                     render_hints: Some(document.metadata.render_hints),
                     commit: self.commit.clone(),
                     request_digest: None,
                 },
             })?;
-        self.engine.rebuild_graph_diagnostics(&document.graph)?;
         Ok(batch)
+    }
+
+    /// A document without imported context or license.
+    fn plain_extras(&self) -> crate::replication::EventExtras {
+        crate::replication::EventExtras {
+            settings: self.settings.clone(),
+            render_hints: Some(CrateRenderHints {
+                context: None,
+                license: None,
+                license_digest: None,
+            }),
+            ..crate::replication::EventExtras::default()
+        }
     }
 
     fn base_is_current(

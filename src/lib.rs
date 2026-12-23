@@ -7,6 +7,9 @@
 
 #[path = "internal/cache.rs"]
 mod cache;
+#[cfg(test)]
+#[path = "commit_tests.rs"]
+mod commit_tests;
 #[path = "internal/core.rs"]
 mod core;
 #[path = "internal/count_exec.rs"]
@@ -1028,6 +1031,7 @@ impl SearchUpdateWorker {
         }
         #[cfg(feature = "search")]
         {
+            self.store.catch_up_index()?;
             let target = self.store.current_dirty_token();
             let failure = |reason| CraqleError::SearchWait { target, reason };
             if self.stopping.load(Ordering::Acquire) {
@@ -1481,6 +1485,15 @@ pub struct PolicyWrite<'a> {
     pub graph: &'a GraphId,
     pub policy: GraphPolicy,
     /// Only a publishing durability emits an Irokle event and creates the graph topic.
+    pub durability: CraqleRequestDurability,
+}
+
+/// A received change of one graph for [`CraqleNode::merge_batch_with`].
+#[derive(Clone, Debug)]
+pub struct BatchWrite<'a> {
+    pub batch: &'a Batch,
+    /// Replaces the policy of the graph in the same commit; `None` keeps it.
+    pub policy: Option<GraphPolicy>,
     pub durability: CraqleRequestDurability,
 }
 
@@ -3279,7 +3292,10 @@ impl CraqleNode {
         self.reconcile_pending(&graph);
         let _write = self.lock_graph(&graph);
         self.ensure_policy_action(&graph, &policy, build.auth, Action::Write)?;
-        let manager = self.manager_with(build.durability, build.actor);
+        let settings = self.commit_settings((&graph, &policy), build.durability)?;
+        let manager = self
+            .manager_with(build.durability, build.actor)
+            .with_settings(settings);
         let batch = if build.version == RoCrateVersion::default() {
             manager.create_crate(
                 graph.clone(),
@@ -3653,8 +3669,10 @@ impl CraqleNode {
         self.reconcile_pending(&graph);
         let _write = self.lock_graph(&graph);
         self.ensure_policy_action(&graph, &policy, auth, Action::Write)?;
+        let settings = self.commit_settings((&graph, &policy), durability)?;
         let batch = self
             .manager_for_durability(durability)
+            .with_settings(settings)
             .import_jsonld(graph.clone(), jsonld)?;
         self.persist_policy(PolicyWrite {
             graph: &graph,
@@ -3710,9 +3728,11 @@ impl CraqleNode {
         self.reconcile_pending(&write.graph);
         let _write = self.lock_graph(&write.graph);
         self.ensure_policy_action(&write.graph, &policy, auth, Action::Write)?;
+        let settings = self.commit_settings((&write.graph, &policy), write.durability)?;
         let batch = self
             .manager_with(write.durability, write.actor)
             .with_commit(write.commit)
+            .with_settings(settings)
             .import_jsonld_checked(write.graph.clone(), write.jsonld)?;
         self.persist_policy(PolicyWrite {
             graph: &write.graph,
@@ -4474,6 +4494,18 @@ impl CraqleNode {
         self.query_index_status_fast()
     }
 
+    /// Waits until the query index covers every commit that has ended and returns the database
+    /// sequence it covers. SPARQL queries wait for it themselves, reads of one graph never do.
+    pub fn wait_query_index(&self) -> Result<u64> {
+        Ok(self.store.catch_up_index()?)
+    }
+
+    /// Database sequence up to which the query index is complete now, without waiting. A query
+    /// that starts later reads at least this state, so it can stamp cached results.
+    pub fn query_index_position(&self) -> Result<u64> {
+        Ok(self.store.index_position()?)
+    }
+
     /// Diagnose persistent query indexes without changing source or index data.
     pub fn verify_query_indexes(
         &self,
@@ -4544,10 +4576,38 @@ impl CraqleNode {
     /// Merge an external batch with idempotent OR-Set semantics.
     /// Invalid terms and tombstoned graphs fail without Irokle publication.
     pub fn merge_batch(&self, batch: &Batch) -> Result<MergeResult> {
+        self.merge_batch_with(BatchWrite {
+            batch,
+            policy: None,
+            durability: CraqleRequestDurability::Durable,
+        })
+    }
+
+    /// [`Self::merge_batch`] with the policy of the graph in the same commit. Like the batch, the
+    /// policy is applied locally and not published.
+    pub fn merge_batch_with(&self, write: BatchWrite<'_>) -> Result<MergeResult> {
+        let BatchWrite {
+            batch,
+            policy,
+            durability,
+        } = write;
         let merged = {
             let _write_guard = self.store.graph_write_guard(&batch.graph);
-            self.replication.merge_batch(batch)?
+            let settings = match policy.map(GraphPolicy::normalized) {
+                Some(policy) => self.received_settings((&batch.graph, &policy), durability)?,
+                None => replication::CommitSettings {
+                    policy: None,
+                    persist: durability.persists_store(),
+                },
+            };
+            self.replication.merge_batch(batch, &settings)?
         };
+        if !durability.persists_store() {
+            if merged.applied {
+                self.schedule_graph_search(&batch.graph)?;
+            }
+            return Ok(merged);
+        }
         let status = self.replication.receipt_for_batch(batch)?;
         if merged.applied
             && let Err(error) = self.schedule_graph_search(&batch.graph)
@@ -4558,12 +4618,18 @@ impl CraqleNode {
             };
         }
         match status {
+            MutationStatus::Known(receipt) if merged.applied && self.is_persisted(&receipt) => {}
             MutationStatus::Known(receipt) => {
                 self.persist_receipt(*receipt)?;
             }
             MutationStatus::Expired | MutationStatus::Unknown => self.persist_store()?,
         }
         Ok(merged)
+    }
+
+    /// Whether the commit of a change already reached the durability its receipt has to state.
+    fn is_persisted(&self, receipt: &MutationReceipt) -> bool {
+        receipt.persistence == self.store.persistence_outcome()
     }
 
     /// Join a replica snapshot without resurrecting covered removals.
@@ -4665,6 +4731,39 @@ impl CraqleNode {
         Ok(())
     }
 
+    /// What a write under the graph lock settles in the commit of its content. A policy that is
+    /// published gets its own event instead.
+    fn commit_settings(
+        &self,
+        policy: (&GraphId, &GraphPolicy),
+        durability: CraqleRequestDurability,
+    ) -> Result<replication::CommitSettings> {
+        if durability.publishes_irokle() && self.sync.is_some() {
+            return Ok(replication::CommitSettings {
+                policy: None,
+                persist: durability.persists_store(),
+            });
+        }
+        self.received_settings(policy, durability)
+    }
+
+    fn received_settings(
+        &self,
+        policy: (&GraphId, &GraphPolicy),
+        durability: CraqleRequestDurability,
+    ) -> Result<replication::CommitSettings> {
+        let (graph, policy) = policy;
+        let previous = self.store.graph_tagged_policy(graph)?;
+        let known = previous.policy == *policy && self.store.contains_graph(graph)?;
+        Ok(replication::CommitSettings {
+            policy: (!known).then(|| TaggedGraphPolicy {
+                policy: policy.clone(),
+                tag: PolicyTag::next_local(previous.tag, self.actor),
+            }),
+            persist: durability.persists_store(),
+        })
+    }
+
     fn persist_policy(&self, request: PolicyWrite<'_>) -> Result<Option<MutationReceipt>> {
         let previous = self.store.graph_tagged_policy(request.graph)?;
         let policy = request.policy.normalized();
@@ -4736,6 +4835,7 @@ impl CraqleNode {
         }
         if request.durability.persists_store() {
             match status {
+                MutationStatus::Known(receipt) if self.is_persisted(&receipt) => {}
                 MutationStatus::Known(receipt) => {
                     self.persist_receipt(*receipt)?;
                 }

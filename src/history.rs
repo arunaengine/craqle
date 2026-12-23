@@ -370,6 +370,7 @@ impl CraqleNode {
                 changes,
             },
             EventExtras {
+                settings: crate::replication::CommitSettings::default(),
                 render_hints: Some(target.hints),
                 commit: request.commit.clone(),
                 request_digest: Some(digest),
