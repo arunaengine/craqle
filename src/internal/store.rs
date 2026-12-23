@@ -4521,7 +4521,7 @@ impl GraphStore {
         let kept = [QV_DEBT_TAG, QV_POSITION_KEY[0]];
         let old = |key: &[u8]| key != QV_HEADER_KEY && !kept.contains(&key[0]);
         for keyspace in self.qv2_meta.plain() {
-            self.clear_rows((&keyspace, &old), None)?;
+            self.clear_rows(&keyspace, &old, None)?;
         }
         let mut batch = self.buffered_batch();
         batch.remove(&self.qv2_meta, QV_HEADER_KEY);
@@ -5368,14 +5368,15 @@ impl GraphStore {
     /// Removes the stored rows of a keyspace page by page, whatever they hold.
     fn clear_query_space(&self, clear: QueryClear<'_>) -> Result<()> {
         for keyspace in clear.keyspace.plain() {
-            self.clear_rows((&keyspace, &|_| true), clear.stop)?;
+            self.clear_rows(&keyspace, &|_| true, clear.stop)?;
         }
         Ok(())
     }
 
     fn clear_rows(
         &self,
-        (keyspace, removes): (&Keyspace, &dyn Fn(&[u8]) -> bool),
+        keyspace: &Keyspace,
+        removes: &dyn Fn(&[u8]) -> bool,
         stop: Option<&AtomicBool>,
     ) -> Result<()> {
         let snapshot = self.snapshot();
@@ -5421,7 +5422,7 @@ impl GraphStore {
         };
         for (place, keyspace) in self.query_spaces(slot).meta.plain().iter().enumerate() {
             let removes: &dyn Fn(&[u8]) -> bool = if place == 0 { &counts } else { &|_| true };
-            self.clear_rows((keyspace, removes), stop)?;
+            self.clear_rows(keyspace, removes, stop)?;
         }
         Ok(())
     }

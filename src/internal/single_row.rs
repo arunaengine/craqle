@@ -102,7 +102,9 @@ struct GraphEdit {
 
 /// The rows last read, with `None` for graphs that are not one row. Each has one place there.
 #[derive(Default)]
-pub(super) struct RowCache(Mutex<[Option<(GraphKey, Option<GraphRow>)>; KEPT_ROWS]>);
+pub(super) struct RowCache(Mutex<[Option<KeptRow>; KEPT_ROWS]>);
+
+type KeptRow = (GraphKey, Option<GraphRow>);
 
 /// Both ends of a range of keys.
 #[derive(Clone)]

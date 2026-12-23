@@ -580,9 +580,10 @@ mod tests {
         let pick = |choices: &mut Choices, next: &mut u64| {
             let tag = tags[choices.below(tags.len() as u64) as usize];
             let mut key = BlockKey { tag, terms: [0; N] };
-            for column in 0..shape.columns(tag).unwrap() {
+            let columns = shape.columns(tag).unwrap();
+            for (column, term) in key.terms.iter_mut().enumerate().take(columns) {
                 *next += 1;
-                key.terms[column] = match choices.below(8) {
+                *term = match choices.below(8) {
                     _ if shape == Shape::Queue && column == 1 => choices.below(3),
                     0 => u64::MAX - choices.below(3),
                     1 => 1_000_000 + *next,
