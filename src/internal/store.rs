@@ -12215,325 +12215,6 @@ impl GraphStore {
         Ok(())
     }
 
-    fn retention_guard(&self) -> MutexGuard<'_, RetentionState> {
-        self.retention
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Trims once enough receipts are too old. A failed trim is made up for by the next one.
-    fn trim_due(&self) {
-        let mut state = self.retention_guard();
-        let fresh = std::mem::take(&mut *self.fresh_guard());
-        state.receipts += fresh.receipts;
-        state.batches += fresh.batches;
-        if let Some(lowest) = &fresh.lowest_receipt {
-            lower_floor(&mut state.receipt_floor, lowest);
-        }
-        if let Some(lowest) = &fresh.lowest_batch {
-            lower_floor(&mut state.batch_floor, lowest);
-        }
-        let slack = if self.follower.is_attached() {
-            TRIM_SLACK
-        } else {
-            0
-        };
-        if state.receipts.max(state.batches) > RECEIPT_RETENTION + slack
-            && let Err(error) = self.trim_receipts(&mut state)
-        {
-            tracing::warn!(%error, "old mutation receipts stay until the next trim");
-        }
-    }
-
-    /// Has the next trim count the stored receipts, because a change may be there uncounted.
-    fn count_receipts_again(&self) {
-        self.retention_guard().trimmed = RECEIPT_RETENTION;
-    }
-
-    /// Removes the oldest receipts past retention in one commit.
-    fn trim_receipts(&self, state: &mut RetentionState) -> Result<()> {
-        if state.trimmed >= RECEIPT_RETENTION {
-            *state = self.stored_retention()?;
-        }
-        let mut batch = self.buffered_batch();
-        let (receipts, receipt_floor) = self.trim_receipt_order(&mut batch, state)?;
-        let (batches, batch_floor) = self.trim_batch_mappings(&mut batch, state)?;
-        let removed = (state.receipts - receipts) + (state.batches - batches);
-        self.commit_fjall_batch(batch)?;
-        *state = RetentionState {
-            receipts,
-            batches,
-            trimmed: state.trimmed + removed,
-            receipt_floor,
-            batch_floor,
-        };
-        Ok(())
-    }
-
-    /// Counts what is stored now.
-    fn stored_retention(&self) -> Result<RetentionState> {
-        let mut state = RetentionState::default();
-        for row in self.receipt_order.iter() {
-            let key = row.key()?;
-            if key.starts_with(BATCH_ORDER_PREFIX) {
-                state.batches += 1;
-            } else if key.len() == 40 {
-                state.receipts += 1;
-            }
-        }
-        Ok(state)
-    }
-
-    /// Removes the oldest committed receipts past retention, returning the new count and floor.
-    fn trim_receipt_order(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        state: &RetentionState,
-    ) -> Result<(usize, Option<Vec<u8>>)> {
-        let mut floor = state.receipt_floor.clone();
-        let excess = state.receipts.saturating_sub(RECEIPT_RETENTION);
-        let excess = excess.min(QV_BUILD_ROWS);
-        let start = floor.clone().map_or(Bound::Unbounded, Bound::Included);
-        let mut expired = None;
-        let mut removed = 0usize;
-        if excess == 0 {
-            return Ok((state.receipts, floor));
-        }
-        for guard in self
-            .receipt_order
-            .range::<Vec<u8>, _>((start, Bound::Unbounded))
-        {
-            let (key, id) = guard.into_inner()?;
-            if key.len() != 40 {
-                continue;
-            }
-            if let Some(value) = self.receipts.get(&id)? {
-                let receipt: MutationReceipt = postcard::from_bytes(value.as_ref())?;
-                expired = expired.max(Some(receipt.admission_sequence));
-            }
-            batch.remove(&self.receipt_order, key.clone());
-            batch.remove(&self.receipts, id);
-            floor = Some(key.to_vec());
-            removed += 1;
-            if removed == excess {
-                break;
-            }
-        }
-        if let Some(expired) = expired {
-            let stored = self
-                .receipt_order
-                .get(RECEIPT_EXPIRED_KEY)?
-                .and_then(|value| decode_index_count(value.as_ref()))
-                .unwrap_or(0);
-            batch.insert(
-                &self.receipt_order,
-                RECEIPT_EXPIRED_KEY,
-                stored.max(expired).to_be_bytes(),
-            );
-        }
-        Ok((state.receipts - removed, floor))
-    }
-
-    /// Removes the oldest committed batch receipts past retention, returning the new count and
-    /// floor.
-    fn trim_batch_mappings(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        state: &RetentionState,
-    ) -> Result<(usize, Option<Vec<u8>>)> {
-        let mut floor = state.batch_floor.clone();
-        let excess = state.batches.saturating_sub(RECEIPT_RETENTION);
-        let excess = excess.min(QV_BUILD_ROWS);
-        if excess == 0 {
-            return Ok((state.batches, floor));
-        }
-        let start = floor.clone().map_or(
-            Bound::Included(BATCH_ORDER_PREFIX.to_vec()),
-            Bound::Included,
-        );
-        let mut removed = 0usize;
-        for guard in self
-            .receipt_order
-            .range::<Vec<u8>, _>((start, Bound::Unbounded))
-        {
-            let (order, mapping_key) = guard.into_inner()?;
-            if !order.starts_with(BATCH_ORDER_PREFIX) {
-                break;
-            }
-            if let Some(value) = self.receipts.get(&mapping_key)? {
-                let mapping: StoredBatchReceipt = postcard::from_bytes(value.as_ref())?;
-                batch.remove(&self.receipts, batch_reverse_key(&mapping.id));
-            }
-            batch.remove(&self.receipt_order, order.clone());
-            batch.remove(&self.receipts, mapping_key);
-            floor = Some(order.to_vec());
-            removed += 1;
-            if removed == excess {
-                break;
-            }
-        }
-        Ok((state.batches - removed, floor))
-    }
-
-    /// Stage first acceptance evidence in the caller's source batch.
-    pub(crate) fn stage_receipt(
-        &self,
-        batch: &mut WriteBatch,
-        receipt: &MutationReceipt,
-    ) -> Result<Option<MutationReceipt>> {
-        if let Some(existing) = self.mutation_receipt(&receipt.id)? {
-            if existing.graph != receipt.graph
-                || existing.request_digest != receipt.request_digest
-                || existing.event_id != receipt.event_id
-                || existing.topic != receipt.topic
-                || existing.topic_epoch != receipt.topic_epoch
-                || existing.topic_genesis != receipt.topic_genesis
-                || existing.publish_after != receipt.publish_after
-                || existing.repair_graphs != receipt.repair_graphs
-            {
-                return Err(StoreError::ReceiptConflict);
-            }
-            return Ok(Some(existing));
-        }
-        let mut stored = receipt.clone();
-        if stored.admission_sequence == 0 {
-            stored.admission_sequence = self.receipt_next.fetch_add(1, Ordering::SeqCst);
-        }
-        #[cfg(test)]
-        self.receipt_writes.fetch_add(1, Ordering::Relaxed);
-        batch.insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
-        let order = receipt_order_key(&stored);
-        batch.insert(&self.receipt_order, order, stored.id.0);
-        batch.added.receipts += 1;
-        batch.added.lowest_receipt = Some(order.to_vec());
-        batch.pending_receipts.push(stored);
-        Ok(None)
-    }
-
-    pub(crate) fn mutation_receipt(&self, id: &MutationId) -> Result<Option<MutationReceipt>> {
-        #[cfg(test)]
-        self.receipt_lookups.fetch_add(1, Ordering::Relaxed);
-        self.receipts
-            .get(id.0)?
-            .map(|value| postcard::from_bytes(value.as_ref()).map_err(StoreError::from))
-            .transpose()
-    }
-
-    pub(crate) fn bind_receipt_event(
-        &self,
-        id: &MutationId,
-        event_id: [u8; 32],
-    ) -> Result<MutationReceipt> {
-        let _guard = self.receipt_guard(id);
-        let _retention = self.retention_guard();
-        let mut receipt = self
-            .mutation_receipt(id)?
-            .ok_or(StoreError::ReceiptConflict)?;
-        if receipt.source != SourceOutcome::Prepared
-            || receipt.event_id.is_some_and(|current| current != event_id)
-        {
-            return Err(StoreError::ReceiptConflict);
-        }
-        receipt.event_id = Some(event_id);
-        #[cfg(test)]
-        self.receipt_writes.fetch_add(1, Ordering::Relaxed);
-        let mut batch = self.buffered_batch();
-        batch.insert(
-            &self.receipts,
-            receipt.id.0,
-            postcard::to_allocvec(&receipt)?,
-        );
-        self.commit_fjall_batch(batch)?;
-        Ok(receipt)
-    }
-
-    pub(crate) fn receipt_status(&self, lookup: &MutationLookup) -> Result<MutationStatus> {
-        if let Some(receipt) = self.mutation_receipt(&lookup.id)? {
-            if receipt.graph != lookup.graph
-                || lookup
-                    .admission_sequence
-                    .is_some_and(|sequence| sequence != receipt.admission_sequence)
-            {
-                return Ok(MutationStatus::Unknown);
-            }
-            return Ok(MutationStatus::Known(Box::new(receipt)));
-        }
-        let expired = self
-            .receipt_order
-            .get(RECEIPT_EXPIRED_KEY)?
-            .and_then(|value| decode_index_count(value.as_ref()))
-            .unwrap_or(0);
-        Ok(match lookup.admission_sequence {
-            Some(sequence) if sequence <= expired => MutationStatus::Expired,
-            Some(_) | None => MutationStatus::Unknown,
-        })
-    }
-
-    pub(crate) fn stage_batch_receipt(
-        &self,
-        batch: &mut WriteBatch,
-        link: &BatchReceiptLink,
-    ) -> Result<()> {
-        let receipt = batch
-            .pending_receipts
-            .iter()
-            .find(|receipt| receipt.id == link.id)
-            .cloned()
-            .or_else(|| self.mutation_receipt(&link.id).ok().flatten())
-            .ok_or(StoreError::ReceiptConflict)?;
-        let mapping = StoredBatchReceipt {
-            id: link.id,
-            sequence: receipt.admission_sequence,
-        };
-        let key = batch_receipt_key(link);
-        if let Some(value) = self.receipts.get(key)? {
-            let existing: StoredBatchReceipt = postcard::from_bytes(value.as_ref())?;
-            if existing.id != mapping.id || existing.sequence != mapping.sequence {
-                return Err(StoreError::ReceiptConflict);
-            }
-            return Ok(());
-        }
-        if let Some(reverse) = self.receipts.get(batch_reverse_key(&link.id))?
-            && reverse.as_ref() != key
-        {
-            return Err(StoreError::ReceiptConflict);
-        }
-        let order = batch_order_key(mapping.sequence);
-        batch.added.batches += 1;
-        batch.added.lowest_batch = Some(order.to_vec());
-        batch.insert(&self.receipts, key, postcard::to_allocvec(&mapping)?);
-        batch.insert(&self.receipts, batch_reverse_key(&link.id), key);
-        batch.insert(&self.receipt_order, order, key);
-        Ok(())
-    }
-
-    pub(crate) fn receipt_for_batch(&self, batch: &Batch) -> Result<MutationStatus> {
-        let graph = hash_term(&EncodedTerm::from_named_node(&batch.graph.0));
-        let link = BatchReceiptLink {
-            graph,
-            actor: batch.actor,
-            counter: batch.counter,
-            id: MutationId([0; 32]),
-        };
-        let Some(value) = self.receipts.get(batch_receipt_key(&link))? else {
-            return Ok(MutationStatus::Unknown);
-        };
-        let mapping: StoredBatchReceipt = postcard::from_bytes(value.as_ref())?;
-        if let Some(receipt) = self.mutation_receipt(&mapping.id)? {
-            return Ok(MutationStatus::Known(Box::new(receipt)));
-        }
-        let expired = self
-            .receipt_order
-            .get(RECEIPT_EXPIRED_KEY)?
-            .and_then(|value| decode_index_count(value.as_ref()))
-            .unwrap_or(0);
-        Ok(if mapping.sequence <= expired {
-            MutationStatus::Expired
-        } else {
-            MutationStatus::Unknown
-        })
-    }
-
     pub(crate) fn query_view_covered(&self, receipt: &MutationReceipt) -> Result<bool> {
         if !matches!(
             receipt.source,
@@ -12572,93 +12253,6 @@ impl GraphStore {
         Ok(self.search_coverage()?.is_some_and(settled))
     }
 
-    /// Stage the Prepared to Applied transition in the source mutation batch.
-    pub(crate) fn stage_receipt_update(
-        &self,
-        batch: &mut WriteBatch,
-        receipt: &MutationReceipt,
-    ) -> Result<()> {
-        let previous = self
-            .mutation_receipt(&receipt.id)?
-            .ok_or(StoreError::ReceiptConflict)?;
-        if previous.graph != receipt.graph
-            || previous.request_digest != receipt.request_digest
-            || previous.event_id != receipt.event_id
-            || previous.topic != receipt.topic
-            || previous.topic_epoch != receipt.topic_epoch
-            || previous.topic_genesis != receipt.topic_genesis
-            || previous.publish_after != receipt.publish_after
-            || previous.repair_graphs != receipt.repair_graphs
-            || previous.source != SourceOutcome::Prepared
-        {
-            return Err(StoreError::ReceiptConflict);
-        }
-        let mut stored = receipt.clone();
-        if stored.admission_sequence == 0 {
-            stored.admission_sequence = previous.admission_sequence;
-        }
-        if stored.admission_sequence != previous.admission_sequence {
-            return Err(StoreError::ReceiptConflict);
-        }
-        #[cfg(test)]
-        self.receipt_writes.fetch_add(1, Ordering::Relaxed);
-        if receipt_order_key(&previous) != receipt_order_key(&stored) {
-            batch.remove(&self.receipt_order, receipt_order_key(&previous));
-        }
-        batch.insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
-        batch.insert(&self.receipt_order, receipt_order_key(&stored), stored.id.0);
-        batch.pending_receipts.push(stored);
-        Ok(())
-    }
-
-    /// Compare-fenced update for post-commit persistence and repair settlement.
-    pub(crate) fn update_receipt(&self, receipt: &MutationReceipt) -> Result<MutationReceipt> {
-        let _guard = self.receipt_guard(&receipt.id);
-        // Trims run under this lock, so a trimmed receipt is never written back. A view needs no
-        // lock, because its transaction has read the receipt.
-        let mut retention = (!self.is_view()).then(|| self.retention_guard());
-        let previous = self
-            .mutation_receipt(&receipt.id)?
-            .ok_or(StoreError::ReceiptConflict)?;
-        let mut stored = receipt.clone();
-        if stored.admission_sequence == 0 {
-            stored.admission_sequence = previous.admission_sequence;
-        }
-        if previous.graph != stored.graph
-            || previous.request_digest != receipt.request_digest
-            || previous.event_id != receipt.event_id
-            || previous.topic != receipt.topic
-            || previous.topic_epoch != receipt.topic_epoch
-            || previous.topic_genesis != receipt.topic_genesis
-            || previous.publish_after != receipt.publish_after
-            || previous.repair_graphs != receipt.repair_graphs
-            || previous.source_version != receipt.source_version
-            || previous.admission_sequence != stored.admission_sequence
-        {
-            return Err(StoreError::ReceiptConflict);
-        }
-        let mut batch = self.new_batch();
-        let order = receipt_order_key(&stored);
-        if receipt_order_key(&previous) != order {
-            batch.remove(&self.receipt_order, receipt_order_key(&previous));
-        }
-        batch.insert(&self.receipts, stored.id.0, postcard::to_allocvec(&stored)?);
-        batch.insert(&self.receipt_order, order, stored.id.0);
-        #[cfg(test)]
-        self.receipt_writes.fetch_add(1, Ordering::Relaxed);
-        match &mut retention {
-            Some(retention) => {
-                self.commit(batch)?;
-                lower_floor(&mut retention.receipt_floor, &order);
-            }
-            None => {
-                batch.added.lowest_receipt = Some(order.to_vec());
-                self.commit(batch)?;
-            }
-        }
-        Ok(stored)
-    }
-
     pub(crate) fn stage_repair_audit(
         &self,
         batch: &mut WriteBatch,
@@ -12689,9 +12283,9 @@ impl GraphStore {
     }
 
     /// Rows that upkeep commits by itself. A change must not write past its transaction.
-    fn buffered_batch(&self) -> commonstorage::WriteBatch {
+    fn buffered_batch(&self) -> RowBatch {
         debug_assert!(!self.is_view(), "a change commits beside its transaction");
-        self.db.batch().durability(Durability::Buffer)
+        RowBatch::new(&self.core)
     }
 
     pub fn persist(&self) -> Result<()> {
@@ -12707,7 +12301,7 @@ impl GraphStore {
         self.persists.load(Ordering::Relaxed)
     }
 
-    fn commit_fjall_batch(&self, batch: commonstorage::WriteBatch) -> Result<()> {
+    fn commit_fjall_batch(&self, batch: RowBatch) -> Result<()> {
         #[cfg(test)]
         if self.take_commit_failure() {
             return Err(changes::injected_failure().into());
@@ -12717,11 +12311,7 @@ impl GraphStore {
     }
 
     /// Retires covered queue debt while preserving later tokens under the queue lock.
-    fn settle_fts_entry(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        entry: AckedEntry,
-    ) -> Result<bool> {
+    fn settle_fts_entry(&self, batch: &mut RowBatch, entry: AckedEntry) -> Result<bool> {
         let Some(current) = self.graphs.get(&entry.key)? else {
             return Ok(false);
         };
@@ -12740,7 +12330,10 @@ impl GraphStore {
         batch.remove(&self.search_queue, search_order_key(old_cursor));
         if stored.latest <= entry.covered {
             batch.remove(&self.graphs, entry.key.clone());
-            batch.remove(&self.search_meta, search_failure_key(old_cursor));
+            let failure = search_failure_key(old_cursor);
+            if self.search_meta.contains_key(failure)? {
+                batch.remove(&self.search_meta, failure);
+            }
         } else {
             let narrowed = DirtyTokens {
                 oldest: entry.covered + 1,
@@ -12805,11 +12398,7 @@ impl GraphStore {
     }
 
     /// Coalesces a newly tokenized entry while the caller holds the queue lock.
-    fn stage_fts_entry(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        key: FtsQueueKey,
-    ) -> Result<u64> {
+    fn stage_fts_entry(&self, batch: &mut RowBatch, key: FtsQueueKey) -> Result<u64> {
         let stored = self
             .graphs
             .get(key.bytes())?
@@ -12821,7 +12410,7 @@ impl GraphStore {
     /// Queues an entry whose stored tokens the caller knows.
     fn stage_fts_tokens(
         &self,
-        batch: &mut commonstorage::WriteBatch,
+        batch: &mut RowBatch,
         entry: (FtsQueueKey, Option<DirtyTokens>),
     ) -> Result<u64> {
         let (key, stored) = entry;
@@ -12859,11 +12448,7 @@ impl GraphStore {
     }
 
     /// Removes older graph work atomically before publishing its delete token.
-    fn stage_delete_queue(
-        &self,
-        batch: &mut commonstorage::WriteBatch,
-        graph: TermId,
-    ) -> Result<()> {
+    fn stage_delete_queue(&self, batch: &mut RowBatch, graph: TermId) -> Result<()> {
         for guard in self.graphs.prefix(graph_dirty_scope(graph)) {
             let (key, value) = guard.into_inner()?;
             let cursor = self.queue_cursor(QueueKind::Subject, key.as_ref(), value.as_ref())?;
