@@ -18,7 +18,7 @@ use super::{
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
-const PASS_CHANGES: usize = 16_384;
+const PASS_CHANGES: usize = 2_048;
 /// Longest time a waiting reader stays in line before it looks at its own limits again.
 const WAIT_SLICE: Duration = Duration::from_millis(20);
 /// How long a query waits for the index before it goes on without it.
@@ -55,9 +55,9 @@ pub(super) struct Follower {
     /// Quad changes per index commit.
     #[cfg(test)]
     pass_changes: AtomicUsize,
-    /// Keeps the worker from settling anything.
+    /// Keeps the worker from settling anything. The worker holds it during a pass.
     #[cfg(test)]
-    paused: AtomicBool,
+    paused: Mutex<bool>,
 }
 
 /// Queue rows that are not settled yet. Scans start at the lowest one, because a database may
@@ -160,7 +160,7 @@ impl Default for Follower {
             #[cfg(test)]
             pass_changes: AtomicUsize::new(PASS_CHANGES),
             #[cfg(test)]
-            paused: AtomicBool::new(false),
+            paused: Mutex::default(),
         }
     }
 }
@@ -407,10 +407,10 @@ impl GraphStore {
         Ok(rows.has_row()?)
     }
 
-    /// The newest state, which knows whether commits of one graph wait for the index. A change
-    /// that has not staged anything for the graph uses it too. It has the turn of the graph and
-    /// has read its clock, so a commit in between is a conflict.
+    /// The newest state, which knows whether commits of one graph wait for the index.
     pub(crate) fn graph_view(&self, graph: TermId) -> StoreReadSnapshot {
+        // A change that staged nothing for the graph yet uses it too. It has read the clock of
+        // the graph, so a commit in between is a conflict.
         if self.lent.as_ref().is_some_and(|lent| !lent.is_clean(graph)) {
             return self.read_snapshot();
         }
@@ -474,6 +474,7 @@ impl GraphStore {
         });
         self.follower.catch_up(covered.is_some().then_some(started));
         self.follower.cover(covered);
+        self.fit_graphs(&source);
         Ok(source)
     }
 
@@ -593,10 +594,17 @@ impl GraphStore {
         self.follower.failure_after.store(commits, Ordering::SeqCst);
     }
 
-    /// Keep the worker idle while `paused`, so that queue rows pile up. Test-only.
+    /// Set how many quad changes one index commit takes at most. Test-only.
+    #[cfg(test)]
+    pub(crate) fn set_pass_changes(&self, changes: usize) {
+        self.follower.pass_changes.store(changes, Ordering::SeqCst);
+    }
+
+    /// Keep the worker idle while `paused`, so that queue rows pile up. It ends a pass that runs
+    /// already first. Test-only.
     #[cfg(test)]
     pub(crate) fn pause_index_worker(&self, paused: bool) {
-        self.follower.paused.store(paused, Ordering::SeqCst);
+        *lock_pause(&self.follower.paused) = paused;
     }
 }
 
@@ -654,11 +662,17 @@ impl Attached {
     fn run(self) {
         while !self.stopping.load(Ordering::Acquire) {
             #[cfg(test)]
-            if self.store.follower.paused.load(Ordering::SeqCst) {
+            let paused = lock_pause(&self.store.follower.paused);
+            #[cfg(test)]
+            if *paused {
+                drop(paused);
                 self.store.follower.wait_woken();
                 continue;
             }
-            match self.settle() {
+            let settled = self.settle();
+            #[cfg(test)]
+            drop(paused);
+            match settled {
                 Ok(true) => {}
                 Ok(false) => self.store.follower.wait_woken(),
                 Err(error) => {
@@ -673,7 +687,8 @@ impl Attached {
     fn settle(&self) -> Result<bool> {
         self.store.resolve_doubts()?;
         self.store.trim_due();
-        if !self.store.queue_waits(&self.store.read_snapshot())? {
+        let waits = self.store.queue_waits(&self.store.read_snapshot())?;
+        if !waits && !self.store.has_unfit() {
             // The commit that woke this thread may have been settled before it noted its age.
             self.store.follower.catch_up(None);
             return Ok(false);
@@ -850,6 +865,11 @@ fn owed_changes(
         }
     }
     owed
+}
+
+#[cfg(test)]
+fn lock_pause(paused: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    paused.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Queue rows with this number or a higher one.

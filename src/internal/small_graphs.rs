@@ -395,3 +395,310 @@ impl GraphStore {
         self.commit_fjall_batch(batch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use commonstorage::Database;
+
+    use super::super::{QV_GP_TAG, QV_GPO_TAG, RebuildPhase};
+    use super::*;
+    use crate::commit_tests::{Choices, answers};
+    use crate::query::context::{QueryCancellation, ReadContext};
+    use crate::rdf_read::{GraphSelector, QuadPattern, StoreReadView};
+    use crate::shared_tests::open_node;
+    use crate::store::hash_term;
+    use crate::{AllowAllAuthorizer, CraqleNode, EncodedTerm, GraphId, MaterializedQuadChange};
+
+    type Triple = [u64; 3];
+
+    /// Few quads, so that graphs cross it often.
+    const LIMIT: u64 = 8;
+
+    fn graph(index: u64) -> GraphId {
+        GraphId::new(&format!("urn:test:sized:{index}"))
+    }
+
+    fn name(kind: &str, index: u64) -> String {
+        format!("<urn:test:{kind}:{index}>")
+    }
+
+    fn change(graph: &GraphId, triple: Triple, insert: bool) -> MaterializedQuadChange {
+        let graph = graph.clone();
+        let [subject, predicate, object] = [("s", triple[0]), ("p", triple[1]), ("o", triple[2])]
+            .map(|(kind, index)| EncodedTerm(name(kind, index)));
+        match insert {
+            true => MaterializedQuadChange::Insert {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+            false => MaterializedQuadChange::Delete {
+                graph,
+                subject,
+                predicate,
+                object,
+            },
+        }
+    }
+
+    /// Graph-first rows and counters that the index holds, in both of its places.
+    fn graph_rows_stored(store: &GraphStore) -> usize {
+        let view = store.read_snapshot();
+        let spaces = store.active_query_spaces(&view).unwrap().unwrap();
+        let orders = [spaces.gspo, spaces.gpos, spaces.gosp];
+        let rows = orders.map(|space| view.snapshot.iter(space).count());
+        let counters =
+            [QV_GP_TAG, QV_GPO_TAG].map(|tag| view.snapshot.prefix(spaces.meta, [tag]).count());
+        rows.iter().chain(&counters).sum()
+    }
+
+    /// Every way to ask for the triples of one graph and of all graphs gives the expected ones.
+    fn assert_answers(node: &CraqleNode, expected: &[BTreeSet<Triple>]) {
+        for (index, triples) in expected.iter().enumerate() {
+            let graph = graph(index as u64);
+            let ask = |pattern: &str, count: usize| {
+                let sparql = format!("SELECT * WHERE {{ GRAPH <{graph}> {{ {pattern} }} }}");
+                let found = answers(node, &sparql).len();
+                assert_eq!(found, count, "{sparql} with {} quads", triples.len());
+                let sparql =
+                    format!("SELECT (COUNT(*) AS ?n) WHERE {{ GRAPH <{graph}> {{ {pattern} }} }}");
+                let counted = answers(node, &sparql);
+                assert!(
+                    counted[0].contains(&format!("\\\"{count}\\\"")),
+                    "{sparql}: {counted:?}"
+                );
+            };
+            let count = |matches: &dyn Fn(&Triple) -> bool| {
+                triples.iter().filter(|triple| matches(triple)).count()
+            };
+            ask("?s ?p ?o", triples.len());
+            for value in 0..3 {
+                let [s, p, o] = ["s", "p", "o"].map(|kind| name(kind, value));
+                ask(&format!("{s} ?p ?o"), count(&|t| t[0] == value));
+                ask(&format!("?s {p} ?o"), count(&|t| t[1] == value));
+                ask(&format!("?s ?p {o}"), count(&|t| t[2] == value));
+                ask(&format!("?s {p} {o}"), count(&|t| t[1..] == [value, value]));
+                ask(
+                    &format!("{s} ?p {o}"),
+                    count(&|t| [t[0], t[2]] == [value, value]),
+                );
+                let pairs = triples.iter().filter(|triple| triple[1] == value);
+                let joined = pairs.map(|left| count(&|t| t[1] == 0 && t[2] == left[2]));
+                ask(&format!("?s {p} ?o . ?t {} ?o", name("p", 0)), joined.sum());
+            }
+        }
+        let everywhere: BTreeSet<_> = expected.iter().flatten().collect();
+        let sparql = "SELECT DISTINCT ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }";
+        assert_eq!(answers(node, sparql).len(), everywhere.len());
+        let known = (0..expected.len() as u64).map(graph);
+        let known: Vec<GraphId> = known
+            .filter(|graph| node.contains_graph(graph).unwrap())
+            .collect();
+        let sparql = format!("SELECT * WHERE {{ ?s {} ?o }}", name("p", 1));
+        let run = node.query_in_graphs(&AllowAllAuthorizer, &known, &sparql);
+        let crate::QueryResults::Solutions(rows) = run.unwrap() else {
+            panic!("expected rows");
+        };
+        let expected = everywhere.iter().filter(|triple| triple[1] == 1).count();
+        assert_eq!(rows.len(), expected, "{sparql} over all graphs");
+    }
+
+    fn assert_verified(node: &CraqleNode) {
+        node.wait_query_index().unwrap();
+        let report = node.verify_query_indexes(true).unwrap();
+        assert!(report.valid, "{report:?}");
+        let status = node.query_index_status().unwrap();
+        assert_eq!(status.state, crate::QueryIndexState::Ready, "{status:?}");
+    }
+
+    /// Changes one graph at random and keeps `expected` like it.
+    fn change_graph(node: &CraqleNode, expected: &mut [BTreeSet<Triple>], choices: &mut Choices) {
+        let index = choices.below(expected.len() as u64);
+        let triples = &mut expected[index as usize];
+        // Long runs of growing and shrinking cross the limits both ways.
+        let grows = choices.below(100) < if index == 0 { 60 } else { 45 };
+        let mut changes = Vec::new();
+        for _ in 0..=choices.below(6) {
+            let triple = [choices.below(5), choices.below(3), choices.below(4)];
+            let known = triples.iter().next().copied();
+            match (grows, known) {
+                (false, Some(known)) => {
+                    triples.remove(&known);
+                    changes.push(change(&graph(index), known, false));
+                }
+                _ => {
+                    triples.insert(triple);
+                    changes.push(change(&graph(index), triple, true));
+                }
+            }
+        }
+        node.apply_unchecked(&graph(index), changes).unwrap();
+    }
+
+    /// Graphs cross the limit in both directions, with a waiting queue, in passes of any size,
+    /// after failed passes and while the index is rebuilt. Every answer is right at every moment.
+    #[test]
+    fn forms_follow_size() {
+        for (seed, pass) in [(5, usize::MAX), (6, 1), (7, 9)] {
+            let node = open_node(&Database::memory(), "graphs/").unwrap();
+            node.store.set_small_graph(LIMIT);
+            node.store.set_pass_changes(pass);
+            let mut choices = Choices(seed);
+            let mut expected = vec![BTreeSet::new(); 3];
+            let mut forms = BTreeSet::new();
+            for round in 0..60 {
+                node.store.pause_index_worker(choices.below(2) == 0);
+                match choices.below(12) {
+                    0 => node.store.arm_index_failure(choices.below(3) as usize),
+                    1 => {
+                        node.store.arm_index_failure(usize::MAX);
+                        node.rebuild_query_indexes().unwrap();
+                    }
+                    _ => {}
+                }
+                for _ in 0..=choices.below(3) {
+                    change_graph(&node, &mut expected, &mut choices);
+                }
+                node.store.arm_index_failure(usize::MAX);
+                if round % 3 == 0 {
+                    assert_answers(&node, &expected);
+                }
+                if round % 6 == 0 {
+                    assert_verified(&node);
+                    forms.insert(graph_rows_stored(&node.store) > 0);
+                }
+            }
+            node.store.pause_index_worker(false);
+            assert_answers(&node, &expected);
+            assert_verified(&node);
+            assert_eq!(forms.len(), 2, "graphs never crossed the limit");
+        }
+    }
+
+    /// Readers compare each graph with what they know of it while writers change its form.
+    #[test]
+    fn readers_see_whole() {
+        let node = open_node(&Database::memory(), "graphs/").unwrap();
+        node.store.set_small_graph(LIMIT);
+        node.store.set_pass_changes(3);
+        let sized = graph(0);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        // Every commit keeps two triples per subject, in graphs of any size.
+                        let sparql = format!(
+                            "SELECT ?s WHERE {{ GRAPH <{sized}> {{ ?s {} ?o \
+                             FILTER NOT EXISTS {{ ?s {} ?o }} }} }}",
+                            name("p", 0),
+                            name("p", 1)
+                        );
+                        let halves = answers(&node, &sparql);
+                        assert!(halves.is_empty(), "a commit was seen in part: {halves:?}");
+                    }
+                });
+            }
+            let mut size = 0;
+            for round in 0..80_u64 {
+                let grows = round / 10 % 2 == 0;
+                let subject = if grows { size } else { size - 1 };
+                let pair = [0, 1].map(|kind| change(&sized, [subject, kind, 1], grows));
+                node.apply_unchecked(&sized, pair.into()).unwrap();
+                size = if grows { size + 1 } else { size - 1 };
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        assert_verified(&node);
+    }
+
+    /// A rebuild chooses the forms by size. A graph that outgrows its form while it runs gets the
+    /// other one soon after.
+    #[test]
+    fn rebuild_chooses_forms() {
+        let node = Arc::new(open_node(&Database::memory(), "graphs/").unwrap());
+        node.store.set_small_graph(LIMIT);
+        let write = |node: &CraqleNode, index: u64, values: std::ops::Range<u64>| {
+            let changes = values.map(|value| change(&graph(index), [value, 0, 0], true));
+            node.apply_unchecked(&graph(index), changes.collect())
+                .unwrap();
+            node.wait_query_index().unwrap();
+        };
+        write(&node, 0, 0..LIMIT);
+        write(&node, 1, 0..LIMIT + 1);
+        // Three orders, and one predicate with one object.
+        let ordered = 3 * (LIMIT as usize + 1) + 2;
+        assert_eq!(graph_rows_stored(&node.store), ordered);
+        node.rebuild_query_indexes().unwrap();
+        assert_eq!(graph_rows_stored(&node.store), ordered);
+        {
+            let writer = node.clone();
+            let _hook = node.store.install_rebuild_hook(Arc::new(move |phase| {
+                if matches!(phase, RebuildPhase::BeforeSwitch) {
+                    write(&writer, 0, LIMIT..LIMIT + 1);
+                }
+            }));
+            node.rebuild_query_indexes().unwrap();
+        }
+        let started = std::time::Instant::now();
+        while graph_rows_stored(&node.store) != 2 * ordered {
+            assert!(started.elapsed().as_secs() < 60, "the graph kept its form");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_verified(&node);
+    }
+
+    /// If the index and the source ever tell different sizes of a graph, a read fails instead of
+    /// mixing them. The keys of a small graph are never parted, since no index rows lie there.
+    #[test]
+    fn small_reads_guarded() {
+        let node = open_node(&Database::memory(), "graphs/").unwrap();
+        let triples = (0..3).map(|value| change(&graph(0), [value, 0, 0], true));
+        node.apply_unchecked(&graph(0), triples.collect()).unwrap();
+        node.wait_query_index().unwrap();
+        let store = &node.store;
+        let id = hash_term(&EncodedTerm::from_named_node(&graph(0).0));
+        let keys = || {
+            let graph = graph(0);
+            let context = ReadContext::for_validation(QueryCancellation::new(), &graph);
+            let view = StoreReadView::new(store);
+            let scope = GraphSelector::Named(id);
+            view.raw_index_keys(&context, scope, QuadPattern::default())
+                .unwrap()
+                .unwrap()
+        };
+        let Err(mut whole) = keys().into_scalar_partitions(2) else {
+            panic!("the range of a small graph was parted");
+        };
+        let mut count = 0;
+        while let Some(key) = whole.next_key() {
+            key.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 3);
+
+        let view = store.read_snapshot();
+        let spaces = store.active_query_spaces(&view).unwrap().unwrap();
+        let query = store.snapshot_query_id(&view, id).unwrap().unwrap();
+        let mut batch = store.buffered_batch();
+        let wrong = GraphRows {
+            count: 4,
+            ordered: false,
+        };
+        batch.insert(
+            spaces.meta,
+            IndexCounterKey::Graph(query).bytes(),
+            wrong.encode().to_be_bytes(),
+        );
+        batch.commit().unwrap();
+        let failed = keys().next_key().unwrap();
+        assert!(matches!(
+            failed,
+            Err(StoreError::IndexVerificationFailed("graph-count-mismatch"))
+        ));
+    }
+}

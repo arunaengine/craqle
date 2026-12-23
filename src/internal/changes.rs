@@ -4,7 +4,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard as ReadGuard,
+    RwLockWriteGuard as WriteGuard,
+};
 
 use commonstorage::{ByteView, Durability, Error, ErrorKind, Readable, Rows, WriteTransaction};
 
@@ -113,11 +116,11 @@ struct Lending<'a> {
 }
 
 impl Lent {
-    fn read(&self) -> RwLockReadGuard<'_, WriteTransaction> {
+    fn read(&self) -> ReadGuard<'_, WriteTransaction> {
         self.tx.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, WriteTransaction> {
+    fn write(&self) -> WriteGuard<'_, WriteTransaction> {
         self.tx.write().unwrap_or_else(PoisonError::into_inner)
     }
 

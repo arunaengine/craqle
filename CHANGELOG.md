@@ -62,6 +62,14 @@ All notable changes to Craqle are documented here.
   still behind. A commit of many changes, or one that finds the index half a second behind,
   brings it up to date itself. A receipt states the query view as pending until the index covers
   it, and new receipts carry no search token.
+- The query index keeps no rows of its own for the triples within a graph of up to 512 quads, which
+  are read from the graph itself. That saves about 40 index rows per small document. A graph that
+  grows past the limit gets these rows in one commit and loses them again at half of it. Existing
+  indexes are used as they are. Their format is now 6, and earlier releases refuse to open it.
+- Changes of one graph wait for each other for at most 60 seconds and then fail with a `Conflict`.
+  They commit in transactions, also in the functions of the node, so nothing is decided on rows
+  that change before the commit.
+- Installing a graph snapshot is one commit with its diagnostics.
 - Content, policy, diagnostics and the receipt of one document are one commit. With
   `CraqleRequestDurability::Durable` that commit itself reaches the configured durability.
 
