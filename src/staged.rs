@@ -12,8 +12,9 @@ use crate::rocrate::RoCrateManager;
 use crate::store::{GraphChange, GraphStore, Published, hash_term};
 use crate::{
     Action, ActorId, Authorizer, Batch, BatchWrite, CraqleNode, CraqleRequestDurability,
-    CrateWrite, EncodedTerm, GraphAccess, GraphId, GraphReplicaSnapshot, MaterializedQuadChange,
-    MergeResult, PolicyWrite, Result, RoCrateWrite, SearchWaker,
+    CrateWrite, EncodedTerm, GraphAccess, GraphDiagnostics, GraphId, GraphPolicy,
+    GraphReplicaSnapshot, MaterializedQuadChange, MergeResult, PolicyWrite, Result, RoCrateWrite,
+    SearchWaker, VectorClock,
 };
 
 /// Craqle's part of one transaction that the caller commits, see [`CraqleNode::begin_change`].
@@ -42,6 +43,16 @@ pub struct QuadWrite<'a> {
     pub durability: CraqleRequestDurability,
     /// CRDT actor of the change; `None` is the actor of the node.
     pub actor: Option<ActorId>,
+}
+
+/// A graph as a change leaves it, see [`ChangeWriter::graph_state`].
+#[derive(Clone, Debug)]
+pub struct StagedGraph {
+    pub exists: bool,
+    /// The events that the graph holds, which is its version.
+    pub clock: VectorClock,
+    pub policy: GraphPolicy,
+    pub diagnostics: GraphDiagnostics,
 }
 
 /// A committed and published change, see [`StagedChange::publish`].
@@ -221,6 +232,48 @@ impl ChangeWriter<'_> {
     /// Joins a replica snapshot as [`CraqleNode::install_graph_snapshot`] does.
     pub fn install_snapshot(&mut self, snapshot: &GraphReplicaSnapshot) -> Result<MergeResult> {
         self.run(|engine| Ok(engine.install_with_receipt(snapshot)?.result))
+    }
+
+    /// Exports a document as the change leaves it so far, like [`CraqleNode::export_rocrate`]. It
+    /// belongs to the clock that [`Self::graph_state`] tells before the next staged change.
+    pub fn export_rocrate(&mut self, auth: &dyn Authorizer, graph: &GraphId) -> Result<String> {
+        self.read_document((auth, graph), |manager| Ok(manager.export_jsonld(graph)?))
+    }
+
+    /// Exports what [`CraqleNode::export_rocrate_summary`] does, as the change leaves it so far.
+    pub fn export_summary(&mut self, auth: &dyn Authorizer, graph: &GraphId) -> Result<String> {
+        let export = |manager: RoCrateManager| Ok(manager.export_jsonld_summary(graph)?);
+        self.read_document((auth, graph), export)
+    }
+
+    /// The version, policy and diagnostics of a graph with everything staged so far.
+    pub fn graph_state(&mut self, graph: &GraphId) -> Result<StagedGraph> {
+        self.run(|engine| {
+            let store = engine.store();
+            Ok(StagedGraph {
+                exists: store.contains_graph(graph)?,
+                clock: store.get_vector_clock(graph)?,
+                policy: store.graph_policy(graph)?,
+                diagnostics: store.graph_diagnostics(graph)?,
+            })
+        })
+    }
+
+    /// The quads and dots of a graph with everything staged so far.
+    pub fn graph_snapshot(&mut self, graph: &GraphId) -> Result<GraphReplicaSnapshot> {
+        self.run(|engine| Ok(engine.store().graph_snapshot(graph)?))
+    }
+
+    fn read_document(
+        &mut self,
+        (auth, graph): (&dyn Authorizer, &GraphId),
+        work: impl FnOnce(RoCrateManager) -> Result<String>,
+    ) -> Result<String> {
+        self.run(|engine| {
+            let store = engine.store();
+            GraphAccess { store, auth }.check(graph, Action::Read)?;
+            work(RoCrateManager::new(engine.clone()))
+        })
     }
 
     /// Writes a document and its policy with `work`, on a manager that is set up for both.

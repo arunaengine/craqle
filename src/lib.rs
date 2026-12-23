@@ -154,7 +154,7 @@ pub use history::{
     HistoryPage, HistoryProjection, HistoryRestore, HistoryRestored,
 };
 pub use irokle;
-pub use staged::{ChangeWriter, PublishedChange, QuadWrite, StagedChange};
+pub use staged::{ChangeWriter, PublishedChange, QuadWrite, StagedChange, StagedGraph};
 
 /// Stable high-level classification for public Craqle failures.
 /// Use [`CraqleError::kind`] for durable control flow.

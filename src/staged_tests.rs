@@ -18,7 +18,7 @@ use crate::{
     ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleError, CraqleErrorKind, CraqleNode,
     CraqleRequestDurability, CrateWrite, CreateCrateRequest, DenyAllAuthorizer, EncodedTerm,
     GraphId, GraphPolicy, MaterializedQuadChange, PolicyWrite, QuadOp, QuadWrite, RoCrateVersion,
-    RoCrateWrite, StagedChange, UpdateError,
+    RoCrateWrite, StagedChange, UpdateError, VectorClock,
 };
 
 const WAL: CraqleRequestDurability = CraqleRequestDurability::WalAlreadyDurable;
@@ -228,6 +228,71 @@ fn change_commits_whole() {
         assert!(!node.contains_graph(&removed).unwrap());
         assert_whole(&node);
         await_settled(&node);
+    });
+}
+
+/// A change reads its own documents as the node does after the commit, so that a row made from
+/// them can be part of that commit. A refused one leaves nothing of them.
+#[test]
+fn change_reads_itself() {
+    each_database(|folder, kind| {
+        let database = open_database(folder, kind);
+        let rows = owner_rows(&database);
+        let node = open_node(&database, "staged/").unwrap();
+        let auth = &AllowAllAuthorizer;
+        let [written, merged] =
+            ["written", "merged"].map(|name| GraphId::new(&format!("https://example.org/{name}/")));
+        for (round, commits) in [(1, false), (1, true), (2, true)] {
+            let named = [written.clone(), merged.clone()];
+            let mut change = node.begin_change(named).unwrap();
+            let mut tx = database.transaction().unwrap();
+            let title = format!("Round {round}");
+            write_document(&mut change, &mut tx, (&written, &title));
+            let actor = ActorId::from_bytes([4; 32]);
+            let mut base_clock = VectorClock::new();
+            if round > 1 {
+                base_clock.advance(actor, round - 1);
+            }
+            let changes = vec![insert(&merged, ["urn:s", "urn:p", &format!("\"{title}\"")])];
+            let time = chrono::Utc::now();
+            let received =
+                Batch::from_changes(merged.clone(), actor, round, base_clock, changes, time)
+                    .unwrap();
+            assert!(merge(&mut change, &mut tx, &received).unwrap());
+            let mut writer = change.stage(&mut tx);
+            let denied = writer.export_rocrate(&DenyAllAuthorizer, &written);
+            assert_eq!(denied.unwrap_err().kind(), CraqleErrorKind::Unauthorized);
+            let jsonld = writer.export_rocrate(auth, &written).unwrap();
+            let summary = writer.export_summary(auth, &written).unwrap();
+            assert!(jsonld.contains(&title) && summary.contains(&title));
+            let states = [&written, &merged].map(|graph| writer.graph_state(graph).unwrap());
+            let quads = writer.graph_snapshot(&merged).unwrap();
+            tx.insert(&rows, "summary", summary.as_bytes());
+            assert_ne!(node.vector_clock(&written).unwrap(), states[0].clock);
+            if !commits {
+                drop(tx);
+                drop(change);
+                await_settled(&node);
+                assert!(!node.contains_graph(&written).unwrap());
+                continue;
+            }
+            tx.commit().unwrap();
+            let _ = change.publish();
+            assert_eq!(node.export_rocrate(auth, &written).unwrap(), jsonld);
+            let exported = node.export_rocrate_summary(auth, &written).unwrap();
+            assert_eq!(exported, summary);
+            assert_eq!(
+                rows.get("summary").unwrap().as_deref(),
+                Some(summary.as_bytes())
+            );
+            assert_eq!(node.graph_snapshot(&merged).unwrap(), quads);
+            for (graph, state) in [&written, &merged].into_iter().zip(states) {
+                assert!(state.exists);
+                assert_eq!(node.vector_clock(graph).unwrap(), state.clock);
+                assert_eq!(node.graph_policy(graph).unwrap(), state.policy);
+                assert_eq!(node.graph_diagnostics(graph).unwrap(), state.diagnostics);
+            }
+        }
     });
 }
 
