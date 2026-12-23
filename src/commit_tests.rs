@@ -228,10 +228,13 @@ fn document_commits_once() {
         public: true,
         permission_paths: vec!["/test/path".to_owned()],
     };
-    // Work in the background makes commits too. Builds without search refuse the flush.
+    // Search in the background makes commits too, whenever a change wakes it.
+    node.search_worker.stop();
+    while (node.search_worker.handle.as_ref()).is_some_and(|handle| !handle.is_finished()) {
+        std::thread::yield_now();
+    }
     let settle = || {
         node.wait_query_index().unwrap();
-        let _ = node.flush_search_updates();
         node.store.read_snapshot().sequence()
     };
     let commits = |change: &dyn Fn()| {
