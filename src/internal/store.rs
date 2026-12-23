@@ -12717,94 +12717,99 @@ mod tests {
         store.mutation_receipt(&receipt.id).unwrap().unwrap()
     }
 
-    /// A trim in a batch that never commits changes neither the count nor the trim
-    /// position, and a reopened store still retains exactly the newest receipts.
+    /// Every receipt outlives at least the next ones that fit the retention, also after the store
+    /// was opened again. Those that no commit wrote leave nothing behind.
     #[test]
-    fn dropped_trim_ignored() {
+    fn slots_keep_newest() {
         let dir = tempfile::tempdir().unwrap();
-        let graph = GraphId::new("urn:test:receipt-dropped");
+        let graph = GraphId::new("urn:test:receipt-slots");
         let store = GraphStore::open(dir.path()).unwrap();
-        let first = commit_receipt(&store, &graph, 0);
-        let second = commit_receipt(&store, &graph, 1);
-        let third = commit_receipt(&store, &graph, 2);
-        for nanos in 3..RECEIPT_RETENTION {
-            commit_receipt(&store, &graph, nanos);
+        let lookup = |receipt: &MutationReceipt| MutationLookup {
+            graph: graph.clone(),
+            id: receipt.id,
+            admission_sequence: Some(receipt.admission_sequence),
+        };
+        let mut receipts = vec![commit_receipt(&store, &graph, 0)];
+        let mut late = store.new_batch();
+        let late_receipt = pending_receipt(&graph, 1);
+        store.stage_receipt(&mut late, &late_receipt).unwrap();
+        for nanos in 2..receipts::RECEIPT_SLOTS as usize + 3 {
+            receipts.push(commit_receipt(&store, &graph, nanos));
         }
-        let mut dropped = store.new_batch();
-        store
-            .stage_receipt(&mut dropped, &pending_receipt(&graph, RECEIPT_RETENTION))
-            .unwrap();
-        drop(dropped);
-        assert!(store.mutation_receipt(&first.id).unwrap().is_some());
-
-        commit_receipt(&store, &graph, RECEIPT_RETENTION + 1);
-        assert!(store.mutation_receipt(&first.id).unwrap().is_none());
-        assert!(store.mutation_receipt(&second.id).unwrap().is_some());
+        // Its slot belongs to a later receipt by now, which must stay.
+        store.commit(late).unwrap();
+        assert!(store.mutation_receipt(&late_receipt.id).unwrap().is_none());
+        let check = |store: &GraphStore| {
+            for (index, receipt) in receipts.iter().enumerate() {
+                let status = store.receipt_status(&lookup(receipt)).unwrap();
+                match index {
+                    0..2 => assert!(matches!(status, MutationStatus::Expired)),
+                    _ => assert!(matches!(status, MutationStatus::Known(_)), "{index}"),
+                }
+            }
+            assert_eq!(
+                store.receipts.iter().count() as u64,
+                receipts::RECEIPT_SLOTS
+            );
+        };
+        check(&store);
         drop(store);
-
         let store = GraphStore::open(dir.path()).unwrap();
-        commit_receipt(&store, &graph, RECEIPT_RETENTION + 2);
-        assert!(store.mutation_receipt(&second.id).unwrap().is_none());
-        assert!(store.mutation_receipt(&third.id).unwrap().is_some());
+        check(&store);
+        let next = commit_receipt(&store, &graph, 9).admission_sequence;
+        assert_eq!(next, receipts[receipts.len() - 1].admission_sequence + 1);
     }
 
-    fn retained_receipts(store: &GraphStore) -> usize {
-        store
-            .receipts
-            .iter()
-            .map(|guard| guard.key().unwrap())
-            .filter(|key| key.len() == 32)
-            .count()
-    }
-
-    fn staged_receipt(store: &GraphStore, graph: &GraphId, nanos: usize) -> WriteBatch {
-        let mut batch = store.new_batch();
-        assert!(
-            store
-                .stage_receipt(&mut batch, &pending_receipt(graph, nanos))
-                .unwrap()
-                .is_none()
-        );
-        batch
-    }
-
-    /// Batches staged before either commits still settle retention exactly.
+    /// Receipts and events of an earlier release are found after its rows were converted.
     #[test]
-    fn overlapping_trims_recover() {
+    fn earlier_receipts_convert() {
         let dir = tempfile::tempdir().unwrap();
-        let store = GraphStore::open(dir.path()).unwrap();
-        let graph = GraphId::new("urn:test:receipt-overlap");
-        for nanos in 0..RECEIPT_RETENTION {
-            commit_receipt(&store, &graph, nanos);
+        let graph = GraphId::new("urn:test:receipt-earlier");
+        let actor = ActorId::from_bytes([3; 32]);
+        let batch = Batch {
+            graph: graph.clone(),
+            actor,
+            counter: 5,
+            base_clock: VectorClock::new(),
+            ops: Vec::new(),
+            timestamp: chrono::Utc::now(),
+        };
+        let receipts = [1, 2].map(|sequence| MutationReceipt {
+            admission_sequence: sequence,
+            ..pending_receipt(&graph, 7)
+        });
+        {
+            let store = GraphStore::open(dir.path()).unwrap();
+            let earlier = |name| store.db.keyspace(name, KeyspaceOptions::default()).unwrap();
+            let [rows, order] = ["mutation_receipts_v1", "mutation_receipt_order_v1"].map(earlier);
+            for receipt in &receipts {
+                let row = postcard::to_allocvec(receipt).unwrap();
+                rows.insert(receipt.id.0, row).unwrap();
+                order
+                    .insert([receipt.id.0.as_slice(), &[1; 8]].concat(), receipt.id.0)
+                    .unwrap();
+            }
+            let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
+            let mut name = vec![0, b'B'];
+            name.extend(graph.to_be_bytes());
+            name.extend([3; 32]);
+            name.extend(5_u64.to_be_bytes());
+            let link = postcard::to_allocvec(&(receipts[1].id, 2_u64)).unwrap();
+            rows.insert(name, link).unwrap();
         }
-        for pair in 0..4 {
-            let nanos = RECEIPT_RETENTION + pair * 2;
-            let first = staged_receipt(&store, &graph, nanos);
-            let second = staged_receipt(&store, &graph, nanos + 1);
-            store.commit(first).unwrap();
-            store.commit(second).unwrap();
+        for _ in 0..2 {
+            let store = GraphStore::open(dir.path()).unwrap();
+            for receipt in &receipts {
+                let found = store.mutation_receipt(&receipt.id).unwrap();
+                assert_eq!(found.as_ref(), Some(receipt));
+            }
+            let status = store.receipt_for_batch(&batch).unwrap();
+            assert!(matches!(status, MutationStatus::Known(found) if *found == receipts[1]));
+            let rows = store
+                .db
+                .keyspace("mutation_receipts_v1", KeyspaceOptions::default());
+            assert!(rows.unwrap().is_empty().unwrap());
         }
-        commit_receipt(&store, &graph, RECEIPT_RETENTION + 8);
-        assert_eq!(retained_receipts(&store), RECEIPT_RETENTION);
-    }
-
-    /// A receipt committed with an older timestamp than earlier trims expires first.
-    #[test]
-    fn delayed_receipt_expires() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = GraphStore::open(dir.path()).unwrap();
-        let graph = GraphId::new("urn:test:receipt-delayed");
-        let delayed = staged_receipt(&store, &graph, 0);
-        for nanos in 1..=RECEIPT_RETENTION + 1 {
-            commit_receipt(&store, &graph, nanos);
-        }
-        let id = delayed.pending_receipts[0].id;
-        store.commit(delayed).unwrap();
-        for nanos in 2..=4 {
-            commit_receipt(&store, &graph, RECEIPT_RETENTION + nanos);
-        }
-        assert!(store.mutation_receipt(&id).unwrap().is_none());
-        assert_eq!(retained_receipts(&store), RECEIPT_RETENTION);
     }
 
     /// Search indexing between a source commit and its diagnostics commit derives the
@@ -12891,39 +12896,6 @@ mod tests {
     }
 
     /// Receipts that never settle still leave retention; reopen orders untracked ones again.
-    #[test]
-    fn pending_receipts_expire() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = GraphStore::open(dir.path()).unwrap();
-        let graph = GraphId::new("urn:test:receipt-retention");
-        let stage = |nanos: usize| commit_receipt(&store, &graph, nanos);
-        let first = stage(0);
-        let second = stage(1);
-        for nanos in 2..=RECEIPT_RETENTION {
-            stage(nanos);
-        }
-        let lookup = |receipt: &MutationReceipt| MutationLookup {
-            graph: graph.clone(),
-            id: receipt.id,
-            admission_sequence: Some(receipt.admission_sequence),
-        };
-        assert!(store.mutation_receipt(&first.id).unwrap().is_none());
-        assert!(matches!(
-            store.receipt_status(&lookup(&first)).unwrap(),
-            MutationStatus::Expired
-        ));
-        assert!(matches!(
-            store.receipt_status(&lookup(&second)).unwrap(),
-            MutationStatus::Known(_)
-        ));
-
-        let order = receipt_order_key(&second);
-        store.receipt_order.remove(order).unwrap();
-        drop(store);
-        let reopened = GraphStore::open(dir.path()).unwrap();
-        assert!(reopened.receipt_order.contains_key(order).unwrap());
-    }
-
     /// Remembered graph records belong to one snapshot; later writes stay invisible to it.
     #[test]
     fn snapshot_records_isolated() {
@@ -14231,7 +14203,7 @@ mod tests {
         let snapshot = store.snapshot();
         match store.snapshot_index_header(&snapshot).unwrap() {
             IndexHeaderRead::Valid(header) => header,
-            IndexHeaderRead::Absent | IndexHeaderRead::Legacy(_) | IndexHeaderRead::Malformed => {
+            IndexHeaderRead::Absent | IndexHeaderRead::Malformed => {
                 panic!("query-index header must be present and valid")
             }
         }
@@ -14297,6 +14269,13 @@ mod tests {
         let mut batch = store.buffered_batch();
         batch.insert(keyspace, key, value);
         store.commit_fjall_batch(batch).unwrap();
+    }
+
+    /// Cuts the last byte of the last block in which a keyspace has rows.
+    fn damage_test_block(keyspace: &Keyspace) {
+        let stored = keyspace.plain().pop().unwrap();
+        let (key, value) = stored.iter().last().unwrap().into_inner().unwrap();
+        stored.insert(key, &value[..value.len() - 1]).unwrap();
     }
 
     fn remove_test_key(store: &GraphStore, keyspace: &Keyspace, key: impl Into<ByteView>) {
@@ -14445,7 +14424,7 @@ mod tests {
 
         let graph = hash_term(&named("urn:test:qv2:size:graph"));
         let query_graph = QueryTermId(0);
-        let mut batch = store.buffered_batch();
+        let mut batch = store.db.batch();
         batch.insert(
             &term_to_query,
             graph.to_be_bytes(),
@@ -14583,16 +14562,12 @@ mod tests {
         assert_eq!(1, stats.qv_admission_checks);
         assert_eq!(5, stats.qv_counter_reads);
 
-        stage_test_value(
-            &store,
-            &store.qv2_meta,
-            IndexCounterKey::GraphPredicate(
-                test_query_id(&store, quad.graph),
-                test_query_id(&store, quad.predicate),
-            )
-            .bytes(),
-            [0_u8],
-        );
+        let counts = store.qv2_meta.plain().pop().unwrap();
+        let (block, whole) = counts.first_key_value().unwrap().into_inner().unwrap();
+        assert_eq!(block[0], QV_GP_TAG);
+        counts
+            .insert(block.clone(), &whole[..whole.len() - 1])
+            .unwrap();
         let view = StoreReadView::new(&store);
         assert_eq!(
             None,
@@ -14833,12 +14808,8 @@ mod tests {
         } else {
             (second, first)
         };
-        stage_test_value(
-            &store,
-            &store.qv2_gspo,
-            gspo_key(test_query_quad(&store, corrupt)),
-            [1_u8],
-        );
+        assert_ne!(first, corrupt);
+        damage_test_block(&store.qv2_gspo);
 
         let view = StoreReadView::with_read_mode(&store, QueryReadMode::ForceQv);
         let context = ReadContext::default();
@@ -15322,41 +15293,27 @@ mod tests {
             spog_key(test_query_quad(&store, quad)),
             Vec::<u8>::new(),
         );
-        stage_test_value(
-            &store,
-            &store.qv2_posg,
-            posg_key(test_query_quad(&store, quad)),
-            vec![1],
-        );
+        damage_test_block(&store.qv2_posg);
         assert_eq!(
             store.query_index_status().unwrap().state,
             QueryIndexState::Failed("ready-status-mismatch".to_owned())
         );
 
+        store.qv2_posg.clear().unwrap();
         stage_test_value(
             &store,
             &store.qv2_posg,
             posg_key(test_query_quad(&store, quad)),
             Vec::<u8>::new(),
         );
-        remove_test_key(
-            &store,
-            &store.qv2_spog,
-            spog_key(test_query_quad(&store, quad)),
-        );
-        stage_test_value(&store, &store.qv2_spog, vec![0; 31], Vec::<u8>::new());
+        let stray = &store.qv2_spog.plain()[0];
+        stray.insert(vec![1; 31], Vec::<u8>::new()).unwrap();
         assert_eq!(
             store.query_index_status().unwrap().state,
             QueryIndexState::Failed("ready-status-mismatch".to_owned())
         );
 
-        remove_test_key(&store, &store.qv2_spog, vec![0; 31]);
-        stage_test_value(
-            &store,
-            &store.qv2_spog,
-            spog_key(test_query_quad(&store, quad)),
-            Vec::<u8>::new(),
-        );
+        stray.remove(vec![1; 31]).unwrap();
         stage_test_value(&store, &store.qv2_meta, QV_TOTAL_KEY, 2u64.to_be_bytes());
         assert_eq!(
             store.query_index_status().unwrap().state,
@@ -15560,9 +15517,8 @@ mod tests {
         };
 
         stage_test_value(&store, &store.qv2_gpos, gpos_key(extra), Vec::<u8>::new());
-        stage_test_value(&store, &store.qv2_gpos, gpos_key(query_quad), vec![1]);
+        remove_test_key(&store, &store.qv2_gpos, gpos_key(query_quad));
         remove_test_key(&store, &store.qv2_spog, spog_key(query_quad));
-        stage_test_value(&store, &store.qv2_posg, vec![0; 31], Vec::<u8>::new());
         stage_test_value(&store, &store.qv2_meta, QV_TOTAL_KEY, vec![0; 7]);
         stage_test_value(&store, &store.qv2_meta, vec![b'Z'], 0u64.to_be_bytes());
         stage_test_value(&store, &store.qv2_meta, vec![b'G', 0], 0u64.to_be_bytes());
@@ -15579,9 +15535,7 @@ mod tests {
         for problem in [
             "source-gpos-missing-or-nonempty",
             "source-spog-missing-or-nonempty",
-            "qv-gpos-value-nonempty",
             "qv-query-id-mapping-missing",
-            "qv-posg-key-length",
             "meta-counter-value-length",
             "meta-unknown-tag",
             "meta-counter-key-length",
@@ -15589,6 +15543,9 @@ mod tests {
         ] {
             assert_index_problem(&report, problem);
         }
+        damage_test_block(&store.qv2_ospg);
+        let report = store.verify_query_indexes(false).unwrap();
+        assert_index_problem(&report, "index-block-damaged");
     }
 
     #[test]

@@ -196,7 +196,7 @@ fn catalog_b17() {
             store.update_receipt(&failed).unwrap();
         }
         "expired" => {
-            for id in 2..=RECEIPT_RETENTION + 2 {
+            for id in 2..=super::receipts::RECEIPT_SLOTS as usize + 2 {
                 stage_receipt(&store, &receipt(id, true));
             }
             expired = store.mutation_receipt(&first.id).unwrap().is_none();
