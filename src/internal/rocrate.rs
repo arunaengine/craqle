@@ -2975,6 +2975,15 @@ static CONTEXT_TERMS: LazyLock<HashMap<&'static str, serde_json::Map<String, ser
         .collect()
     });
 
+/// The terms of the embedded contexts that change how all others are read.
+static CONTEXT_KEYWORDS: LazyLock<HashMap<&'static str, Vec<String>>> = LazyLock::new(|| {
+    let contexts = CONTEXT_TERMS.iter().map(|(url, terms)| {
+        let keywords = terms.keys().filter(|term| term.starts_with('@'));
+        (*url, keywords.cloned().collect())
+    });
+    contexts.collect()
+});
+
 /// Replaces top-level embedded contexts with the definitions this document can use.
 /// Unused definitions cannot change expansion, and each full context has thousands.
 fn inline_used_context(document: &mut serde_json::Value) {
@@ -3015,11 +3024,13 @@ fn inline_used_context(document: &mut serde_json::Value) {
 fn used_context(url: &str, used: &HashSet<String>) -> Option<serde_json::Value> {
     let terms = CONTEXT_TERMS.get(url)?;
     let mut kept = serde_json::Map::new();
-    let mut pending = terms
-        .keys()
-        .filter(|term| term.starts_with('@') || used.contains(term.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
+    // A document uses few of the many terms, so its own names are looked up.
+    let mut pending = CONTEXT_KEYWORDS.get(url).cloned().unwrap_or_default();
+    pending.extend(
+        used.iter()
+            .filter(|term| terms.contains_key(*term))
+            .cloned(),
+    );
     // A kept definition may name its IRI through another term used as a prefix.
     while let Some(term) = pending.pop() {
         if kept.contains_key(&term) {
