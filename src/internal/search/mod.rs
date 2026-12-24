@@ -2509,7 +2509,9 @@ impl SearchIndex {
         // Durable failures are reported after independent bounded work drains;
         // otherwise one bad item can hide a healthy inactive generation.
         if pass.progress.remaining && (pass.progress.covered != 0 || pass.advanced) {
-            pass.progress.failures.clear();
+            pass.progress
+                .failures
+                .retain(|failure| failure.retry_at_ms == 0);
         }
         Ok(pass.progress)
     }

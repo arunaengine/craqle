@@ -936,6 +936,15 @@ fn leftover_entries_counted() {
     assert_eq!(found(&mut index, "rebuildneedle1"), 1);
 }
 
+/// A flush that waits for the work up to this token, and where its answer arrives.
+fn waiting_flush(target: u64) -> (Vec<crate::FlushRequest>, mpsc::Receiver<crate::SearchReply>) {
+    let (reply, answer) = mpsc::channel();
+    match crate::SearchWorkerMessage::flush_reply(reply, target) {
+        crate::SearchWorkerMessage::Flush(waiter) => (vec![waiter], answer),
+        _ => unreachable!(),
+    }
+}
+
 /// A flush gets the error of a graph with a too large text also while other documents of the graph
 /// keep changing. The graph stays in the queue and comes in once there is room.
 #[test]
@@ -947,13 +956,7 @@ fn busy_graph_fails() {
     crate::flush_search_queue(&store, &index).unwrap();
     let room = std::mem::replace(&mut index.prepared_bytes, 16 * 1_024);
     let (target, _) = store.ensure_reindex(&graph).unwrap();
-    let (reply, answer) = mpsc::channel();
-    let crate::SearchWorkerMessage::Flush(waiter) =
-        crate::SearchWorkerMessage::flush_reply(reply, target)
-    else {
-        unreachable!()
-    };
-    let mut pending = vec![waiter];
+    let (mut pending, answer) = waiting_flush(target);
     let mut failed = 0;
     for number in 0..2 * MAX_RETRY_ATTEMPTS {
         write_text(&store, &graph, (1, &format!("edit{number}")));
@@ -970,6 +973,45 @@ fn busy_graph_fails() {
     assert_eq!(failed, 2, "the first failure is tried again");
     index.prepared_bytes = room;
     crate::flush_search_queue(&store, &index).unwrap();
+}
+
+/// Of two graphs with a too large text and changing documents, each fails while the other one makes
+/// progress. A flush gets that error as well.
+#[test]
+fn alternating_failures_settle() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let graphs = [RAW_GRAPH, "urn:test:second"].map(GraphId::new);
+    store.create_graph(&graphs[1]).unwrap();
+    // A graph is indexed in the order of the ids, so the large text comes last.
+    let mut subjects = [0, 1];
+    subjects.sort_by_key(|number| {
+        let name = format!("urn:test:rebuild-writes#s{number}");
+        crate::store::hash_term(&EncodedTerm::from_subject_id(&name))
+    });
+    let [small, large] = subjects;
+    for graph in &graphs {
+        write_needle(&store, graph, small);
+        write_text(&store, graph, (large, &"word ".repeat(1_000)));
+    }
+    crate::flush_search_queue(&store, &index).unwrap();
+    index.prepared_bytes = 16 * 1_024;
+    // The first graph is one pass ahead of the second one.
+    store.ensure_reindex(&graphs[0]).unwrap();
+    index.drain_queues(&store, whole_queue(&store)).unwrap();
+    let (target, _) = store.ensure_reindex(&graphs[1]).unwrap();
+    let (mut pending, answer) = waiting_flush(target);
+    for number in 0..3 {
+        for graph in &graphs {
+            write_text(&store, graph, (small, &format!("edit{number}")));
+        }
+        let mut request = whole_queue(&store);
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        crate::settle_search_failures(&mut pending, &progress.failures);
+        assert_eq!(pending.is_empty(), number == 2, "pass {number}");
+    }
+    assert!(matches!(answer.try_recv(), Ok(Err(_))));
 }
 
 /// A graph that is deleted just before its finished rebuild is published fails no pass.
