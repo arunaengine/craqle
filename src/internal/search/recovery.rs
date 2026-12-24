@@ -2565,26 +2565,38 @@ fn wait_until(done: impl Fn() -> bool, what: &str) {
     }
 }
 
-/// While a rebuild is pending, no pass goes on to work that came after its beginning.
+/// While a rebuild is pending, no pass goes on to work that came after its beginning, unless a graph
+/// that cannot be indexed keeps the rebuild from its end anyway.
 #[test]
 fn rebuild_pass_bounded() {
-    let dir = tempdir().unwrap();
-    let (store, index) = first_rebuild(dir.path());
-    drain_all(&index, &store);
-    assert!(rebuild_bound(&store));
-    write_needles(&store, 0..20);
-    let later = store.clone();
-    let mut first = true;
-    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
-        if std::mem::take(&mut first) {
-            write_needles(&later, 20..50);
+    for stuck in [false, true] {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = first_rebuild(dir.path());
+        Arc::get_mut(&mut index).unwrap().prepared_bytes = 1 << 20;
+        if stuck {
+            let large = queue_graph(&store, 0, 0);
+            write_text(&store, &large, (0, &"word ".repeat(200_000)));
         }
-    }));
-    let mut request = whole_queue(&store);
-    let target = request.bound.max_token;
-    request.control.overlap = Some(Duration::ZERO);
-    let progress = index.drain_queues(&store, request).unwrap();
-    assert_eq!((progress.covered, progress.recovery), (20, target));
+        for _ in 0..8 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        assert!(rebuild_bound(&store));
+        assert_eq!(store.has_search_failures().unwrap(), stuck);
+        write_needles(&store, 0..20);
+        let later = store.clone();
+        let mut first = true;
+        *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+            if std::mem::take(&mut first) {
+                write_needles(&later, 20..50);
+            }
+        }));
+        let mut request = whole_queue(&store);
+        let target = request.bound.max_token;
+        request.control.overlap = Some(Duration::ZERO);
+        let progress = index.drain_queues(&store, request).unwrap();
+        assert_eq!(progress.covered, if stuck { 50 } else { 20 });
+        assert_eq!(progress.recovery > target, stuck);
+    }
 }
 
 /// A rebuild ends although two documents that are indexed already change again in each pass.

@@ -2935,8 +2935,10 @@ impl SearchIndex {
             hook();
         }
         let coverage = store.search_coverage()?;
-        if coverage.is_some_and(|coverage| coverage.rebuild.is_some()) {
-            // A rebuild ends sooner when no pass takes in what came after its beginning.
+        if coverage.is_some_and(|coverage| coverage.rebuild.is_some())
+            && !store.has_search_failures()?
+        {
+            // A rebuild that can end does so sooner when no pass takes in what came after it began.
             request.control.overlap = None;
         }
         if !self.pin_view().bound
