@@ -328,6 +328,8 @@ struct ManifestState {
     hash: [u8; 32],
     epoch: u64,
     valid: bool,
+    /// Whether work up to the target is still queued.
+    owed: bool,
     digest_match: bool,
 }
 
@@ -1670,7 +1672,8 @@ impl SearchIndex {
         let mut generations = GenerationView::default();
         let mut hash = [0u8; 32];
         let mut count = 0u64;
-        let mut valid = snapshot.oldest_owed()?.is_none_or(|owed| owed > target);
+        let owed = snapshot.oldest_owed()?.is_some_and(|owed| owed <= target);
+        let mut valid = !owed;
         let mut after = None;
         loop {
             let page = store.scan_search_manifest(
@@ -1735,6 +1738,7 @@ impl SearchIndex {
             hash,
             epoch: digest.epoch,
             valid,
+            owed,
             digest_match: digest.count == count && digest.hash == hash,
         })
     }
@@ -1778,6 +1782,12 @@ impl SearchIndex {
             || current.is_none_or(|coverage| coverage.rebuild.is_some());
         let (count, hash, epoch, generations) = if full_scan {
             let manifest = self.load_manifest(store, target)?;
+            // Work that joined a running stage keeps an early place, so another pass takes it.
+            if manifest.owed {
+                return Err(SearchError::Store(
+                    crate::store::StoreError::InvalidSearchState("search-coverage-debt-remains"),
+                ));
+            }
             if !manifest.valid {
                 return Err(SearchError::Store(
                     crate::store::StoreError::InvalidSearchState(

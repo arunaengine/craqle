@@ -1265,6 +1265,49 @@ fn finish_failure_resumes() {
     assert!(raw_search(&index).unwrap().is_empty());
 }
 
+/// A store with one text whose new index is bound to its first rebuild.
+fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
+    let store = Arc::new(GraphStore::open(root.join("store")).unwrap());
+    let index = Arc::new(SearchIndex::open(root.join("search")).unwrap());
+    assert!(index.bind_store(&store).unwrap().is_some());
+    let graph = GraphId::new(RAW_GRAPH);
+    store.create_graph(&graph).unwrap();
+    write_needle(&store, &graph, 0);
+    (store, index)
+}
+
+/// Work that joins a graph while the first rebuild stages it is drained by the same flush.
+#[test]
+fn joined_work_drained() {
+    for reopened in [false, true] {
+        let dir = tempdir().unwrap();
+        let (mut store, mut index) = first_rebuild(dir.path());
+        while !store.has_search_stages().unwrap() {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        let graph = GraphId::new(RAW_GRAPH);
+        write_needle(&store, &graph, 1);
+        let mut batch = store.new_batch();
+        let term = EncodedTerm::from_named_node(&graph.0);
+        let term = store.lookup_term(&term).unwrap().unwrap();
+        store.enqueue_fts_reindex(&mut batch, term).unwrap();
+        store.commit(batch).unwrap();
+        if reopened {
+            store.persist().unwrap();
+            drop((store, index));
+            store = Arc::new(GraphStore::open(dir.path().join("store")).unwrap());
+            index = Arc::new(SearchIndex::open(dir.path().join("search")).unwrap());
+            index.bind_store(&store).unwrap();
+        }
+        let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+        worker.flush().unwrap();
+        assert!(!rebuild_bound(&store));
+        for needle in ["rebuildneedle0", "rebuildneedle1"] {
+            assert_eq!(1, index.search(needle, 8).unwrap().len(), "{needle}");
+        }
+    }
+}
+
 /// Indexes one crate, then adds a matching document with no scope, key, or identity.
 fn unaddressed_node(dir: &Path) -> (crate::CraqleNode, Vec<(String, String)>) {
     let graph = GraphId::new("urn:test:unaddressed");
