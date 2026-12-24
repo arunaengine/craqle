@@ -2,8 +2,10 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
+use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -58,6 +60,8 @@ const METADATA_ID: &str = "ro-crate-metadata.json";
 const EXPORT_CURSOR_VERSION: u8 = 1;
 const EXPORT_CURSOR_PREFIX: &str = "craqle-rocrate-page:";
 type TripleKey = (EncodedTerm, EncodedTerm, EncodedTerm);
+/// A predicate and an object of one subject.
+type SubjectPair = (EncodedTerm, EncodedTerm);
 
 fn root_id(graph_id: &GraphId) -> &str {
     graph_id.as_str()
@@ -326,6 +330,20 @@ impl CrateCtx {
     }
 }
 
+/// Subjects that one export holds. The triples of a large crate would take too much memory.
+const EXPORT_SUBJECTS: usize = 1_024;
+
+/// The visible triples that one export has read. Code that changes a crate has only a
+/// [`CrateCtx`] and reads the store.
+struct ExportCtx<'a> {
+    cx: &'a CrateCtx,
+    version: RoCrateVersion,
+    /// Whether the stored descriptor names a specification.
+    conforms: bool,
+    /// The root is held without its parts, which an export reads page by page.
+    read: RefCell<HashMap<String, Rc<[SubjectPair]>>>,
+}
+
 /// Replacement baseline: visible triples plus all triples for explicitly rewritten subjects.
 /// Unmentioned orphans remain untouched, while mentioned ones are replaced.
 struct ReplacementBase<'a> {
@@ -407,7 +425,7 @@ struct ExportView<'a> {
 /// Everything needed to render the root data entity of an export.
 struct RootExportView<'a> {
     graph_id: &'a GraphId,
-    triples: Vec<(EncodedTerm, EncodedTerm)>,
+    triples: &'a [SubjectPair],
     /// Every emitted data entity id that the root must declare through `hasPart`.
     has_part: Vec<String>,
     ctx: &'a ContextTermMap,
@@ -424,7 +442,7 @@ struct PartialViewEntities {
 /// Everything needed to render the metadata descriptor of an export.
 struct MetadataExportView<'a> {
     graph_id: &'a GraphId,
-    triples: Vec<(EncodedTerm, EncodedTerm)>,
+    triples: &'a [SubjectPair],
     ctx: &'a ContextTermMap,
     version: RoCrateVersion,
 }
@@ -474,47 +492,10 @@ impl RoCrateManager {
 
     pub(crate) fn crate_version(&self, graph_id: &GraphId) -> Result<RoCrateVersion, RoCrateError> {
         let cx = self.crate_ctx(graph_id)?;
-        let mut versions = self.live_specification_versions(&cx)?;
-        if let Some(raw_context) = self.engine.store().graph_context(graph_id)? {
-            let context: serde_json::Value = serde_json::from_str(&raw_context)?;
-            if let Some(version) = detect_context_version(&context)? {
-                versions.push(version);
-            }
-        }
-        resolve_version_evidence(versions)
-    }
-
-    fn live_specification_versions(
-        &self,
-        cx: &CrateCtx,
-    ) -> Result<Vec<RoCrateVersion>, RoCrateError> {
-        let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
-        let mut versions = Vec::new();
-
-        for subject_id in [METADATA_ID, cx.root_id()] {
-            for (predicate, object) in self.stored_subject_triples(cx, subject_id)? {
-                ensure_non_star(&predicate)?;
-                ensure_non_star(&object)?;
-                if predicate != conforms_to {
-                    continue;
-                }
-                if let Some(iri) = object.to_named_node()
-                    && let Some(version) = spec_version(iri.as_str())?
-                {
-                    versions.push(version);
-                }
-            }
-        }
-
-        Ok(versions)
-    }
-
-    fn metadata_conforms(&self, cx: &CrateCtx) -> Result<bool, RoCrateError> {
-        let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
-        Ok(self
-            .stored_subject_triples(cx, METADATA_ID)?
-            .into_iter()
-            .any(|(predicate, _)| predicate == conforms_to))
+        let descriptor = self.stored_subject_triples(&cx, METADATA_ID)?;
+        let root = self.stored_subject_triples(&cx, cx.root_id())?;
+        let raw_context = self.engine.store().graph_context(graph_id)?;
+        stored_version([&descriptor, &root], raw_context.as_deref())
     }
 
     /// Create the RO-Crate that `request` describes. Its policy comes with the settings.
@@ -1572,38 +1553,21 @@ impl RoCrateManager {
         Ok(store.triples_for_subject(graph_tid, subject_tid)?)
     }
 
-    /// Read visible root triples while filtering the separately paged `hasPart` fan-out in storage.
-    fn root_without_parts(
-        &self,
-        cx: &CrateCtx,
-    ) -> Result<Vec<(EncodedTerm, EncodedTerm)>, RoCrateError> {
+    /// Read stored root triples while filtering the separately paged `hasPart` fan-out in storage.
+    fn root_without_parts(&self, cx: &CrateCtx) -> Result<Vec<SubjectPair>, RoCrateError> {
+        let store = self.engine.store();
         let (Some(graph_tid), Some(subject_tid)) =
-            (cx.graph_tid, self.visible_subject_tid(cx, cx.root_id())?)
+            (cx.graph_tid, store.lookup_term(&cx.root_term())?)
         else {
             return Ok(Vec::new());
         };
-        let store = self.engine.store();
         let has_part = EncodedTerm::from_named_node(&vocab::schema_has_part());
-        let triples = match store.lookup_term(&has_part)? {
+        Ok(match store.lookup_term(&has_part)? {
             Some(excluded) => {
                 store.triples_excluding_predicate(graph_tid, subject_tid, excluded)?
             }
             None => store.triples_for_subject(graph_tid, subject_tid)?,
-        };
-        Ok(cx.retain_visible(triples))
-    }
-
-    /// Return the visible interned subject id, preserving blank-node encoding.
-    fn visible_subject_tid(
-        &self,
-        cx: &CrateCtx,
-        subject_id: &str,
-    ) -> Result<Option<TermId>, RoCrateError> {
-        let subject = encoded_subject(subject_id);
-        if cx.hides(&subject) {
-            return Ok(None);
-        }
-        Ok(self.engine.store().lookup_term(&subject)?)
+        })
     }
 
     fn has_part_link(&self, cx: &CrateCtx, link: HasPartLink<'_>) -> Result<bool, RoCrateError> {
@@ -1624,19 +1588,64 @@ impl RoCrateManager {
         )
     }
 
+    /// Reads the descriptor and the root, which each export needs.
+    fn export_ctx<'a>(
+        &self,
+        cx: &'a CrateCtx,
+        raw_context: Option<&str>,
+    ) -> Result<ExportCtx<'a>, RoCrateError> {
+        let descriptor = self.stored_subject_triples(cx, METADATA_ID)?;
+        let root = self.root_without_parts(cx)?;
+        let version = stored_version([&descriptor, &root], raw_context)?;
+        let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
+        let conforms = (descriptor.iter()).any(|(predicate, _)| *predicate == conforms_to);
+        let subjects = [(METADATA_ID, descriptor), (cx.root_id(), root)];
+        let read = subjects.map(|(id, triples)| {
+            let triples = match cx.hides(&encoded_subject(id)) {
+                true => Vec::new(),
+                false => cx.retain_visible(triples),
+            };
+            (id.to_owned(), triples.into())
+        });
+        Ok(ExportCtx {
+            cx,
+            version,
+            conforms,
+            read: RefCell::new(HashMap::from(read)),
+        })
+    }
+
+    /// The visible triples of a subject, which a small export reads once.
+    fn export_triples(
+        &self,
+        export: &ExportCtx<'_>,
+        subject_id: &str,
+    ) -> Result<Rc<[SubjectPair]>, RoCrateError> {
+        if let Some(triples) = export.read.borrow().get(subject_id) {
+            return Ok(Rc::clone(triples));
+        }
+        let triples: Rc<[SubjectPair]> = self.subject_triples(export.cx, subject_id)?.into();
+        let mut read = export.read.borrow_mut();
+        if read.len() < EXPORT_SUBJECTS {
+            read.insert(subject_id.to_owned(), Rc::clone(&triples));
+        }
+        Ok(triples)
+    }
+
     fn build_export_view(
         &self,
-        cx: &CrateCtx,
+        export: &ExportCtx<'_>,
         view: ExportView<'_>,
     ) -> Result<RoCrate, RoCrateError> {
+        let cx = export.cx;
         let metadata = export_metadata_descriptor(MetadataExportView {
             graph_id: &cx.graph,
-            triples: self.subject_triples(cx, METADATA_ID)?,
+            triples: &self.export_triples(export, METADATA_ID)?,
             ctx: view.ctx,
             version: view.version,
         })?;
 
-        let extra = self.collect_view_entities(cx, view.page_entities)?;
+        let extra = self.collect_view_entities(export, view.page_entities)?;
         let mut has_part = Vec::new();
         for entity in view.page_entities {
             ensure_non_star(entity)?;
@@ -1646,7 +1655,7 @@ impl RoCrateManager {
         }
         let mut entities = Vec::with_capacity(extra.contextual.len() + extra.artifacts.len());
         for subject_id in extra.contextual.iter().chain(extra.artifacts.iter()) {
-            let triples = self.subject_triples(cx, subject_id)?;
+            let triples = self.export_triples(export, subject_id)?;
             if triples.is_empty() {
                 continue;
             }
@@ -1655,12 +1664,12 @@ impl RoCrateManager {
             if extra.artifacts.contains(subject_id) {
                 has_part.push(subject_id.clone());
             }
-            entities.push(export_graph_entity(subject_id, triples, view.ctx)?);
+            entities.push(export_graph_entity(subject_id, &triples, view.ctx)?);
         }
 
         let root = export_root_entity(RootExportView {
             graph_id: &cx.graph,
-            triples: self.root_without_parts(cx)?,
+            triples: &self.export_triples(export, cx.root_id())?,
             has_part,
             ctx: view.ctx,
             version: view.version,
@@ -1680,11 +1689,11 @@ impl RoCrateManager {
             if subject_id == cx.root_id() || subject_id == METADATA_ID {
                 continue;
             }
-            let triples = self.subject_triples(cx, &subject_id)?;
+            let triples = self.export_triples(export, &subject_id)?;
             if triples.is_empty() {
                 continue;
             }
-            graph.push(export_graph_entity(&subject_id, triples, view.ctx)?);
+            graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
         }
 
         Ok(RoCrate {
@@ -1700,8 +1709,7 @@ impl RoCrateManager {
         render: ExportRender<'_>,
     ) -> Result<String, RoCrateError> {
         let raw_context = self.engine.store().graph_context(&cx.graph)?;
-        let version = self.crate_version(&cx.graph)?;
-        let metadata_conforms = self.metadata_conforms(cx)?;
+        let export = self.export_ctx(cx, raw_context.as_deref())?;
         let raw_license = match self.engine.store().graph_license(&cx.graph)? {
             Some((raw, digest)) if digest == self.graph_digest(cx)? => {
                 Some(serde_json::from_str(&raw)?)
@@ -1710,15 +1718,15 @@ impl RoCrateManager {
         };
         let ctx = ContextTermMap::from_raw(raw_context.as_deref());
         let rocrate = self.build_export_view(
-            cx,
+            &export,
             ExportView {
                 page_entities: render.page_entities,
                 ctx: &ctx,
-                version,
+                version: export.version,
             },
         )?;
         let mut document = serde_json::to_value(&rocrate)?;
-        if !metadata_conforms
+        if !export.conforms
             && let Some(metadata) = document
                 .get_mut("@graph")
                 .and_then(serde_json::Value::as_array_mut)
@@ -1731,13 +1739,12 @@ impl RoCrateManager {
         {
             metadata.remove("conformsTo");
         }
+        let license = EncodedTerm::from_named_node(&vocab::schema_license());
         let license_values = self
-            .subject_triples(cx, cx.root_id())?
-            .into_iter()
-            .filter(|(predicate, _)| {
-                predicate == &EncodedTerm::from_named_node(&vocab::schema_license())
-            })
-            .map(|(_, object)| serde_json::to_value(value_from_term(&object)))
+            .export_triples(&export, cx.root_id())?
+            .iter()
+            .filter(|(predicate, _)| *predicate == license)
+            .map(|(_, object)| serde_json::to_value(value_from_term(object)))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(root) = document
             .get_mut("@graph")
@@ -2008,9 +2015,10 @@ impl RoCrateManager {
 
     fn collect_view_entities(
         &self,
-        cx: &CrateCtx,
+        export: &ExportCtx<'_>,
         page_entities: &[EncodedTerm],
     ) -> Result<PartialViewEntities, RoCrateError> {
+        let cx = export.cx;
         let page_subjects: HashSet<String> = page_entities
             .iter()
             .filter_map(encoded_reference_value)
@@ -2028,15 +2036,11 @@ impl RoCrateManager {
                 continue;
             }
 
-            let references = if subject_id == cx.root_id() {
-                self.root_without_parts(cx)?
-            } else {
-                self.subject_triples(cx, &subject_id)?
-            };
+            let references = self.export_triples(export, &subject_id)?;
             let is_resource_descriptor = triples_have_type(&references, PROF_DESCRIPTOR_IRI);
 
-            for (predicate, object) in references {
-                let Some(candidate_id) = encoded_reference_value(&object) else {
+            for (predicate, object) in references.iter() {
+                let Some(candidate_id) = encoded_reference_value(object) else {
                     continue;
                 };
                 if candidate_id == cx.root_id()
@@ -2046,12 +2050,12 @@ impl RoCrateManager {
                     continue;
                 }
 
-                let triples = self.subject_triples(cx, &candidate_id)?;
+                let triples = self.export_triples(export, &candidate_id)?;
                 if triples.is_empty() {
                     continue;
                 }
                 let is_profile_artifact = is_resource_descriptor
-                    && predicate == has_artifact
+                    && *predicate == has_artifact
                     && (triples_have_type(&triples, "File")
                         || triples_have_type(&triples, "MediaObject"));
                 let inserted = if is_profile_artifact {
@@ -2477,6 +2481,30 @@ fn is_version_segment(version: &str) -> bool {
         bytes.next().is_some_and(|byte| byte.is_ascii_digit())
             && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+'))
     })
+}
+
+/// The version named by the stored triples of the descriptor and the root and by the context.
+fn stored_version(
+    subjects: [&[SubjectPair]; 2],
+    raw_context: Option<&str>,
+) -> Result<RoCrateVersion, RoCrateError> {
+    let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
+    let mut versions = Vec::new();
+    for (predicate, object) in subjects.into_iter().flatten() {
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        if *predicate == conforms_to
+            && let Some(iri) = object.to_named_node()
+            && let Some(version) = spec_version(iri.as_str())?
+        {
+            versions.push(version);
+        }
+    }
+    if let Some(raw_context) = raw_context {
+        let context: serde_json::Value = serde_json::from_str(raw_context)?;
+        versions.extend(detect_context_version(&context)?);
+    }
+    resolve_version_evidence(versions)
 }
 
 fn resolve_version_evidence(
@@ -3542,19 +3570,19 @@ fn export_metadata_descriptor(
     let mut dynamic = HashMap::new();
 
     for (predicate, object) in view.triples {
-        ensure_non_star(&predicate)?;
-        ensure_non_star(&object)?;
-        let key = predicate_key(&predicate, view.ctx);
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(&object) {
+                if let Some(value) = object_node_value(object) {
                     type_terms.push(value);
                 }
             }
-            "conformsTo" => conforms_to = Some(id_from_term(&object)),
-            "about" => about = Some(id_from_term(&object)),
+            "conformsTo" => conforms_to = Some(id_from_term(object)),
+            "about" => about = Some(id_from_term(object)),
             _ => {
-                let value = context_value(view.ctx, &key, &object);
+                let value = context_value(view.ctx, &key, object);
                 insert_entity_value(&mut dynamic, key, value);
             }
         }
@@ -3579,22 +3607,22 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
     let mut dynamic = HashMap::new();
 
     for (predicate, object) in view.triples {
-        ensure_non_star(&predicate)?;
-        ensure_non_star(&object)?;
-        let key = predicate_key(&predicate, view.ctx);
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(&object) {
+                if let Some(value) = object_node_value(object) {
                     type_terms.push(value);
                 }
             }
-            "name" => name = Some(literal_string(&object)?),
-            "description" => description = Some(literal_string(&object)?),
-            "datePublished" => date_published = Some(literal_string(&object)?),
-            "license" => license = Some(license_from_term(&object)),
+            "name" => name = Some(literal_string(object)?),
+            "description" => description = Some(literal_string(object)?),
+            "datePublished" => date_published = Some(literal_string(object)?),
+            "license" => license = Some(license_from_term(object)),
             "hasPart" => {}
             _ => {
-                let value = context_value(view.ctx, &key, &object);
+                let value = context_value(view.ctx, &key, object);
                 insert_entity_value(&mut dynamic, key, value);
             }
         }
@@ -3629,24 +3657,24 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
 
 fn export_graph_entity(
     subject_id: &str,
-    triples: Vec<(EncodedTerm, EncodedTerm)>,
+    triples: &[SubjectPair],
     ctx: &ContextTermMap,
 ) -> Result<GraphVector, RoCrateError> {
     let mut type_terms = Vec::new();
     let mut dynamic = HashMap::new();
 
     for (predicate, object) in triples {
-        ensure_non_star(&predicate)?;
-        ensure_non_star(&object)?;
-        let key = predicate_key(&predicate, ctx);
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        let key = predicate_key(predicate, ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(&object) {
+                if let Some(value) = object_node_value(object) {
                     type_terms.push(value);
                 }
             }
             _ => {
-                let value = context_value(ctx, &key, &object);
+                let value = context_value(ctx, &key, object);
                 insert_entity_value(&mut dynamic, key, value);
             }
         }
