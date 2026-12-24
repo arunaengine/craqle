@@ -1383,9 +1383,9 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.14"
+version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f4c75492d92a9ef4d26223a3d35070a9a652e5ad0c8bec7af0fdea63797c344"
+checksum = "9fea034181078c31c063a33da129bf8e36b8f9fbcf1441f5136e9c627a4c99a4"
 dependencies = [
  "libc",
  "log",
@@ -1882,9 +1882,9 @@ dependencies = [
 
 [[package]]
 name = "indoc"
-version = "2.0.8"
+version = "2.0.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a37b2691796cffeb8a8cd305ac66e65841559f147f4e63231d0eafa4db5384d1"
+checksum = "76e7217d10630ccd0e2f599fb4093264334839c620648a103ac60b863438b05d"
 dependencies = [
  "rustversion",
 ]
@@ -2257,9 +2257,9 @@ checksum = "574b0cd5e90ee2ba03a66d0611fc9a09c9a0c28b2ecc2dc8a181dd31a53ca5d7"
 
 [[package]]
 name = "keccak"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8"
+checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -3267,9 +3267,9 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plist"
-version = "1.10.5"
+version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb7a42747bbcc4374e6922a15040dccacf720e4ce48a77e668f7116b9aa19a0a"
+checksum = "24b7d8d5181a0c291c2d97c98490da4bc3bd8968c4826523d80f6f5b04e60a0e"
 dependencies = [
  "base64 0.23.1",
  "indexmap",
@@ -4523,9 +4523,9 @@ dependencies = [
 
 [[package]]
 name = "siphasher"
-version = "1.0.5"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "sketches-ddsketch"
