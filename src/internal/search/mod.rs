@@ -4237,7 +4237,9 @@ fn failure_class(error: &SearchError) -> FailureClass {
         SearchError::Store(crate::store::StoreError::InvalidSearchState(code))
             if matches!(
                 *code,
-                "search-diagnostics-missing" | "search-diagnostics-stale"
+                "search-diagnostics-missing"
+                    | "search-diagnostics-stale"
+                    | "search-stage-tombstoned"
             ) =>
         {
             FailureClass::ItemRetryable

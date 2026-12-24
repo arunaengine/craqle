@@ -873,6 +873,66 @@ fn deletion_meanwhile_passed() {
     assert!(store.drain_fts_queue(1).unwrap().is_empty());
 }
 
+/// A graph that is deleted just before its finished rebuild is published fails no pass.
+#[test]
+fn deleted_rebuild_passed() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let gone = queue_graph(&store, 0, 0);
+    index.arm_stage_gate();
+    let passed = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            (0..10).try_for_each(|_| index.drain_queues(&store, whole_queue(&store)).map(drop))
+        });
+        index.await_stage_gate();
+        store.delete_graph(&gone).unwrap();
+        store.set_graph_tombstone(&gone).unwrap();
+        index.release_stage_gate();
+        pass.join().unwrap()
+    });
+    passed.unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert!(index.search("rebuildneedle0", 8).unwrap().is_empty());
+}
+
+/// A graph that cannot be indexed and is queued again after a pass read its entry fails no pass.
+#[test]
+fn requeued_failure_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    let graphs = [0, 1].map(|number| queue_graph(&store, number, 0));
+    write_text(&store, &graphs[0], (0, &"word ".repeat(1_000)));
+    let guard = index.lock_graph(graphs[0].as_str());
+    let passed = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            let mut request = whole_queue(&store);
+            // Its page of the graphs holds the first one, and the next pass begins after it.
+            request.bound.chunk = 10;
+            index.drain_queues(&store, request)
+        });
+        // A pass notes where the next page begins once it read one, and then waits for the graph.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while index.scan_cursors.lock().unwrap().reindexes.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no page was read");
+            std::thread::yield_now();
+        }
+        let term = EncodedTerm::from_named_node(&graphs[0].0);
+        let mut batch = store.new_batch();
+        let term = store.lookup_term(&term).unwrap().unwrap();
+        store.enqueue_fts_reindex(&mut batch, term).unwrap();
+        store.commit(batch).unwrap();
+        drop(guard);
+        pass.join().unwrap()
+    });
+    let failures = passed.unwrap().failures;
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.retry_at_ms != u64::MAX)
+    );
+}
+
 /// A flush ends although its graph is staged for work that came after the flush.
 #[test]
 fn earlier_flush_ends() {

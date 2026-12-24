@@ -10228,17 +10228,15 @@ impl GraphStore {
         let graph_id = self
             .graph_id_for(&failure.state.id.graph)?
             .ok_or(StoreError::InvalidSearchState("search-stage-graph-missing"))?;
-        let current =
-            self.graphs
-                .get(graph_reindex_key(graph_id))?
-                .ok_or(StoreError::InvalidSearchState(
-                    "search-reindex-debt-missing",
-                ))?;
+        // Deleted or queued again since the pass read its entry, so another try follows.
+        let mut again = failure.state.clone();
+        (again.attempts, again.retry_at_ms) = (1, 0);
+        let Some(current) = self.graphs.get(graph_reindex_key(graph_id))? else {
+            return Ok(again);
+        };
         let tokens = decode_dirty_tokens(current.as_ref(), "graph reindex tokens")?;
         if failure.state.owed_from != tokens.oldest || failure.state.target != tokens.latest {
-            return Err(StoreError::InvalidSearchState(
-                "search-stage-failure-target",
-            ));
+            return Ok(again);
         }
         let cursor = QueueCursor {
             token: tokens.oldest,
