@@ -10870,8 +10870,9 @@ impl GraphStore {
         self.commit_fjall_batch(batch)
     }
 
+    /// Notes why a graph is left out, removes its stage and returns the note as it is stored.
     #[cfg(feature = "search")]
-    pub(crate) fn quarantine_search_failure(&self, failure: &StageFailure) -> Result<()> {
+    pub(crate) fn quarantine_search_failure(&self, failure: &StageFailure) -> Result<RetryState> {
         if !matches!(failure.state.id.kind, QueueKind::Reindex)
             || failure.state.id.subject.is_some()
         {
@@ -10899,6 +10900,7 @@ impl GraphStore {
             graph: graph_id,
             subject: None,
         };
+        let mut state = failure.state.clone();
         if let Some(value) = self.search_meta.get(search_failure_key(cursor))? {
             let existing: RetryState = postcard::from_bytes(value.as_ref())?;
             if existing.id != failure.state.id
@@ -10909,6 +10911,15 @@ impl GraphStore {
                 return Err(StoreError::InvalidSearchState(
                     "search-stage-failure-conflict",
                 ));
+            }
+        } else {
+            // A change that is newer than the stage found no note to clear, so another try follows.
+            let seen = failure.job.as_ref().map_or(state.target, |job| job.target);
+            for guard in self.graphs.prefix(graph_dirty_scope(graph_id)) {
+                let (_, value) = guard.into_inner()?;
+                if decode_dirty_tokens(value.as_ref(), "graph dirty tokens")?.latest > seen {
+                    (state.attempts, state.retry_at_ms) = (1, 0);
+                }
             }
         }
         let stage = self.stored_search_stage(&failure.state.id.graph)?;
@@ -10926,7 +10937,7 @@ impl GraphStore {
         batch.insert(
             &self.search_meta,
             search_failure_key(cursor),
-            postcard::to_allocvec(&failure.state)?,
+            postcard::to_allocvec(&state)?,
         );
         if let Some(stage) = stage {
             batch.remove(&self.search_meta, search_stage_key(&failure.state.id.graph));
@@ -10938,7 +10949,8 @@ impl GraphStore {
                 },
             )?;
         }
-        self.commit_fjall_batch(batch)
+        self.commit_fjall_batch(batch)?;
+        Ok(state)
     }
 
     #[cfg(feature = "search")]

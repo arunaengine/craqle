@@ -879,43 +879,79 @@ fn deleted_graphs_yield() {
     assert_eq!(found(&mut index, "rebuildneedle0"), 1);
 }
 
-/// A graph that a too large text kept out is indexed once that text is gone.
+/// A graph that a too large text kept out is indexed once that text is gone, also when it goes
+/// while the graph is still indexed from an older snapshot.
 #[test]
 fn corrected_graph_indexed() {
-    let dir = tempdir().unwrap();
-    let store = GraphStore::open(dir.path()).unwrap();
-    let graph = GraphId::new(RAW_GRAPH);
-    store.create_graph(&graph).unwrap();
-    write_text(&store, &graph, (0, &"word ".repeat(1_000)));
-    write_needle(&store, &graph, 1);
-    let mut index = SearchIndex::open_in_memory().unwrap();
-    index.prepared_bytes = 16 * 1_024;
-    index.bind_store(&store).unwrap();
-    let failures = (0..8).flat_map(|_| {
-        let progress = index.drain_queues(&store, whole_queue(&store));
-        progress.unwrap().failures
-    });
-    assert!(failures.last().unwrap().retry_at_ms == u64::MAX);
-
-    let large = EncodedTerm::from_subject_id("urn:test:rebuild-writes#s0");
-    let large = store.lookup_term(&large).unwrap();
-    let quads = store.quads_for_pattern(None, large, None, None).unwrap();
-    let clock = store.get_vector_clock(&graph).unwrap();
-    let mut batch = store.new_batch();
-    for quad in quads {
-        let witnessed = &clock;
-        let removal = crate::store::QuadRemove { quad, witnessed };
-        assert!(store.remove_quad(&mut batch, removal).unwrap());
-        let subject = crate::store::FtsSubject {
-            graph_id: quad.graph,
-            subject: quad.subject,
+    for noted in [true, false] {
+        let dir = tempdir().unwrap();
+        let store = GraphStore::open(dir.path()).unwrap();
+        let graph = GraphId::new(RAW_GRAPH);
+        store.create_graph(&graph).unwrap();
+        let subject = |number: u64| {
+            let name = format!("urn:test:rebuild-writes#s{number}");
+            store
+                .encode_term(&EncodedTerm::from_subject_id(&name))
+                .unwrap()
         };
-        store.enqueue_fts(&mut batch, subject).unwrap();
+        // A graph is indexed in the order of the ids, so the large text comes last.
+        let last = (0..12).max_by_key(|number| subject(*number)).unwrap();
+        for number in 0..12 {
+            match number == last {
+                true => write_text(&store, &graph, (number, &"word ".repeat(1_000))),
+                false => write_needle(&store, &graph, number),
+            }
+        }
+        let mut index = SearchIndex::open_in_memory().unwrap();
+        index.prepared_bytes = 16 * 1_024;
+        index.bind_store(&store).unwrap();
+        // So small a pass indexes only a part of the graph.
+        let pass = || {
+            let bound = QueueBound {
+                chunk: 25,
+                max_token: Some(store.current_dirty_token()),
+            };
+            let control = DrainControl::default();
+            let request = DrainRequest { bound, control };
+            index.drain_queues(&store, request).unwrap()
+        };
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: graph.clone(),
+        };
+        let begun = (0..300).any(|_| {
+            let failures = pass().failures;
+            let left_out = |failure: &DrainFailure| failure.retry_at_ms == u64::MAX;
+            match noted {
+                true => failures.iter().any(left_out),
+                false => store.search_stage(&request).unwrap().is_some(),
+            }
+        });
+        assert!(begun);
+
+        let quads = store.quads_for_pattern(None, Some(subject(last)), None, None);
+        let clock = store.get_vector_clock(&graph).unwrap();
+        let mut batch = store.new_batch();
+        for quad in quads.unwrap() {
+            let witnessed = &clock;
+            let removal = crate::store::QuadRemove { quad, witnessed };
+            assert!(store.remove_quad(&mut batch, removal).unwrap());
+            let subject = crate::store::FtsSubject {
+                graph_id: quad.graph,
+                subject: quad.subject,
+            };
+            store.enqueue_fts(&mut batch, subject).unwrap();
+        }
+        store.commit(batch).unwrap();
+        let ended = (0..300).any(|_| {
+            let progress = pass();
+            !progress.remaining && progress.failures.is_empty()
+        });
+        assert!(ended, "the graph stays out, noted before: {noted}");
+        let target = store.current_dirty_token();
+        index.complete_coverage(&store, target).unwrap();
+        assert_eq!(found(&mut index, "rebuildneedle"), 11);
     }
-    store.commit(batch).unwrap();
-    let target = drain_all(&index, &store);
-    index.complete_coverage(&store, target).unwrap();
-    assert_eq!(found(&mut index, "rebuildneedle1"), 1);
 }
 
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
