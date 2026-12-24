@@ -11400,12 +11400,12 @@ impl GraphStore {
         Ok(switches)
     }
 
-    /// Graph generations of every in-flight search stage of one index.
+    /// The generation of every staged graph of one index, and the token at which it is due.
     #[cfg(feature = "search")]
-    pub(crate) fn staged_search_generations(
+    pub(crate) fn staged_search_graphs(
         &self,
         index_id: [u8; 16],
-    ) -> Result<Vec<(GraphId, GenerationId)>> {
+    ) -> Result<Vec<(GraphId, GenerationId, u64)>> {
         let mut staged = Vec::new();
         for guard in self.search_meta.prefix([SEARCH_STAGE_PREFIX]) {
             let (key, value) = guard.into_inner()?;
@@ -11414,7 +11414,15 @@ impl GraphStore {
             }
             let stored = decode_search_stage(value.as_ref())?;
             if stored.format == SEARCH_META_FORMAT && stored.index_id == index_id {
-                staged.push((stored.job.graph, stored.job.generation));
+                // A deleted graph is not indexed further, so its stage ends with the deletion.
+                let deletion = graph_delete_key(decode_term_id(&key[1..], "search stage graph")?);
+                let due = match self.graphs.get(deletion)? {
+                    Some(tokens) => {
+                        decode_dirty_tokens(tokens.as_ref(), "graph delete tokens")?.oldest
+                    }
+                    None => stored.job.target,
+                };
+                staged.push((stored.job.graph, stored.job.generation, due));
             }
         }
         Ok(staged)

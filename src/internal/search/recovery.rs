@@ -800,20 +800,30 @@ fn staged_graphs_wait() {
         store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
         store.ensure_reindex(&graph).unwrap();
     }
+    // Each of these passes sees one row of the queue, and none stages a graph without room.
+    for _ in 0..120 {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 5;
+        index.drain_queues(&store, request).unwrap();
+        assert!(index.stage_bytes() <= index.prepared_bytes / 2 + STAGE_SOURCE_BYTES);
+    }
     drain_all(&index, &store);
     assert_eq!(found(&mut index, "rebuildneedle"), 100);
 }
 
-/// Runs passes up to the target until none is left to do, or says that they never end.
-fn passes_end(index: &SearchIndex, store: &GraphStore, target: u64) -> bool {
+/// Runs passes as a flush does it, or says that they never end. A pass may raise the target.
+fn passes_end(index: &SearchIndex, store: &GraphStore, mut target: u64) -> bool {
     (0..60).any(|_| {
         let bound = QueueBound {
             chunk: 500,
             max_token: Some(target),
         };
         let control = DrainControl::default();
-        let progress = index.drain_queues(store, DrainRequest { bound, control });
-        !progress.unwrap().remaining
+        let request = DrainRequest { bound, control };
+        let progress = index.drain_queues(store, request).unwrap();
+        let raised = progress.recovery.is_some_and(|recovery| recovery > target);
+        target = target.max(progress.recovery.unwrap_or(0));
+        !progress.remaining && !raised
     })
 }
 
@@ -843,40 +853,59 @@ fn rebuild_limit_equal() {
     assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
 }
 
-/// A flush ends although graphs that were deleted since hold all the room for staged ones.
+/// A flush ends although graphs that were deleted since hold all the room for staged ones, also
+/// when each pass finds more new graphs than it can stage.
 #[test]
 fn deleted_graphs_yield() {
-    let dir = tempdir().unwrap();
-    let (store, mut index) = settled(dir.path());
-    index.prepared_bytes = 16 * 1_024;
-    let graphs = (0..34).map(|number| GraphId::new(&format!("urn:test:held:{number}")));
-    let graphs: Vec<_> = graphs.collect();
-    for graph in &graphs {
-        store.create_graph(graph).unwrap();
-        write_needle(&store, graph, 0);
-        store.ensure_reindex(graph).unwrap();
-    }
-    let target = store.current_dirty_token();
-    // One pass reads only some of the graphs.
-    for _ in 0..2 {
-        index.drain_queues(&store, whole_queue(&store)).unwrap();
-    }
-    let staged = |graph: &&GraphId| {
-        let request = GenerationRequest {
-            index_id: index.index_id,
-            graph: (*graph).clone(),
+    for new in [0, 100] {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = settled(dir.path());
+        index.prepared_bytes = 16 * 1_024;
+        let graphs = (0..34).map(|number| GraphId::new(&format!("urn:test:held:{number}")));
+        let graphs: Vec<_> = graphs.collect();
+        for graph in &graphs {
+            store.create_graph(graph).unwrap();
+            write_needle(&store, graph, 0);
+            store.ensure_reindex(graph).unwrap();
+        }
+        let mut target = store.current_dirty_token();
+        // One pass reads only some of the graphs.
+        for _ in 0..2 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        let staged = |graph: &&GraphId| {
+            let request = GenerationRequest {
+                index_id: index.index_id,
+                graph: (*graph).clone(),
+            };
+            store.search_stage(&request).unwrap().is_some()
         };
-        store.search_stage(&request).unwrap().is_some()
-    };
-    let held: Vec<_> = graphs.iter().filter(staged).collect();
-    assert_eq!(held.len(), graphs.len() - 1);
-    for graph in held {
-        store.delete_graph(graph).unwrap();
+        let held: Vec<_> = graphs.iter().filter(staged).collect();
+        assert_eq!(held.len(), graphs.len() - 1);
+        for graph in held {
+            store.delete_graph(graph).unwrap();
+        }
+        let ended = (0..60).any(|round| {
+            for number in 0..new {
+                let graph = GraphId::new(&format!("urn:test:new:{round}:{number}"));
+                store.create_graph(&graph).unwrap();
+                write_needle(&store, &graph, 1);
+                store.ensure_reindex(&graph).unwrap();
+            }
+            let mut request = whole_queue(&store);
+            request.bound.max_token = Some(target);
+            let progress = index.drain_queues(&store, request).unwrap();
+            let raised = progress.recovery.is_some_and(|recovery| recovery > target);
+            target = target.max(progress.recovery.unwrap_or(0));
+            !progress.remaining && !raised
+        });
+        assert!(ended, "the flush never ends, {new} new graphs a pass");
+        if new == 0 {
+            drain_all(&index, &store);
+            assert_eq!(0, index.stage_bytes());
+            assert_eq!(found(&mut index, "rebuildneedle0"), 1);
+        }
     }
-    assert!(passes_end(&index, &store, target), "the flush never ends");
-    drain_all(&index, &store);
-    assert_eq!(0, index.stage_bytes());
-    assert_eq!(found(&mut index, "rebuildneedle0"), 1);
 }
 
 /// A graph that a too large text kept out is indexed once that text is gone, also when it goes
