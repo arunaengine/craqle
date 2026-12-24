@@ -885,6 +885,7 @@ fn deleted_graphs_yield() {
         for graph in held {
             store.delete_graph(graph).unwrap();
         }
+        let deletions = store.current_dirty_token();
         let ended = (0..60).any(|round| {
             for number in 0..new {
                 let graph = GraphId::new(&format!("urn:test:new:{round}:{number}"));
@@ -895,11 +896,17 @@ fn deleted_graphs_yield() {
             let mut request = whole_queue(&store);
             request.bound.max_token = Some(target);
             let progress = index.drain_queues(&store, request).unwrap();
+            assert!(progress.failures.is_empty(), "{:?}", progress.failures);
             let raised = progress.recovery.is_some_and(|recovery| recovery > target);
             target = target.max(progress.recovery.unwrap_or(0));
             !progress.remaining && !raised
         });
         assert!(ended, "the flush never ends, {new} new graphs a pass");
+        assert_eq!(
+            target, deletions,
+            "the flush covers the deletions and no more"
+        );
+        index.complete_coverage(&store, target).unwrap();
         if new == 0 {
             drain_all(&index, &store);
             assert_eq!(0, index.stage_bytes());
