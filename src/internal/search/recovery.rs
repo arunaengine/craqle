@@ -936,6 +936,42 @@ fn leftover_entries_counted() {
     assert_eq!(found(&mut index, "rebuildneedle1"), 1);
 }
 
+/// A flush gets the error of a graph with a too large text also while other documents of the graph
+/// keep changing. The graph stays in the queue and comes in once there is room.
+#[test]
+fn busy_graph_fails() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let graph = GraphId::new(RAW_GRAPH);
+    write_text(&store, &graph, (0, &"word ".repeat(1_000)));
+    crate::flush_search_queue(&store, &index).unwrap();
+    let room = std::mem::replace(&mut index.prepared_bytes, 16 * 1_024);
+    let (target, _) = store.ensure_reindex(&graph).unwrap();
+    let (reply, answer) = mpsc::channel();
+    let crate::SearchWorkerMessage::Flush(waiter) =
+        crate::SearchWorkerMessage::flush_reply(reply, target)
+    else {
+        unreachable!()
+    };
+    let mut pending = vec![waiter];
+    let mut failed = 0;
+    for number in 0..2 * MAX_RETRY_ATTEMPTS {
+        write_text(&store, &graph, (1, &format!("edit{number}")));
+        let mut request = whole_queue(&store);
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        failed += usize::from(!progress.failures.is_empty());
+        crate::settle_search_failures(&mut pending, &progress.failures);
+        if pending.is_empty() {
+            break;
+        }
+    }
+    assert!(matches!(answer.try_recv(), Ok(Err(_))), "no answer");
+    assert_eq!(failed, 2, "the first failure is tried again");
+    index.prepared_bytes = room;
+    crate::flush_search_queue(&store, &index).unwrap();
+}
+
 /// A graph that is deleted just before its finished rebuild is published fails no pass.
 #[test]
 fn deleted_rebuild_passed() {

@@ -870,6 +870,8 @@ struct FlushRequest {
     requested: u64,
     target: u64,
     recovery: Option<u64>,
+    /// Graphs that failed and were tried again at once, with the first token that they owe.
+    retried: HashSet<(GraphId, u64)>,
     control: search::queue::DrainControl,
     reply: mpsc::Sender<SearchReply>,
     _permit: Option<Arc<FlushPermit>>,
@@ -893,6 +895,7 @@ impl SearchWorkerMessage {
             requested: target,
             target,
             recovery: None,
+            retried: HashSet::new(),
             control: search::queue::DrainControl::default(),
             reply,
             _permit: None,
@@ -1020,6 +1023,7 @@ impl SearchUpdateWorker {
                 requested: target,
                 target,
                 recovery: None,
+                retried: HashSet::new(),
                 control,
                 reply,
                 _permit: Some(permit),
@@ -1111,10 +1115,13 @@ fn settle_search_failures(
         .filter_map(|failure| (failure.retry_at_ms != u64::MAX).then_some(failure.retry_at_ms))
         .min();
     let mut kept = Vec::new();
-    for request in pending.drain(..) {
-        let permanent = failures
-            .iter()
-            .find(|failure| failure.owed_from <= request.target && failure.retry_at_ms == u64::MAX);
+    for mut request in pending.drain(..) {
+        let permanent = failures.iter().find(|failure| {
+            let owed = (failure.graph.clone(), failure.owed_from);
+            failure.owed_from <= request.target
+                && (failure.retry_at_ms == u64::MAX
+                    || failure.retry_at_ms == 0 && !request.retried.insert(owed))
+        });
         if let Some(failure) = permanent {
             let failure = MaintenanceFailure::message(
                 failure.error_kind,
