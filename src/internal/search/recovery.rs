@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -2550,13 +2551,44 @@ fn wait_until(done: impl Fn() -> bool, what: &str) {
     }
 }
 
-/// A rebuild ends although a graph is created in each of its passes, and no text of these is lost.
+/// A graph that is queued as a whole for earlier work takes the place of that work, also when it
+/// waits already at a later one, and then keeps it.
 #[test]
-fn rebuild_outruns_writer() {
-    let dir = tempdir().unwrap();
-    let (store, index) = first_rebuild(dir.path());
-    let passes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let (writer, counted) = (store.clone(), passes.clone());
+fn reindex_takes_place() {
+    for waits in [false, true] {
+        let dir = tempdir().unwrap();
+        let (store, index) = settled(dir.path());
+        let graph = GraphId::new(RAW_GRAPH);
+        write_needle(&store, &graph, 0);
+        let since = store.drain_fts_queue(1).unwrap()[0].tokens.oldest;
+        write_needle(&store, &graph, 1);
+        if waits {
+            assert!(store.ensure_reindex(&graph).unwrap().0 > since);
+        }
+        assert_eq!(store.reindex_since(&graph, since).unwrap(), (since, true));
+        assert_eq!(store.reindex_since(&graph, since).unwrap(), (since, false));
+        let queued = QueueScan {
+            after: None,
+            max_token: Some(since),
+            row_limit: 8,
+            byte_limit: 4_096,
+        };
+        let queued = store.scan_fts_reindexes(&queued).unwrap().entries;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].tokens.oldest, since);
+        assert_eq!(queued[0].tokens.latest, store.current_dirty_token());
+        crate::flush_search_queue(&store, &index).unwrap();
+        assert!(store.drain_reindex_queue(8).unwrap().is_empty());
+        for needle in ["rebuildneedle0", "rebuildneedle1"] {
+            assert_eq!(index.search(needle, 8).unwrap().len(), 1, "{needle}");
+        }
+    }
+}
+
+/// Creates a graph in each pass while a rebuild is pending, and counts them.
+fn write_meanwhile(store: &Arc<GraphStore>, index: &SearchIndex) -> Arc<AtomicU64> {
+    let written = Arc::new(AtomicU64::new(0));
+    let (writer, counted) = (store.clone(), written.clone());
     *index.hooks.pass.lock().unwrap() = Some(Box::new(move || {
         let number = counted.load(Ordering::SeqCst);
         if number < 60 && rebuild_bound(&writer) {
@@ -2566,15 +2598,83 @@ fn rebuild_outruns_writer() {
             counted.store(number + 1, Ordering::SeqCst);
         }
     }));
+    written
+}
+
+/// A rebuild ends although a graph is created in each of its passes, and no text of these is lost:
+/// also when a graph came after the list was made, the store opened again or a flush waits.
+#[test]
+fn rebuild_outruns_writer() {
+    let mut endless = Vec::new();
+    for case in ["at once", "listed", "opened again", "flush"] {
+        let dir = tempdir().unwrap();
+        let (mut store, mut index) = first_rebuild(dir.path());
+        if case != "at once" {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+            let late = GraphId::new("urn:test:late");
+            store.create_graph(&late).unwrap();
+            write_needle(&store, &late, 2);
+        }
+        if case == "opened again" {
+            store.persist().unwrap();
+            drop((store, index));
+            store = Arc::new(GraphStore::open(dir.path().join("store")).unwrap());
+            index = Arc::new(SearchIndex::open(dir.path().join("search")).unwrap());
+            index.bind_store(&store).unwrap();
+        }
+        assert!(rebuild_bound(&store), "{case}");
+        let written = write_meanwhile(&store, &index);
+        let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+        match case {
+            "flush" => worker.flush().unwrap(),
+            _ => worker.waker.wake(),
+        }
+        wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
+        let written = written.load(Ordering::SeqCst);
+        if written >= 10 {
+            endless.push((case, written));
+        }
+        worker.flush().unwrap();
+        let late = u64::from(case != "at once");
+        for (needle, expected) in [(0, 1), (1, written), (2, late)] {
+            let hits = index.search(&format!("rebuildneedle{needle}"), 100);
+            assert_eq!(hits.unwrap().len() as u64, expected, "{case} {needle}");
+        }
+    }
+    assert!(endless.is_empty(), "{endless:?}");
+}
+
+/// A rebuild ends also when one flush after the other gives up in the middle of a pass.
+#[test]
+fn abandoned_flushes_passed() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    let written = write_meanwhile(&store, &index);
+    let write = index.hooks.pass.lock().unwrap().take();
     let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    let (sender, writer) = (worker.waker.sender.clone(), store.clone());
+    let mut write = write.unwrap();
+    let mut last: Option<DrainControl> = None;
+    *index.hooks.pass.lock().unwrap() = Some(Box::new(move || {
+        if let Some(control) = last.take() {
+            control.cancel();
+        }
+        write();
+        if !rebuild_bound(&writer) {
+            return;
+        }
+        let (reply, _) = mpsc::channel();
+        let target = writer.current_dirty_token();
+        let request = crate::SearchWorkerMessage::flush_reply(reply, target);
+        if let crate::SearchWorkerMessage::Flush(request) = &request {
+            last = Some(request.control.clone());
+        }
+        drop(sender.try_send(request));
+    }));
     worker.waker.wake();
     wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
-    let written = passes.load(Ordering::SeqCst);
+    let written = written.load(Ordering::SeqCst);
     assert!((1..10).contains(&written), "{written} passes");
-    worker.flush().unwrap();
-    assert_eq!(index.search("rebuildneedle0", 100).unwrap().len(), 1);
-    let found = index.search("rebuildneedle1", 100).unwrap().len();
-    assert_eq!(found as u64, written);
 }
 
 /// The first pass of a rebuild takes the list of all graphs, however little a pass may read, so

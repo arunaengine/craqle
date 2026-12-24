@@ -1223,8 +1223,8 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
     let mut cleanup_reported = false;
     let mut retry_at = None;
     let mut rest_until: Option<Instant> = None;
-    // What a rebuild covers. Later work waits until it ends or gets no further, so that it ends
-    // while others write.
+    // What a rebuild covers. Later work waits until it ends or gets no further, also that of a
+    // flush, so that it ends while others write and flushes give up.
     let mut rebuild: Option<u64> = None;
     loop {
         pending.retain(|request| !request.control.is_cancelled());
@@ -1274,7 +1274,7 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
             .min_by_key(|(_, request)| request.target)
             .map(|(index, _)| index);
         let target = match (selected, rebuild) {
-            (Some(index), _) => pending[index].target,
+            (Some(index), held) => pending[index].target.min(held.unwrap_or(u64::MAX)),
             (None, Some(target)) => target,
             // Work that is queued already need not wait until the query index catches up.
             _ if active => ctx.store.queued_token(),

@@ -10673,21 +10673,39 @@ impl GraphStore {
 
     #[cfg(feature = "search")]
     pub(crate) fn ensure_reindex(&self, graph: &GraphId) -> Result<(u64, bool)> {
+        self.reindex_since(graph, u64::MAX)
+    }
+
+    /// Queues a graph as a whole, unless it waits already, and returns the token at which it is
+    /// due. That is `since` at the latest, the token of the work that asks for it, so that no pass
+    /// or flush has to go further for it.
+    #[cfg(feature = "search")]
+    pub(crate) fn reindex_since(&self, graph: &GraphId, since: u64) -> Result<(u64, bool)> {
         let graph_id = self
             .graph_id_for(graph)?
             .ok_or_else(|| StoreError::GraphNotFound(graph.to_string()))?;
         let _queue = self.fts_queue_guard();
-        let key = graph_reindex_key(graph_id);
-        if let Some(value) = self.graphs.get(key)? {
-            let tokens = decode_dirty_tokens(value.as_ref(), "graph reindex tokens")?;
-            return Ok((tokens.oldest, false));
-        }
         let mut batch = self.buffered_batch();
-        let token = self.stage_fts_entry(&mut batch, FtsQueueKey::Reindex(graph_id))?;
+        let entry = FtsQueueKey::Reindex(graph_id);
+        let place = (since != u64::MAX).then_some(DirtyTokens {
+            oldest: since,
+            latest: since,
+        });
+        if let Some(value) = self.graphs.get(graph_reindex_key(graph_id))? {
+            let tokens = decode_dirty_tokens(value.as_ref(), "graph reindex tokens")?;
+            if tokens.oldest <= since {
+                return Ok((tokens.oldest, false));
+            }
+            // It was queued after that work and moves to its place.
+            let later = entry.cursor(tokens.oldest);
+            batch.remove(&self.search_queue, search_order_key(later));
+            batch.remove(&self.search_meta, search_failure_key(later));
+        }
+        let token = self.stage_fts_tokens(&mut batch, (entry, place))?;
         batch.insert(&self.search_meta, SEARCH_HEAD_KEY, token.to_be_bytes());
         self.commit_fjall_batch(batch)?;
         self.dirty_committed.fetch_max(token, Ordering::SeqCst);
-        Ok((token, true))
+        Ok((token.min(since), true))
     }
 
     #[cfg(test)]

@@ -3562,7 +3562,8 @@ impl SearchIndex {
                 }
             }
             if rebuild_pending && self.active_generation(entry.graph.as_str()).is_none() {
-                let (recovery, queued) = pass.store.ensure_reindex(&entry.graph)?;
+                let (recovery, queued) =
+                    (pass.store).reindex_since(&entry.graph, entry.tokens.oldest)?;
                 pass.progress.recovery = Some(
                     pass.progress
                         .recovery
