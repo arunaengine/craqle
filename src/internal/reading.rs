@@ -675,13 +675,16 @@ impl Snapshot {
         let Some(Face::Ids(place)) = ids.face() else {
             return Err(Error::new(ErrorKind::Invalid, "a keyspace holds no ids"));
         };
-        let keys: Vec<_> = terms.iter().map(|term| term.to_be_bytes()).collect();
-        let rows = match self {
-            Self::Committed(state) => state.snapshot.get_many(ids, &keys)?,
-            Self::Within(lent) => lent.get_many(ids, &keys)?,
-        };
-        let rows = rows.into_iter();
-        rows.map(|row| KnownTerm::of_row(row, place)).collect()
+        // The rows hold texts of any length, so only one of them is in memory at a time.
+        let known = terms.iter().map(|term| {
+            let key = term.to_be_bytes();
+            let row = match self {
+                Self::Committed(state) => state.stored(&ids.rows, &key)?,
+                Self::Within(lent) => lent.stored(&ids.rows, &key)?,
+            };
+            KnownTerm::of_row(row, place)
+        });
+        known.collect()
     }
 
     /// The values of `keys`, which are of one graph if the keyspace holds graphs.
