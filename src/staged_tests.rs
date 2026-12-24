@@ -1060,7 +1060,7 @@ mod rules {
 
     use commonstorage::{Database, WriteTransaction};
 
-    use super::{StagedChange, insert, open_node};
+    use super::{StagedChange, each_database, insert, open_database, open_node};
     use crate::commit_tests::rules::{binding, shape};
     use crate::{
         AllowAllAuthorizer, Batch, CraqleError, CraqleNode, CraqleRequestDurability, GraphId,
@@ -1193,6 +1193,62 @@ mod rules {
         assert_eq!(receipt.source, SourceOutcome::Applied);
         assert_eq!(receipt.repairs.shacl, RepairOutcome::Complete);
         assert_eq!(receipt.persistence, PersistenceOutcome::FullySynced);
+    }
+
+    /// The receipt of a staged snapshot is pending until its rules are settled, and is synced
+    /// together with their verdict.
+    #[test]
+    fn snapshot_rules_synced() {
+        each_database(|folder, kind| {
+            let database = open_database(folder, kind);
+            let [source, node] =
+                ["source/", "joined/"].map(|prefix| open_node(&database, prefix).unwrap());
+            let [data, shapes] =
+                ["data", "shapes"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+            node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+            node.apply_unchecked(&data, vec![value(&data)]).unwrap();
+            let binding = ShaclBinding {
+                policy: ShaclWritePolicy::Advisory,
+                ..binding(&data, &shapes, false)
+            };
+            node.bind_shacl(&AllowAllAuthorizer, &binding).unwrap();
+            node.wait_query_index().unwrap();
+            // Both write as the same actor, so the source is one change ahead of the node.
+            let added = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:two"]);
+            for change in [value(&data), added] {
+                source.apply_unchecked(&data, vec![change]).unwrap();
+            }
+            let snapshot = source.graph_snapshot(&data).unwrap();
+
+            // Nothing but the rules may change the receipt.
+            crate::commit_tests::stop_search(&node);
+            node.store.pause_index_worker(true);
+            let mut change = node.begin_change([data.clone()]).unwrap();
+            let mut tx = database.transaction().unwrap();
+            let installed = change.part().lend((&node.store, &mut tx), |view| {
+                node.replication
+                    .within(view)
+                    .install_with_receipt(&snapshot)
+            });
+            let id = installed.unwrap().receipt.unwrap().id;
+            assert_eq!(change.durability(), node.store.persist_mode());
+            tx.commit().unwrap();
+            let published = change.publish();
+            let outcome = || {
+                let receipt = node.store.mutation_receipt(&id).unwrap().unwrap();
+                (receipt.repairs.shacl, receipt.persistence)
+            };
+            let pending = (RepairOutcome::Pending, PersistenceOutcome::Pending);
+            assert_eq!(outcome(), pending);
+            let synced = node.store.receipt_work().persists;
+            published.follow_up().unwrap();
+            assert_eq!(node.store.receipt_work().persists, synced + 1);
+            let settled = (RepairOutcome::Complete, PersistenceOutcome::FullySynced);
+            assert_eq!(outcome(), settled);
+            assert_eq!(state(&node, &data), ShaclValidationState::Valid);
+            assert_eq!(node.graph_snapshot(&data).unwrap(), snapshot);
+            node.store.pause_index_worker(false);
+        });
     }
 
     /// A binding waits for staged changes of its graphs and then sees them.

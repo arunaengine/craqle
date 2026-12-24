@@ -3271,7 +3271,8 @@ impl ReplicationEngine {
             search_token: None,
             repair_graphs: repair_graphs.clone(),
             source: crate::sync::SourceOutcome::Applied,
-            persistence: self.stated_persistence(self.store.is_view()),
+            // Rules that are settled after the commit are synced together with the receipt.
+            persistence: self.stated_persistence(self.store.is_view() && repair_graphs.is_empty()),
             repairs: crate::sync::RepairState {
                 diagnostics: crate::sync::RepairOutcome::Pending,
                 #[cfg(feature = "shacl-core")]
