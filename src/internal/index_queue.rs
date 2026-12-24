@@ -1285,6 +1285,8 @@ mod tests {
                     store.arm_index_failure(commits);
                     let is_stopped = store.catch_up_index().is_err();
                     assert_eq!(is_stopped, commits < needed, "stop at commit {commits}");
+                    let left = store.follower.failure_after.load(Ordering::SeqCst);
+                    assert_eq!(left, if is_stopped { usize::MAX } else { 0 });
                     if commits % 2 == 1 {
                         drop(store);
                         store = open();

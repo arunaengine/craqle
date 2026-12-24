@@ -1108,7 +1108,12 @@ mod rules {
         node.wait_query_index().unwrap();
         node.store.pause_index_worker(true);
         crate::commit_tests::stop_search(&node);
-        node.apply_unchecked(&other, vec![value(&other)]).unwrap();
+        // Nobody publishes this commit, so the index never counts as too late for the next change.
+        let mut change = node.begin_change([other.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        write(&mut change, &mut tx, (&other, vec![value(&other)])).unwrap();
+        tx.commit().unwrap();
+        drop(change);
         assert_eq!(node.store.waiting_rows(), 1);
         let mut change = node.begin_change([data.clone()]).unwrap();
         let mut tx = database.transaction().unwrap();
