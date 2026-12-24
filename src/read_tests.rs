@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::{
     Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleError, CraqleErrorKind,
     CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability, CreateCrateRequest,
-    CreateEntityRequest, DescribeRequest, EncodedTerm, GraphId, GraphPolicy,
-    MaterializedQuadChange, PatchEntityRequest, RejectedReplicationRecord, RemoveEntityRequest,
-    Result, RoCrateWrite, SearchStorage,
+    CreateEntityRequest, DescribeRequest, EncodedTerm, GrantAuthorizer, GraphId, GraphPolicy,
+    MaterializedQuadChange, PatchEntityRequest, PermissionGrant, PermissionLevel,
+    RejectedReplicationRecord, RemoveEntityRequest, Result, RoCrateWrite, SearchStorage,
 };
 
 const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
@@ -348,6 +348,28 @@ fn update_finds_graph() {
     }
 }
 
+/// Notes the newest record of a graph as rejected, with or without the name of the graph.
+fn reject(node: &CraqleNode, graph: &GraphId, named: bool) -> (irokle::TopicId, irokle::OpId) {
+    let topic = node.irokle_topic_id(graph).unwrap().unwrap();
+    let record_id = node.graph_heads(ALL, graph).unwrap()[0];
+    let record = RejectedReplicationRecord {
+        topic,
+        record_id,
+        actor: irokle::ActorId::from_bytes([7; 32]),
+        sequence: 1,
+        graph: named.then(|| graph.clone()),
+        payload_digest: [0; 32],
+        error_kind: CraqleErrorKind::Storage,
+        reason: "a failure".to_owned(),
+        seen_count: 0,
+        acknowledged: false,
+    };
+    node.store
+        .record_replication_rejection(record, None)
+        .unwrap();
+    (topic, record_id)
+}
+
 /// Neither an error nor a list names a graph to those who may not read it.
 #[test]
 fn errors_hide_graphs() {
@@ -355,21 +377,7 @@ fn errors_hide_graphs() {
     let node = open(&folder, true);
     let [mine, hidden, deleted] = ["mine", "hidden", "deleted"].map(|name| with_crate(&node, name));
     for graph in [&mine, &hidden] {
-        let record = RejectedReplicationRecord {
-            topic: node.irokle_topic_id(graph).unwrap().unwrap(),
-            record_id: node.graph_heads(ALL, graph).unwrap()[0],
-            actor: irokle::ActorId::from_bytes([7; 32]),
-            sequence: 1,
-            graph: Some(graph.clone()),
-            payload_digest: [0; 32],
-            error_kind: CraqleErrorKind::Storage,
-            reason: "a failure".to_owned(),
-            seen_count: 0,
-            acknowledged: false,
-        };
-        node.store
-            .record_replication_rejection(record, None)
-            .unwrap();
+        reject(&node, graph, true);
     }
     for graph in [&hidden, &deleted] {
         node.set_graph_policy(ALL, graph, paths("/owner")).unwrap();
@@ -384,6 +392,22 @@ fn errors_hide_graphs() {
     assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
     let error = node.create_crate(ALL, request(&deleted)).unwrap_err();
     assert_ne!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+}
+
+/// A list that could not be checked is an error and not an empty one.
+#[test]
+fn broken_grants_fail() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, true);
+    reject(&node, &with_crate(&node, "broken"), true);
+    let grant = PermissionGrant::new("/writer[", PermissionLevel::Write);
+    let listed = node.list_rejected_replication_records(&GrantAuthorizer::new(vec![grant]));
+    assert!(matches!(
+        listed,
+        Err(CraqleError::Authorization(
+            AuthorizationError::InvalidPattern { .. }
+        ))
+    ));
 }
 
 /// Rules are bound only by those who may read them at the commit.
