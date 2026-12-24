@@ -1835,7 +1835,7 @@ impl ReplicationEngine {
                 next.push(import);
             }
         }
-        let mut versions = graphs
+        let versions = graphs
             .into_iter()
             .map(|graph| {
                 self.store
@@ -1843,7 +1843,6 @@ impl ReplicationEngine {
                     .map(|version| (graph, version))
             })
             .collect::<crate::store::Result<Vec<_>>>()?;
-        versions.sort_by(|(left, _), (right, _)| left.as_str().cmp(right.as_str()));
         Ok(versions)
     }
 

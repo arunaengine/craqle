@@ -711,7 +711,15 @@ fn refusals_follow_imports() {
     node.store.stage_binding_status(&mut batch, &state).unwrap();
     node.store.commit(batch).unwrap();
     named.push(refused(node.shacl_binding_statuses(auth, &data)));
-    assert_eq!(named, [inner.as_str(); 7]);
+
+    // An evaluation that fails keeps the order.
+    node.bind_shacl(ALL, &binding).unwrap();
+    node.delete_graph(ALL, &inner).unwrap();
+    named.push(refused(node.shacl_binding_statuses(auth, &data)));
+    let replay = node.replay_pending_shacl(1, Duration::MAX).unwrap();
+    assert!(replay.failures.is_empty());
+    named.push(refused(node.shacl_binding_statuses(auth, &data)));
+    assert_eq!(named, [inner.as_str(); 9]);
 }
 
 /// The state of a binding shows values of its graph only to those who may read them.
