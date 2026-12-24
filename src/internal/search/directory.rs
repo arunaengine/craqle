@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::ScopedJoinHandle;
 
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
@@ -39,8 +40,10 @@ pub(super) struct IndexDirectory {
 struct NewFiles {
     /// Complete files that a power loss would take away.
     complete: HashMap<PathBuf, File>,
-    /// The newest list, which has to be durable before the files that it names.
+    /// The newest list, if it is not in the folder yet.
     list: Option<Vec<u8>>,
+    /// Whether files got a name in the folder that is not durable.
+    named: bool,
     /// Files that could not be made durable. Asking for them again may succeed without cause.
     lost: HashSet<PathBuf>,
     #[cfg(test)]
@@ -69,7 +72,7 @@ impl IndexDirectory {
         Ok(directory)
     }
 
-    /// Removes files that a stop left behind before the list with their names was written.
+    /// Removes files that a stop left behind, which neither the list nor the commit names.
     fn remove_unlisted(&self) -> io::Result<()> {
         // Whoever writes here now has such files, too.
         let Ok(_lock) = self.stored.acquire_lock(&INDEX_WRITER_LOCK) else {
@@ -79,54 +82,59 @@ impl IndexDirectory {
         let listed: Option<HashSet<PathBuf>> = list
             .ok()
             .and_then(|list| serde_json::from_slice(&list).ok());
-        let Some(listed) = listed else {
+        let commit = self.stored.atomic_read(Path::new(COMMIT_FILE)).ok();
+        let (Some(listed), Some(commit)) = (listed, commit) else {
             return Ok(());
         };
+        let commit = segment_names(&commit);
         for entry in std::fs::read_dir(&self.root)? {
             let name = PathBuf::from(entry?.file_name());
-            if segment_of(&name).is_some() && !listed.contains(&name) {
+            let left = segment_of(&name).is_some_and(|segment| !commit.contains(segment));
+            if left && !listed.contains(&name) {
                 std::fs::remove_file(self.root.join(name))?;
             }
         }
         Ok(())
     }
 
-    /// Makes the list and then all complete files durable.
-    fn sync_files(&self) -> io::Result<()> {
+    /// Makes the complete files, the list and the names in the folder durable at the same time.
+    fn sync_new(&self) -> io::Result<()> {
         let _order = lock(&self.syncing);
         let (list, complete) = {
             let mut new = lock(&self.new);
+            // Files that are only removed need not stay removed after a power loss.
+            if !std::mem::take(&mut new.named) {
+                return Ok(());
+            }
             (new.list.take(), std::mem::take(&mut new.complete))
         };
-        if let Some(list) = list
-            && let Err(error) = self.stored.atomic_write(Path::new(LIST_FILE), &list)
-        {
-            let mut new = lock(&self.new);
-            new.list.get_or_insert(list);
-            new.complete.extend(complete);
-            return Err(error);
-        }
         let complete: Vec<_> = complete.into_iter().collect();
-        let mut result = Ok(());
-        for files in complete.chunks(SYNC_THREADS) {
-            let outcomes: Vec<_> = std::thread::scope(|scope| {
-                let syncs = files
-                    .iter()
-                    .map(|(_, file)| scope.spawn(move || file.sync_data()));
-                let syncs: Vec<_> = syncs.collect();
-                let ended = syncs.into_iter().map(|sync| sync.join());
-                ended
-                    .map(|end| end.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
-                    .collect()
+        let mut errors = Vec::new();
+        std::thread::scope(|scope| {
+            let list = list.as_deref();
+            let listing = list.map(|list| {
+                scope.spawn(move || self.stored.atomic_write(Path::new(LIST_FILE), list))
             });
-            let mut new = lock(&self.new);
-            for ((path, _), outcome) in files.iter().zip(outcomes) {
-                if let Err(error) = new.note_sync(path, outcome) {
-                    result = Err(error);
+            let folder = scope.spawn(|| self.stored.sync_directory());
+            for files in complete.chunks(SYNC_THREADS) {
+                let syncs = files.iter();
+                let syncs = syncs.map(|(_, file)| scope.spawn(move || file.sync_data()));
+                let syncs: Vec<_> = syncs.collect();
+                for ((path, _), sync) in files.iter().zip(syncs) {
+                    let outcome = joined(sync);
+                    errors.extend(lock(&self.new).note_sync(path, outcome).err());
                 }
             }
-        }
-        result
+            let rest = [Some(folder), listing].into_iter().flatten();
+            errors.extend(rest.filter_map(|thread| joined(thread).err()));
+        });
+        let Some(error) = errors.pop() else {
+            return Ok(());
+        };
+        let mut new = lock(&self.new);
+        new.named = true;
+        new.list = new.list.take().or(list);
+        Err(error)
     }
 
     /// Refuses a commit file with a segment of which a file is not durable.
@@ -135,7 +143,7 @@ impl IndexDirectory {
         if new.lost.is_empty() {
             return Ok(());
         }
-        let named = String::from_utf8_lossy(data).replace('-', "");
+        let named = segment_names(data);
         let mut lost = new.lost.iter().filter_map(|path| segment_of(path));
         match lost.any(|segment| named.contains(segment)) {
             true => Err(io::Error::other("a file of the text index is not durable")),
@@ -190,15 +198,16 @@ impl Directory for IndexDirectory {
             return Ok(());
         }
         if path == Path::new(COMMIT_FILE) {
-            self.sync_files()?;
+            self.sync_new()?;
             self.check_commit(data)?;
         }
-        self.stored.atomic_write(path, data)
+        self.stored.atomic_write(path, data)?;
+        lock(&self.new).named = true;
+        Ok(())
     }
 
     fn sync_directory(&self) -> io::Result<()> {
-        self.sync_files()?;
-        self.stored.sync_directory()
+        self.sync_new()
     }
 
     fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
@@ -246,16 +255,30 @@ impl TerminatingWrite for NewFile {
         self.file.flush()?;
         if self.size >= LARGE_FILE {
             let outcome = self.file.sync_data();
-            return lock(&self.new).note_sync(&self.path, outcome);
+            let mut new = lock(&self.new);
+            new.named = true;
+            return new.note_sync(&self.path, outcome);
         }
         let file = self.file.try_clone()?;
-        lock(&self.new).complete.insert(self.path.clone(), file);
+        let mut new = lock(&self.new);
+        new.complete.insert(self.path.clone(), file);
+        new.named = true;
         Ok(())
     }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn joined<T>(thread: ScopedJoinHandle<'_, T>) -> T {
+    let ended = thread.join();
+    ended.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// The text of a commit file with its segments as the names of files give them.
+fn segment_names(commit: &[u8]) -> String {
+    String::from_utf8_lossy(commit).replace('-', "")
 }
 
 /// The segment that a file belongs to, as the name of the file gives it.
@@ -307,7 +330,9 @@ mod tests {
     fn power_loss_survived() {
         let folder = tempfile::tempdir().unwrap();
         let (directory, index, mut writer) = open_index(folder.path());
+        let list = || std::fs::read(folder.path().join(LIST_FILE)).unwrap();
         for number in 0..30_u64 {
+            let old = list();
             add(&index, &writer, &format!("text {number}"));
             writer.commit().unwrap();
             if number % 10 == 9 {
@@ -323,7 +348,11 @@ mod tests {
                     std::fs::copy(entry.path(), rest.path().join(name)).unwrap();
                 }
             }
-            assert_eq!(count(rest.path()), number + 1);
+            // The list may be an older one, which does not name the last files.
+            for list in [list(), old] {
+                std::fs::write(rest.path().join(LIST_FILE), list).unwrap();
+                assert_eq!(count(rest.path()), number + 1);
+            }
         }
         writer.wait_merging_threads().unwrap();
         assert_eq!(count(folder.path()), 30);

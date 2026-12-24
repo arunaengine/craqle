@@ -7,7 +7,6 @@ pub(crate) mod queue;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
-use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
 use std::sync::Condvar;
@@ -1329,15 +1328,6 @@ fn load_index_id(dir: &Path) -> Result<Option<[u8; 16]>> {
     Ok(bytes.try_into().ok())
 }
 
-fn store_index_id(dir: &Path, index_id: [u8; 16]) -> Result<()> {
-    let pending = dir.join(".craqle-index-id.pending");
-    let mut file = std::fs::File::create(&pending)?;
-    file.write_all(&index_id)?;
-    file.sync_all()?;
-    std::fs::rename(pending, dir.join(INDEX_ID_FILE))?;
-    Ok(())
-}
-
 /// Single Tantivy indexing thread avoids multi-arena RSS and segment fan-out
 /// because Craqle feeds the index writer sequentially from one maintenance worker.
 const SEARCH_WRITER_THREADS: usize = 1;
@@ -1372,8 +1362,9 @@ impl SearchIndex {
             Some(index_id) => index_id,
             None => {
                 let index_id = *uuid::Uuid::new_v4().as_bytes();
-                store_index_id(dir, index_id)?;
-                index.directory().sync_directory()?;
+                let folder = index.directory();
+                folder.atomic_write(Path::new(INDEX_ID_FILE), &index_id)?;
+                folder.sync_directory()?;
                 needs_rebuild = true;
                 index_id
             }
