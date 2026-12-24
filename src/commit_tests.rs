@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleNode, CraqleOptions,
@@ -658,8 +658,8 @@ fn older_store() -> tempfile::TempDir {
     folder
 }
 
-/// The first opening converts an older store in several commits. Wherever it stops, the next one
-/// ends it, and every graph, policy and answer is what the release gave.
+/// The first opening converts an older store in several commits. Wherever it stops, every graph,
+/// policy and answer of the next one is what the release gave, and its worker ends the index.
 #[test]
 fn stopped_opening_resumes() {
     let left = &crate::store::COMMITS_LEFT;
@@ -691,7 +691,12 @@ fn stopped_opening_resumes() {
             "1b2bdff1c25f6b84fa302f08835981da08e500d23cbeea2f1198adafa8936cee",
             "after {stop} commits"
         );
-        assert!(node.verify_query_indexes(true).unwrap().valid, "{stop}");
+        node.schedule_search_update();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !(node.verify_query_indexes(true)).is_ok_and(|index| index.valid) {
+            assert!(Instant::now() < deadline, "no index after {stop} commits");
+            std::thread::yield_now();
+        }
         if whole {
             assert!(stop > 1, "the opening converted nothing");
             break;
