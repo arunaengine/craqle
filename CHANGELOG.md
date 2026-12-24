@@ -43,16 +43,22 @@ All notable changes to Craqle are documented here.
   large for the budget of one pass is left out, with a warning in the log. A graph that is left out
   for such a document is tried again with each later change. What was noted this way is tried again
   once after the update, and when the store opens with a larger memory budget than before.
+- A change is no longer lost for the text search when it is stored at the moment at which the queue
+  is read. Its document kept the older text until its next change. A graph that was deleted at that
+  moment failed the flushes that waited.
+- Documents come back into the text search once the unreachable entities of their graph fit the
+  memory budget again. Before, each of them stayed out until it changed itself.
 - A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
   joins a graph that is being indexed, or when a graph is created or deleted while that index is
   completed. With an empty graph every later flush failed too, and after a restart the text search
   found nothing.
 - A store that lost the folder of its text index finishes the new index also when graphs were
-  deleted before. Every flush failed with `CorruptDerivedData` there.
+  deleted before or are deleted meanwhile. Flushes failed with `CorruptDerivedData` there.
 - A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
   graphs hold all the memory that the budget allows for them, also if they are deleted meanwhile.
-- A graph that is deleted while its changes are read for the text search no longer fails the
-  flushes that wait at that moment, also if one of its texts is queued only after the deletion.
+- A graph that is deleted while its changes are read for the text search or while it is indexed as
+  a whole no longer fails the flushes that wait at that moment, also if one of its texts is queued
+  only after the deletion.
 - Opening a store no longer builds the whole text index again because one graph is empty or still
   waits to be indexed. Until that was done, the text search found nothing.
 - `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
