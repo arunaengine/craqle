@@ -734,7 +734,9 @@ impl RowScan {
     ) -> Self {
         Self {
             from: match &bounds.0 {
-                Bound::Included(key) | Bound::Excluded(key) if part == Part::Quads => {
+                Bound::Included(key) | Bound::Excluded(key)
+                    if part == Part::Quads && key.starts_with(&graph) =>
+                {
                     row.place_from(&key[key.len().min(16)..key.len().min(32)])
                 }
                 _ => 0,
@@ -1186,7 +1188,7 @@ mod tests {
         Choices, SHARED_GRAPHS, answers, assert_same, author_batches, insert, shared_graph,
     };
     use crate::shared_tests::{each_database, open_database, open_node};
-    use crate::store::GraphStore;
+    use crate::store::{GraphStore, Rows};
     use crate::{
         AllowAllAuthorizer, Batch, CraqleNode, CraqleRequestDurability, GraphId, GraphPolicy,
         MaterializedQuadChange, MutationStatus, RoCrateWrite,
@@ -1516,6 +1518,34 @@ mod tests {
                 done.store(true, Ordering::SeqCst);
             });
             assert_eq!(seen.len(), 2, "the graph kept its form: {seen:?}");
+        });
+    }
+
+    /// A range that begins at a late subject of one graph has all subjects of the graphs behind it.
+    #[test]
+    fn range_spans_graphs() {
+        each_database(|folder, kind| {
+            let node = open_node(&open_database(folder, kind), "graphs/").unwrap();
+            for name in ["urn:test:one", "urn:test:two"] {
+                let graph = GraphId::new(name);
+                let quads = ["urn:a", "urn:b", "urn:c"]
+                    .map(|subject| insert(&graph, [subject, "urn:p", "urn:o"]));
+                node.apply_unchecked(&graph, quads.to_vec()).unwrap();
+            }
+            assert_eq!(forms(&node.store), [2, 0]);
+            let keys = |rows: Rows| -> Vec<Vec<u8>> {
+                rows.map(|row| row.key().unwrap().to_vec()).collect()
+            };
+            let quads = &node.store.quads;
+            let all = keys(quads.iter());
+            assert_eq!(all.len(), 6);
+            for (place, from) in all.iter().enumerate() {
+                assert_eq!(
+                    keys(quads.range(from.as_slice()..)),
+                    all[place..],
+                    "{place}"
+                );
+            }
         });
     }
 
