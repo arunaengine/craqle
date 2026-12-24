@@ -434,3 +434,222 @@ fn policies_converge() {
         }
     });
 }
+
+/// Changes the graph right after its `at`th positive decision, before the call goes on.
+struct Interrupted<'a> {
+    node: &'a CraqleNode,
+    graph: &'a GraphId,
+    at: usize,
+    checks: AtomicUsize,
+    change: fn(&CraqleNode, &GraphId),
+}
+
+impl Authorizer for Interrupted<'_> {
+    fn authorize(&self, graph: &GraphId, policy: &GraphPolicy, action: Action) -> Decision {
+        by_path("/writer")(graph, policy, action)?;
+        if graph == self.graph && self.checks.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            (self.change)(self.node, graph);
+        }
+        Ok(())
+    }
+}
+
+/// Stores a text for others only, in one commit with their policy.
+fn hide_secret(node: &CraqleNode, graph: &GraphId) {
+    let mut jsonld: serde_json::Value =
+        serde_json::from_str(&document(graph, "secretword")).unwrap();
+    let entities = jsonld["@graph"].as_array_mut().unwrap();
+    entities[1]["hasPart"] = serde_json::json!([{"@id": "a.csv"}]);
+    entities.push(serde_json::json!({"@id": "a.csv", "@type": "File", "name": "secretword"}));
+    node.apply_rocrate_with(ALL, write(graph, &jsonld.to_string(), paths("/owner")))
+        .unwrap();
+}
+
+#[cfg(feature = "shacl-core")]
+fn withdraw(node: &CraqleNode, graph: &GraphId) {
+    node.set_graph_policy(ALL, graph, paths("/owner")).unwrap();
+}
+
+/// Calls that show content of a graph.
+const READS: &[(&str, Read)] = &[
+    ("export_rocrate", |node, graph, auth| {
+        node.export_rocrate(auth, graph)
+    }),
+    ("export_rocrate_summary", |node, graph, auth| {
+        node.export_rocrate_summary(auth, graph)
+    }),
+    ("export_rocrate_page", |node, graph, auth| {
+        node.export_rocrate_page(auth, graph, 0, 10)
+            .map(|page| format!("{page:?}"))
+    }),
+    ("export_rocrate_page_after", |node, graph, auth| {
+        node.export_rocrate_page_after(auth, graph, None, 10)
+            .map(|page| format!("{page:?}"))
+    }),
+    ("describe_subject", |node, graph, auth| {
+        let subject_id = graph.as_str();
+        node.describe_subject(auth, DescribeRequest { graph, subject_id })
+            .map(|found| format!("{found:?}"))
+    }),
+    ("plan_rocrate_document", |node, graph, auth| {
+        node.plan_rocrate_document_checked(auth, graph, &document(graph, "mine"))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("plan_patch_data", |node, graph, auth| {
+        node.plan_patch_data(auth, &patch(graph))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("plan_patch_contextual", |node, graph, auth| {
+        node.plan_patch_contextual(auth, &patch(graph))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("plan_remove_data", |node, graph, auth| {
+        let request = RemoveEntityRequest {
+            graph: graph.clone(),
+            entity_id: "a.csv".to_owned(),
+        };
+        node.plan_remove_data(auth, &request)
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("validate_rocrate_document", |node, graph, auth| {
+        let (jsonld, policy) = (document(graph, "mine"), paths("/writer"));
+        node.validate_rocrate_document_checked_with_policy(auth, graph.clone(), &jsonld, policy)
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("validate_create_crate", |node, graph, auth| {
+        node.validate_create_crate(auth, request(graph))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("preview_rocrate_update", |node, graph, auth| {
+        node.preview_rocrate_update(auth, graph, &document(graph, "mine"))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("query", |node, _, auth| {
+        node.query(auth, "SELECT ?o WHERE { ?s ?p ?o }")
+            .map(|rows| format!("{rows:?}"))
+    }),
+    ("query_in_graphs", |node, graph, auth| {
+        let graphs = std::slice::from_ref(graph);
+        node.query_in_graphs(auth, graphs, "SELECT ?o WHERE { ?s ?p ?o }")
+            .map(|rows| format!("{rows:?}"))
+    }),
+    #[cfg(feature = "search")]
+    ("search_resources", |node, _, auth| {
+        node.flush_search_updates()?;
+        let (query, limit) = ("first", 1_000);
+        node.search_resources(auth, crate::SearchRequest { query, limit })
+            .map(|hits| format!("{hits:?}"))
+    }),
+];
+
+/// Nobody sees a text that no policy ever let them read, whenever it is written during a read.
+#[test]
+fn reads_match_policy() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, false);
+        let mut shown = Vec::new();
+        for (name, read) in READS {
+            for exists in [true, false] {
+                for at in 1.. {
+                    let graph = match exists {
+                        true => with_crate(&node, &format!("{name}-{at}")),
+                        false => GraphId::new(&format!("urn:test:rights:new-{name}-{at}")),
+                    };
+                    let auth = Interrupted {
+                        node: &node,
+                        graph: &graph,
+                        at,
+                        checks: AtomicUsize::new(0),
+                        change: hide_secret,
+                    };
+                    let answer = read(&node, &graph, &auth);
+                    if auth.checks.into_inner() < at {
+                        assert!(at > 1 || !exists, "{name} asked for no right");
+                        break;
+                    }
+                    if answer.is_ok_and(|text| text.contains("secretword")) {
+                        shown.push((*name, exists, at));
+                    }
+                }
+            }
+        }
+        assert!(shown.is_empty(), "shown on {kind:?}: {shown:?}");
+    });
+}
+
+/// A former reader gets no rows, also while the index waits for commits or cannot follow them.
+#[test]
+fn lagging_index_hides() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, false);
+        let reader = by_path("/writer");
+        let ask = || format!("{:?}", node.query(&reader, "SELECT ?o WHERE { ?s ?p ?o }"));
+        for failing in [false, true] {
+            let graph = with_crate(&node, &format!("lagging-{failing}"));
+            assert!(ask().contains("first"));
+            node.store.pause_index_worker(true);
+            node.store
+                .arm_index_failure(if failing { 0 } else { usize::MAX });
+            hide_secret(&node, &graph);
+            let answer = ask();
+            assert!(!answer.contains("secretword") && !answer.contains("first"));
+            node.store.arm_index_failure(usize::MAX);
+            node.store.pause_index_worker(false);
+        }
+    });
+}
+
+/// Neither an error nor a list names a graph to those who may not read it.
+#[test]
+fn errors_hide_graphs() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, true);
+        let [mine, hidden, deleted] =
+            ["mine", "hidden", "deleted"].map(|name| with_crate(&node, name));
+        for graph in [&mine, &hidden] {
+            reject(&node, graph);
+        }
+        for graph in [&hidden, &deleted] {
+            node.set_graph_policy(ALL, graph, paths("/owner")).unwrap();
+        }
+        let auth = by_path("/writer");
+        let listed = node.list_rejected_replication_records(&auth).unwrap();
+        let graphs: Vec<_> = listed.into_iter().map(|record| record.graph).collect();
+        assert_eq!(graphs, [Some(mine)]);
+
+        node.delete_graph(ALL, &deleted).unwrap();
+        let error = node.create_crate(&auth, request(&deleted)).unwrap_err();
+        assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+        let error = node.create_crate(ALL, request(&deleted)).unwrap_err();
+        assert_ne!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+    });
+}
+
+/// Rules are bound only by those who may read them at the commit.
+#[test]
+#[cfg(feature = "shacl-core")]
+fn unread_rules_refused() {
+    use crate::commit_tests::rules::{binding, shape};
+
+    each_database(|folder, kind| {
+        let node = open(folder, kind, false);
+        let data = with_crate(&node, "data");
+        let shapes = GraphId::new("urn:test:rights:shapes");
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        node.set_graph_policy(ALL, &shapes, paths("/writer"))
+            .unwrap();
+        let auth = Interrupted {
+            node: &node,
+            graph: &shapes,
+            // The decision on the compiled rules, before they are validated and bound.
+            at: 2,
+            checks: AtomicUsize::new(0),
+            change: withdraw,
+        };
+        let error = node
+            .bind_shacl(&auth, &binding(&data, &shapes, false))
+            .unwrap_err();
+        assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+        assert!(node.shacl_bindings(ALL, &data).unwrap().is_empty());
+    });
+}
