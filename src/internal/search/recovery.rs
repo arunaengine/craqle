@@ -873,6 +873,47 @@ fn deletion_meanwhile_passed() {
     assert!(store.drain_fts_queue(1).unwrap().is_empty());
 }
 
+/// Entries that a deleted graph left in the queue count as progress, so a document that was left out
+/// before them does not hold up the ones behind them.
+#[test]
+fn leftover_entries_counted() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    let [gone, kept] = ["urn:test:gone", "urn:test:kept"].map(GraphId::new);
+    for graph in [&gone, &kept] {
+        store.create_graph(graph).unwrap();
+    }
+    for number in 0..12 {
+        write_needle(&store, &gone, number);
+    }
+    store.delete_graph(&gone).unwrap();
+    store.set_graph_tombstone(&gone).unwrap();
+    drain_all(&index, &store);
+    write_text(&store, &kept, (0, &"word ".repeat(1_000)));
+    let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
+    for number in 0..12 {
+        let subject = format!("urn:test:rebuild-writes#s{number}");
+        let late = crate::store::FtsSubject {
+            graph_id: term(EncodedTerm::from_named_node(&gone.0)),
+            subject: term(EncodedTerm::from_subject_id(&subject)),
+        };
+        let mut batch = store.new_batch();
+        store.enqueue_fts(&mut batch, late).unwrap();
+        store.commit(batch).unwrap();
+    }
+    write_needle(&store, &kept, 1);
+    // The worker pauses after a pass that reports a failure.
+    let reported = (0..20).any(|_| {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 25;
+        let progress = index.drain_queues(&store, request).unwrap();
+        !progress.failures.is_empty()
+    });
+    assert!(reported, "the large text is left out");
+    assert_eq!(found(&mut index, "rebuildneedle1"), 1);
+}
+
 /// A graph that is deleted just before its finished rebuild is published fails no pass.
 #[test]
 fn deleted_rebuild_passed() {

@@ -3018,6 +3018,7 @@ impl SearchIndex {
                 {
                     let settled = std::slice::from_ref(entry);
                     pass.store.acknowledge_fts_queue(settled)?;
+                    pass.progress.covered += settled.len();
                     continue;
                 }
                 switched => switched?,
