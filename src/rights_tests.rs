@@ -12,7 +12,7 @@ use commonstorage::DatabaseKind;
 use crate::shared_tests::each_database;
 use crate::staged_tests::document;
 use crate::{
-    Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleErrorKind,
+    Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleError, CraqleErrorKind,
     CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability, CreateCrateRequest,
     CreateEntityRequest, DescribeRequest, EncodedTerm, GraphId, GraphPolicy, GraphReplicaSnapshot,
     HistoryRestore, MaterializedQuadChange, MutationId, MutationRequest, NewDataEntity,
@@ -65,6 +65,23 @@ fn keyword(graph: &GraphId, word: &str) -> MaterializedQuadChange {
         subject: EncodedTerm::from_named_node(&graph.0),
         predicate: EncodedTerm("<http://schema.org/keywords>".to_owned()),
         object: EncodedTerm(format!("\"{word}\"")),
+    }
+}
+
+fn removed(change: MaterializedQuadChange) -> MaterializedQuadChange {
+    match change {
+        MaterializedQuadChange::Insert {
+            graph,
+            subject,
+            predicate,
+            object,
+        } => MaterializedQuadChange::Delete {
+            graph,
+            subject,
+            predicate,
+            object,
+        },
+        removed => removed,
     }
 }
 
@@ -355,6 +372,11 @@ fn update_needs_graph() {
     });
 }
 
+fn has(node: &CraqleNode, graph: &GraphId, word: &str) -> bool {
+    let quads = node.graph_snapshot(graph).unwrap().quads;
+    quads.iter().any(|quad| quad.object.0.contains(word))
+}
+
 /// An update replaces the value that is there when it gets the graph. It is evaluated a second
 /// time only if the graph changed during its wait.
 #[test]
@@ -392,14 +414,59 @@ fn update_sees_wait() {
                 checks.fetch_add(usize::from(counts), Ordering::SeqCst);
                 Ok(())
             };
-            node.apply_sparql_update(&auth, &update).unwrap();
-            let quads = node.graph_snapshot(&graph).unwrap().quads;
-            let has = |word: &str| quads.iter().any(|quad| quad.object.0.contains(word));
-            assert_eq!(["two", "three"].map(has), [false, true]);
+            let batch = node.apply_sparql_update(&auth, &update).unwrap();
+            assert_eq!(batch.unwrap().graph, graph);
+            assert_eq!(
+                ["two", "three"].map(|word| has(&node, &graph, word)),
+                [false, true]
+            );
             checks.into_inner()
         });
         assert!(decisions[0] > 0);
         assert_eq!(decisions[1], 2 * decisions[0], "evaluations on {kind:?}");
+    });
+}
+
+/// What an update finds after its wait can lie in another graph, in several ones or nowhere.
+#[test]
+fn update_finds_graph() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, false);
+        for (case, marked) in [("other", vec![1]), ("both", vec![0, 1]), ("none", vec![])] {
+            let graphs = [0, 1].map(|index| with_crate(&node, &format!("{case}-{index}")));
+            let mark = format!("mark-{case}");
+            node.apply_changes(ALL, &graphs[0], vec![keyword(&graphs[0], &mark)])
+                .unwrap();
+            let (named, word, places) = (graphs.clone(), mark.clone(), marked.clone());
+            *node.before_graph_lock.lock().unwrap() = Some(Box::new(move |node: &CraqleNode| {
+                for (index, graph) in named.iter().enumerate() {
+                    // The first graph changes in every case, since the update waits for it.
+                    let mut changes = vec![keyword(graph, "touched")];
+                    match (index, places.contains(&index)) {
+                        (0, false) => changes.push(removed(keyword(graph, &word))),
+                        (1, true) => changes.push(keyword(graph, &word)),
+                        _ => {}
+                    }
+                    node.apply_changes(ALL, graph, changes).unwrap();
+                }
+            }));
+            let update = format!(
+                "DELETE {{ GRAPH ?g {{ ?g <http://schema.org/keywords> \"{mark}\" }} }} \
+                 INSERT {{ GRAPH ?g {{ ?g <http://schema.org/keywords> \"done\" }} }} \
+                 WHERE {{ GRAPH ?g {{ ?g <http://schema.org/keywords> \"{mark}\" }} }}"
+            );
+            let result = node.apply_sparql_update(ALL, &update);
+            match case {
+                "other" => assert_eq!(result.unwrap().unwrap().graph, graphs[1]),
+                "both" => assert!(matches!(
+                    result,
+                    Err(CraqleError::MultiGraphUpdateUnsupported)
+                )),
+                _ => assert!(result.unwrap().is_none()),
+            }
+            let done = graphs.map(|graph| has(&node, &graph, "done"));
+            assert_eq!(done, [false, case == "other"], "{case}");
+        }
     });
 }
 
