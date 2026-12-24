@@ -45,8 +45,8 @@ All notable changes to Craqle are documented here.
   before, `reindex_search` does. That call ends with an error at a graph that has a text that is too
   large or that is deleted meanwhile, and leaves the graphs after it as they are.
 - Documents no longer stay out of the text search because others came before them. A document
-  that did not fit into the rest of a pass was noted as too large for good, and so were the ones
-  behind it. Now it stays queued, the next pass begins with it, and only a document that is too
+  that did not fit into the rest of a pass was noted as too large for good, and so could be the
+  ones behind it. Now it stays queued, the next pass begins with it, and only a document that is too
   large for the budget of one pass is left out, with a warning in the log. A graph that is left out
   for such a document is tried again with each later change. What was noted this way is tried again
   once after the update, and when the store opens with a larger memory budget than before.
@@ -57,7 +57,7 @@ All notable changes to Craqle are documented here.
   completed. With an empty graph every later flush failed too, and after a restart the text search
   found nothing.
 - A store that lost the folder of its text index finishes the new index also when graphs were
-  deleted before or are deleted meanwhile. Flushes failed with `CorruptDerivedData` there.
+  deleted before or are deleted meanwhile. Flushes could fail with `CorruptDerivedData` there.
 - A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
   graphs hold all the memory that the budget allows for them, also if they are deleted meanwhile.
 - A graph that is deleted while its changes are read for the text search or while it is indexed as

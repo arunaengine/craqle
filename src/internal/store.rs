@@ -16094,9 +16094,8 @@ mod tests {
             row_limit: 100,
             byte_limit: 1_048_576,
         };
-        let writing = AtomicBool::new(true);
         std::thread::scope(|scope| {
-            scope.spawn(|| {
+            let writer = scope.spawn(|| {
                 for _ in 0..100 {
                     let mut batch = store.new_batch();
                     for subject in subjects.iter().copied() {
@@ -16110,9 +16109,8 @@ mod tests {
                     }
                     store.commit(batch).unwrap();
                 }
-                writing.store(false, Ordering::SeqCst);
             });
-            while writing.load(Ordering::SeqCst) {
+            while !writer.is_finished() {
                 let page = store.scan_fts_subjects(&bound).unwrap();
                 let content = store.db.snapshot();
                 let head = content.get(&store.search_meta, SEARCH_HEAD_KEY).unwrap();
