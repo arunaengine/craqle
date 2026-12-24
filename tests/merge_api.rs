@@ -314,6 +314,98 @@ fn plan_patch_merges() {
     );
 }
 
+// Callers log a planned change before they merge it, so a plan never holds what no merge takes.
+#[test]
+fn plan_refuses_unmergeable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let planner = node(tmp.path(), "planner");
+    let graph = GraphId::new("https://w3id.org/aruna/merge-plan-terms");
+    let long = "x".repeat(4 * 1024 * 1024);
+    let name = |text: &str| format!("\"name\":\"{text}\"");
+    let stored = doc(&graph, 1).replace(&name("file-0.raw"), &name(&long));
+    apply_doc(&planner, &graph, &stored);
+    let iri = oxrdf::NamedNode::new_unchecked;
+    let field = || iri("http://schema.org/about");
+    let patch = |entity_id: &str, entity_type: &str, triple| PatchEntityRequest {
+        entity: CreateEntityRequest {
+            graph: graph.clone(),
+            entity_id: entity_id.to_string(),
+            entity_type: entity_type.to_string(),
+            name: "entry".to_string(),
+            additional_triples: vec![triple],
+        },
+        replaced_predicates: Vec::new(),
+    };
+    let text = |value: &str| oxrdf::Literal::new_simple_literal(value).into();
+    let tagged = oxrdf::Literal::new_language_tagged_literal_unchecked("x", "de_DE");
+    let typed = oxrdf::Literal::new_typed_literal("x", iri("http://e.org/a b"));
+    let refused = [
+        (
+            "./data/my file.raw",
+            patch("./data/my file.raw", "File", (field(), text("x"))),
+        ),
+        (
+            "s3://b/a{1}.raw",
+            patch("s3://b/a{1}.raw", "File", (field(), text("x"))),
+        ),
+        ("My Type", patch("#a", "My Type", (field(), text("x")))),
+        (
+            "my field",
+            patch(
+                "#a",
+                "Person",
+                (iri("http://schema.org/my field"), text("x")),
+            ),
+        ),
+        ("#a b", patch("#a", "Person", (field(), iri("#a b").into()))),
+        ("de_DE", patch("#a", "Person", (field(), tagged.into()))),
+        (
+            "http://e.org/a b",
+            patch("#a", "Person", (field(), typed.into())),
+        ),
+        (
+            "4194304 byte limit",
+            patch("#a", "Person", (field(), text(&long))),
+        ),
+    ];
+    let reason = |planned: Result<Vec<MaterializedQuadChange>>| match planned {
+        Err(CraqleError::SyncInputRejected(reason)) => reason,
+        Err(error) => panic!("refused as {error:?}"),
+        Ok(changes) => panic!("planned {} changes", changes.len()),
+    };
+    let auth = &AllowAllAuthorizer;
+    for (named, request) in &refused {
+        let data = reason(planner.plan_patch_data(auth, request));
+        assert!(data.contains(named), "{named}: {data}");
+        assert_eq!(data, reason(planner.plan_patch_contextual(auth, request)));
+    }
+    // The check for the batch of another node decides the same way.
+    for (term, valid) in [
+        ("<#a b>", false),
+        ("<#a%20b>", true),
+        ("\"x\"@de_DE", false),
+    ] {
+        assert_eq!(check_encoded(term).is_ok(), valid, "{term}");
+    }
+    let removal = RemoveEntityRequest {
+        graph: graph.clone(),
+        entity_id: "./data/file-0.raw".to_string(),
+    };
+    assert!(reason(planner.plan_remove_data(auth, &removal)).contains("byte limit"));
+    let replaced = planner.plan_rocrate_document_checked(auth, &graph, &doc(&graph, 0));
+    assert!(reason(replaced).contains("byte limit"));
+
+    let escaped = patch(
+        "./data/my%20file-\u{fc}.raw",
+        "File",
+        (field(), text("a b {c}")),
+    );
+    let planned = planner.plan_patch_data(auth, &escaped).unwrap();
+    let clock = planner.vector_clock(&graph).unwrap();
+    let batch = Batch::from_changes(graph.clone(), actor(204), 1, clock, planned, Utc::now());
+    assert!(planner.merge_batch(&batch.unwrap()).unwrap().applied);
+}
+
 #[test]
 fn plan_remove_merges() {
     let tmp = tempfile::tempdir().unwrap();
