@@ -3489,8 +3489,9 @@ impl SearchIndex {
                     index_id: self.index_id,
                     graph: entry.graph.clone(),
                 };
-                if pass.store.search_stage(&request)?.is_some() {
-                    pass.progress.remaining = true;
+                if let Some(stage) = pass.store.search_stage(&request)? {
+                    // The stage may have begun after the flush, which then covers it too.
+                    pass.cover_until(stage.target);
                     continue;
                 }
             }
