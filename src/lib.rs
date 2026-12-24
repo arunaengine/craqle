@@ -1807,8 +1807,16 @@ impl CraqleNode {
         jsonld: &str,
         options: &PrepareRoCrateOptions,
     ) -> Result<PreparedRoCrateDocument> {
+        let checked = self.store.stored_policy(graph)?;
         self.ensure_policy_action(graph, &options.new_graph_policy, auth, Action::Write)?;
-        Ok(self.manager().prepare_jsonld(graph, jsonld, options)?)
+        let prepared = self.manager().prepare_jsonld(graph, jsonld, options);
+        if self.store.stored_policy(graph)? != checked {
+            return Err(RoCrateError::StalePreparedState {
+                fence: "graph policy".to_owned(),
+            }
+            .into());
+        }
+        Ok(prepared?)
     }
 
     /// Evaluate one prepared candidate against structural RO-Crate rules and SHACL.
@@ -3832,6 +3840,7 @@ impl CraqleNode {
         sparql_update: &str,
         options: &UpdateOptions,
     ) -> Result<Option<Batch>> {
+        let started = Instant::now();
         let before = self.store.read_snapshot();
         let mut changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
         if changes.is_empty() {
@@ -3856,14 +3865,21 @@ impl CraqleNode {
         let graph = single?;
         let id = store::hash_term(&EncodedTerm::from_named_node(&graph.0));
         if before.graph_version(&self.store, id)? != self.store.graph_version_digest(&graph)? {
-            // The graph changed during the wait, and with it what the update finds there.
-            changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
+            // The graph changed during the wait, and with it what the update finds there. The next
+            // evaluation has only what is left of the deadline.
+            let left = || {
+                let mut left = *options;
+                let deadline = &mut left.limits.deadline;
+                *deadline = deadline.map(|deadline| deadline.saturating_sub(started.elapsed()));
+                left
+            };
+            changes = self.sparql.evaluate_update(auth, sparql_update, &left())?;
             if changes.is_empty() {
                 return Ok(None);
             }
             if single_change_graph(&changes)? != graph {
                 drop(_write);
-                return self.apply_sparql_update_with_options(auth, sparql_update, options);
+                return self.apply_sparql_update_with_options(auth, sparql_update, &left());
             }
         }
         let batch = self.replication.local_apply_changes(&graph, changes)?;

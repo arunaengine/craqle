@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use crate::{
     Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleError, CraqleErrorKind,
@@ -10,6 +11,7 @@ use crate::{
     CreateEntityRequest, DescribeRequest, EncodedTerm, GrantAuthorizer, GraphId, GraphPolicy,
     MaterializedQuadChange, PatchEntityRequest, PermissionGrant, PermissionLevel,
     RejectedReplicationRecord, RemoveEntityRequest, Result, RoCrateWrite, SearchStorage,
+    UpdateOptions,
 };
 
 const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
@@ -308,6 +310,15 @@ fn update_sees_wait() {
     assert_eq!(reads[1], 2 * reads[0], "evaluations");
 }
 
+/// Replaces a keyword in every graph that has it.
+fn replace_mark(mark: &str) -> String {
+    let word = "?g <http://schema.org/keywords>";
+    format!(
+        "DELETE {{ GRAPH ?g {{ {word} \"{mark}\" }} }} INSERT {{ GRAPH ?g {{ {word} \"done\" }} }} \
+         WHERE {{ GRAPH ?g {{ {word} \"{mark}\" }} }}"
+    )
+}
+
 /// What an update finds after its wait can lie in another graph, in several ones or nowhere.
 #[test]
 fn update_finds_graph() {
@@ -333,12 +344,7 @@ fn update_finds_graph() {
                     .unwrap();
             }
         }));
-        let update = format!(
-            "DELETE {{ GRAPH ?g {{ ?g <http://schema.org/keywords> \"{mark}\" }} }} \
-             INSERT {{ GRAPH ?g {{ ?g <http://schema.org/keywords> \"done\" }} }} \
-             WHERE {{ GRAPH ?g {{ ?g <http://schema.org/keywords> \"{mark}\" }} }}"
-        );
-        let result = node.apply_sparql_update(ALL, &update);
+        let result = node.apply_sparql_update(ALL, &replace_mark(&mark));
         match case {
             "other" => assert_eq!(result.unwrap().unwrap().graph, graphs[1]),
             "both" => assert!(matches!(
@@ -349,6 +355,72 @@ fn update_finds_graph() {
         }
         let done = graphs.map(|graph| has(&node, &graph, "done"));
         assert_eq!(done, [false, case == "other"], "{case}");
+    }
+}
+
+/// All evaluations of an update share its deadline, in the graph it began with and in another one.
+#[test]
+fn update_shares_deadline() {
+    const DEADLINE: Duration = Duration::from_secs(2);
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    let mut options = UpdateOptions::default();
+    options.limits.deadline = Some(DEADLINE);
+    let write = |node: &CraqleNode, graph: &GraphId, changes: Vec<_>| {
+        node.replication
+            .local_apply_changes(graph, changes)
+            .unwrap();
+    };
+    let ends = [false, true].map(|moves| {
+        let graphs = ["first", "other"].map(|name| with_crate(&node, &format!("{name}-{moves}")));
+        let mark = format!("mark-{moves}");
+        node.apply_changes(ALL, &graphs[0], vec![keyword(&graphs[0], &mark)])
+            .unwrap();
+        let ([first, other], word) = (graphs.clone(), mark.clone());
+        // The hooks let the deadline pass, so nothing depends on how fast an evaluation is.
+        *node.before_graph_lock.lock().unwrap() = Some(Box::new(move |node: &CraqleNode| {
+            if !moves {
+                write(node, &first, vec![keyword(&first, "touched")]);
+                return std::thread::sleep(DEADLINE);
+            }
+            // Each wait leaves enough for an evaluation, but both together do not.
+            let part = DEADLINE * 3 / 5;
+            write(node, &other, vec![keyword(&other, &word)]);
+            write(node, &first, vec![removed(keyword(&first, &word))]);
+            *node.before_graph_lock.lock().unwrap() = Some(Box::new(move |node: &CraqleNode| {
+                write(node, &other, vec![keyword(&other, "touched")]);
+                std::thread::sleep(part);
+            }));
+            std::thread::sleep(part);
+        }));
+        let result = node.apply_sparql_update_with_options(ALL, &replace_mark(&mark), &options);
+        assert!(node.before_graph_lock.lock().unwrap().is_none(), "{moves}");
+        let done = graphs.map(|graph| has(&node, &graph, "done"));
+        (result.err().map(|error| error.kind()), done)
+    });
+    assert_eq!(ends, [(Some(CraqleErrorKind::QueryLimit), [false; 2]); 2]);
+}
+
+/// A document is prepared from a graph only under the policy that let the caller in.
+#[test]
+#[cfg(feature = "shacl-core")]
+fn preparation_checks_policy() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    let options = crate::PrepareRoCrateOptions::default();
+    // Nothing comes between in the second case, since the right is asked for only once.
+    for (at, kind) in [(1, Some(CraqleErrorKind::StalePreparedState)), (2, None)] {
+        let graph = with_crate(&node, &format!("prepared-{at}"));
+        let jsonld = document(&graph, "mine");
+        let auth = Interrupted {
+            node: &node,
+            graph: &graph,
+            at,
+            checks: AtomicUsize::new(0),
+            change: hide_secret,
+        };
+        let prepared = node.prepare_rocrate_document(&auth, &graph, &jsonld, &options);
+        assert_eq!(prepared.err().map(|error| error.kind()), kind, "{at}");
     }
 }
 

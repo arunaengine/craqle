@@ -44,8 +44,10 @@ All notable changes to Craqle are documented here.
 - Two policies that are set at the same time get different tags, so all replicas keep the same one.
 - Exports, `describe_subject`, search results with properties, plans, validations and previews no
   longer show content that was stored with a stricter policy after the right was checked.
-- A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
-  replaced the same value left both new ones.
+- `prepare_rocrate_document` answers `StalePreparedState` if the policy of the graph changed after
+  the right was checked, so a prepared document holds nothing the caller may not read.
+- A SPARQL update finds its changes again if its graph changed while it waited, within the deadline
+  of the call. Two updates that replaced the same value left both new ones.
 - `list_rejected_replication_records` leaves out records without a graph and graphs that the caller
   may not read, instead of failing. Creating a deleted graph is checked by the last policy of that
   graph, and `bind_shacl` checks the right to read the rules again right before it binds them.
