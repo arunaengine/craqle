@@ -403,6 +403,14 @@ impl GraphStore {
         }
     }
 
+    /// Asks the commit of this view for the durability that the store is set to.
+    pub(crate) fn ask_durability(&self) {
+        if let Some(lent) = &self.lent {
+            let mut effects = lock(&lent.effects);
+            effects.durability = effects.durability.max(Some(self.persist_mode));
+        }
+    }
+
     /// The last receipt that this view staged and that `matches`.
     pub(super) fn staged_receipt(
         &self,

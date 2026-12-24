@@ -3246,6 +3246,7 @@ impl ReplicationEngine {
                 receipt: None,
             });
         }
+        self.store.ask_durability();
         // Self-guarding, so it must run before the commit guard is taken.
         if !self.store.contains_graph(graph)? {
             self.store.create_graph(graph)?;
@@ -3270,7 +3271,7 @@ impl ReplicationEngine {
             search_token: None,
             repair_graphs: repair_graphs.clone(),
             source: crate::sync::SourceOutcome::Applied,
-            persistence: crate::sync::PersistenceOutcome::Pending,
+            persistence: self.stated_persistence(self.store.is_view()),
             repairs: crate::sync::RepairState {
                 diagnostics: crate::sync::RepairOutcome::Pending,
                 #[cfg(feature = "shacl-core")]

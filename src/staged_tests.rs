@@ -17,8 +17,8 @@ use crate::store::StoreError;
 use crate::{
     ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleError, CraqleErrorKind, CraqleNode,
     CraqleRequestDurability, CrateWrite, CreateCrateRequest, DenyAllAuthorizer, EncodedTerm,
-    GraphId, GraphPolicy, MaterializedQuadChange, PolicyWrite, QuadOp, QuadWrite, RoCrateVersion,
-    RoCrateWrite, StagedChange, UpdateError, VectorClock,
+    GraphId, GraphPolicy, MaterializedQuadChange, PersistenceOutcome, PolicyWrite, QuadOp,
+    QuadWrite, RoCrateVersion, RoCrateWrite, StagedChange, UpdateError, VectorClock,
 };
 
 const WAL: CraqleRequestDurability = CraqleRequestDurability::WalAlreadyDurable;
@@ -718,6 +718,47 @@ impl Lane<'_> {
             }
         }
     }
+}
+
+/// A snapshot asks for the durability that the call of the node has, also one without quads, and
+/// its receipt states it.
+#[test]
+fn staged_snapshot_synced() {
+    each_database(|folder, kind| {
+        let database = open_database(folder, kind);
+        let [source, node] =
+            ["source/", "joined/"].map(|prefix| open_node(&database, prefix).unwrap());
+        let [filled, empty, last] =
+            ["filled", "empty", "last"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+        for graph in [&filled, &last] {
+            let change = insert(graph, ["urn:test:s", "urn:test:p", "urn:test:o"]);
+            source.apply_unchecked(graph, vec![change]).unwrap();
+        }
+        for graph in [&filled, &empty] {
+            let snapshot = source.graph_snapshot(graph).unwrap();
+            let mut change = node.begin_change([graph.clone()]).unwrap();
+            let mut tx = database.transaction().unwrap();
+            let installed = change.stage(&mut tx).install_snapshot(&snapshot).unwrap();
+            assert_eq!(installed.applied, *graph == filled);
+            assert_eq!(change.durability(), node.store.persist_mode(), "{graph}");
+            tx.commit().unwrap();
+            change.publish().follow_up().unwrap();
+            assert!(node.contains_graph(graph).unwrap());
+        }
+        let snapshot = source.graph_snapshot(&last).unwrap();
+        let mut change = node.begin_change([last.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        let installed = change.part().lend((&node.store, &mut tx), |view| {
+            node.replication
+                .within(view)
+                .install_with_receipt(&snapshot)
+        });
+        tx.commit().unwrap();
+        change.publish().follow_up().unwrap();
+        let id = installed.unwrap().receipt.unwrap().id;
+        let receipt = node.store.mutation_receipt(&id).unwrap().unwrap();
+        assert_eq!(receipt.persistence, PersistenceOutcome::FullySynced);
+    });
 }
 
 /// Documents that wait together commit as one although they share new terms, and one that is
