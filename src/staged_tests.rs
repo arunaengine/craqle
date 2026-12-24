@@ -1049,6 +1049,37 @@ mod rules {
         node.store.shacl_binding_statuses(graph).unwrap()[0].state
     }
 
+    /// Rules that are judged before a change staged anything leave the index to its worker, also
+    /// while commits wait for it.
+    #[test]
+    fn judging_spares_index() {
+        let database = Database::memory();
+        let node = open_node(&database, "graphs/").unwrap();
+        let [data, shapes, other] =
+            ["data", "shapes", "other"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        node.apply_unchecked(&data, vec![value(&data)]).unwrap();
+        let binding = ShaclBinding {
+            policy: ShaclWritePolicy::Enforce,
+            ..binding(&data, &shapes, false)
+        };
+        node.bind_shacl(&AllowAllAuthorizer, &binding).unwrap();
+        node.wait_query_index().unwrap();
+        node.store.pause_index_worker(true);
+        crate::commit_tests::stop_search(&node);
+        node.apply_unchecked(&other, vec![value(&other)]).unwrap();
+        assert_eq!(node.store.waiting_rows(), 1);
+        let mut change = node.begin_change([data.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        let second = ["urn:test:focus", "urn:test:value", "urn:test:two"];
+        let second = vec![insert(&data, second)];
+        write(&mut change, &mut tx, (&data, second)).unwrap();
+        assert_eq!(node.store.waiting_rows(), 1);
+        tx.commit().unwrap();
+        let _ = change.publish();
+        node.store.pause_index_worker(false);
+    }
+
     /// Rules that must hold refuse a staged write, also by what the transaction holds already.
     /// Rules that only advise judge it after its commit.
     #[test]

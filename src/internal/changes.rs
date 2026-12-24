@@ -178,6 +178,7 @@ impl Lent {
     }
 
     /// Whether nothing of the change is staged yet.
+    #[cfg(feature = "shacl-core")]
     pub(super) fn is_empty(&self) -> bool {
         lock(&self.effects).graphs.is_empty()
     }

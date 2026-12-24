@@ -404,8 +404,8 @@ impl GraphStore {
         &self,
         check: impl Fn() -> std::result::Result<(), E>,
     ) -> std::result::Result<StoreReadSnapshot, E> {
-        if self.lent.as_ref().is_some_and(|lent| !lent.is_empty()) {
-            // The index knows nothing of what the change staged before.
+        if self.is_view() {
+            // A change decides on what its transaction reads, and leaves the index to others.
             return Ok(self.read_snapshot());
         }
         let target = self.db.sequence().map_err(StoreError::from)?;
