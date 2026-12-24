@@ -55,6 +55,25 @@ All notable changes to Craqle are documented here.
   flushes that wait at that moment, also if one of its texts is queued only after the deletion.
 - Opening a store no longer builds the whole text index again because one graph is empty or still
   waits to be indexed. Until that was done, the text search found nothing.
+- `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
+  right that was withdrawn while they waited for it no longer counts.
+- `reconcile_graph`, the calls that retry, acknowledge or delete a rejected record and the repair of
+  a topic cursor also check the right when they have the graph.
+- Two policies that are set at the same time get different tags, so all replicas keep the same one.
+- Exports, `describe_subject`, search results with properties, plans, validations and previews no
+  longer show content that was stored with a stricter policy after the right was checked.
+- `shacl_bindings` and `shacl_binding_statuses` check the right again if the policy of the data
+  graph changed while they read.
+- `compile_shacl`, `compile_rocrate_policy` and `bind_shacl` check the right to the rules and to
+  everything they import before they answer, also when they answer with an error. Before, only the
+  rules and their direct imports were checked ahead of an error.
+- `prepare_rocrate_document` answers `StalePreparedState` if the policy of the graph changed after
+  the right was checked, so a prepared document holds nothing the caller may not read.
+- A SPARQL update finds its changes again if its graph changed while it waited, within the deadline
+  of the call. Two updates that replaced the same value left both new ones.
+- `list_rejected_replication_records` leaves out records without a graph and graphs that the caller
+  may not read, instead of failing. Creating a deleted graph is checked by the last policy of that
+  graph, and `bind_shacl` checks the right to read the rules again right before it binds them.
 - Reconciliation no longer fails with an expired cursor after a local topic reset that keeps
   the genesis, once the topic again holds every own record the cursor consumed. It resets the
   cursor to the start of the new epoch and replays the topic; records the graph already holds

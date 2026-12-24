@@ -9068,17 +9068,22 @@ impl GraphStore {
     }
 
     pub fn graph_tagged_policy(&self, graph: &GraphId) -> Result<TaggedGraphPolicy> {
+        Ok(self.stored_policy(graph)?.unwrap_or(TaggedGraphPolicy {
+            policy: GraphPolicy::default(),
+            tag: PolicyTag::default(),
+        }))
+    }
+
+    /// The policy of a graph, or `None` if it does not exist.
+    pub(crate) fn stored_policy(&self, graph: &GraphId) -> Result<Option<TaggedGraphPolicy>> {
         let Some(graph_id) = self.graph_id_for(graph)? else {
-            return Ok(TaggedGraphPolicy {
-                policy: GraphPolicy::default(),
-                tag: PolicyTag::default(),
-            });
+            return Ok(None);
         };
-        let meta = self.read_graph_meta(graph_id)?.unwrap_or_default();
-        Ok(TaggedGraphPolicy {
+        let meta = self.read_graph_meta(graph_id)?;
+        Ok(meta.map(|meta| TaggedGraphPolicy {
             policy: meta.policy,
             tag: meta.policy_tag,
-        })
+        }))
     }
 
     pub fn irokle_topic_id(&self, graph: &GraphId) -> Result<Option<[u8; 32]>> {
