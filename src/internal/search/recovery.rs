@@ -1177,6 +1177,92 @@ fn larger_budget_retries() {
     assert_eq!(index.search("word", 8).unwrap().len(), 1);
 }
 
+/// A store with a text that is left out finds all others right after it opens again, whatever
+/// happened to other graphs before. The text itself is still owed.
+#[test]
+fn left_out_reopens() {
+    for case in ["nothing", "changed", "created", "deleted", "indexed anew"] {
+        let dir = tempdir().unwrap();
+        let open = || {
+            let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(64 << 10);
+            let options = crate::CraqleOptions::default().with_memory_budget(memory);
+            CraqleNode::open_with_options(dir.path(), options).unwrap()
+        };
+        let graphs = [0, 1, 2, 3].map(|number| GraphId::new(&format!("urn:test:left:{number}")));
+        let [large, other, last, new] = &graphs;
+        let create = |node: &CraqleNode, graph: &GraphId| {
+            let request = crate_request(graph, "leftneedle", true);
+            node.create_crate(&AllowAllAuthorizer, request).unwrap();
+        };
+        let node = open();
+        for graph in [large, other, last] {
+            create(&node, graph);
+        }
+        node.flush_search_updates().unwrap();
+        write_text(&node.store, large, (0, &"word ".repeat(10_000)));
+        let diagnostics = crate::GraphDiagnostics::default();
+        let stored = node.store.set_graph_diagnostics(large, &diagnostics);
+        stored.unwrap();
+        let mut expected = vec![large, other, last];
+        match case {
+            "changed" => write_text(&node.store, other, (1, "changed")),
+            "created" => {
+                create(&node, new);
+                expected.push(new);
+            }
+            "deleted" => {
+                node.delete_graph(&AllowAllAuthorizer, last).unwrap();
+                expected.pop();
+            }
+            "indexed anew" => {
+                node.store.ensure_reindex(other).unwrap();
+            }
+            _ => {}
+        }
+        node.flush_search_updates().unwrap_err();
+        drop(node);
+
+        let node = open();
+        let hits = node.search.search("leftneedle", 20).unwrap();
+        let mut found: Vec<_> = hits.into_iter().map(|hit| hit.graph_id).collect();
+        found.sort();
+        found.dedup();
+        let expected: Vec<_> = expected.into_iter().map(GraphId::as_str).collect();
+        assert_eq!(found, expected, "{case}");
+        let coverage = node.store.search_coverage().unwrap().unwrap();
+        assert_eq!(coverage.rebuild, None, "{case}: the index is built anew");
+        node.flush_search_updates().unwrap_err();
+    }
+}
+
+/// Only the certificate makes the next opening trust a graph that changed. It keeps its token, and
+/// a pending rebuild of the whole index gets none.
+#[test]
+fn certificate_keeps_token() {
+    for renewed in [false, true] {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = settled(dir.path());
+        index.prepared_bytes = 16 * 1_024;
+        let graph = GraphId::new(RAW_GRAPH);
+        write_text(&store, &graph, (0, &"word ".repeat(1_000)));
+        let new = GraphId::new("urn:test:new");
+        store.create_graph(&new).unwrap();
+        write_needle(&store, &new, 1);
+        crate::flush_search_queue(&store, &index).unwrap_err();
+        let before = store.search_coverage().unwrap().unwrap();
+        if renewed {
+            index.renew_certificate(&store).unwrap();
+            let after = store.search_coverage().unwrap().unwrap();
+            assert_ne!(after.manifest_hash, before.manifest_hash);
+            assert_eq!(after.covered, before.covered);
+        }
+        assert_eq!(index.bind_store(&store).unwrap().is_none(), renewed);
+        let bound = store.search_coverage().unwrap();
+        index.renew_certificate(&store).unwrap();
+        assert_eq!(store.search_coverage().unwrap(), bound);
+    }
+}
+
 /// A flush ends although each pass finds a new graph and an update of the whole last one.
 #[test]
 fn flush_stays_bounded() {

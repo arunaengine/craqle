@@ -1322,6 +1322,10 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
                 if !progress.failures.is_empty() {
                     retry_at = settle_search_failures(&mut pending, &progress.failures);
                     active = retry_at.is_none() && progress.covered != 0 && progress.remaining;
+                    #[cfg(feature = "search")]
+                    if let Err(error) = ctx.search.renew_certificate(&ctx.store) {
+                        tracing::warn!(%error, "changed graphs could not be certified");
+                    }
                     continue;
                 }
                 active = progress.remaining;
