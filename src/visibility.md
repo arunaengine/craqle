@@ -22,6 +22,14 @@ Craqle has several read boundaries. They are not one transaction across indexes.
   index repairs scheduled after the call need another flush.
 - [`CraqleNode::search_resources`] hydrates hits from current store state and
   rechecks current policy, so a hit can disappear between search and hydration.
+- A write decides by the policy that the graph has when the write gets it, not when it was called.
+  Exports, descriptions and plans read again if the policy changes while they read.
+- With Irokle, the content and the policy of one published write are two commits. Set a stricter
+  policy before the content that needs it, or former readers can see that content for a moment.
+- A SPARQL update reads other graphs before it waits for the graph it writes. A right to read
+  them that ends during this wait still counts.
+- Scores of the text search count the texts of all graphs, so they hint at how common a word is
+  in graphs that the caller may not read.
 
 Cancellation and timeouts are cooperative: they are checked between units of
 work, and an ended budget returns an error instead of a shortened result.

@@ -95,6 +95,16 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- A right that is withdrawn while a call waits for a graph no longer counts. This concerns
+  `delete_graph`, `set_policy_with`, `reconcile_graph`, the calls for rejected records, the repair
+  of a topic cursor and the rules of `bind_shacl`. They now decide when they have the graph.
+- Exports, `describe_subject`, search results with properties, plans, validations and previews no
+  longer show content that was stored with a stricter policy after the right was checked.
+- Two policies that are set at the same time get different tags, so all replicas keep the same one.
+- A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
+  replaced the same value left both new ones.
+- `list_rejected_replication_records` leaves out graphs that the caller may not read instead of
+  failing with their name. Creating a deleted graph is checked by the last policy of that graph.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so were the ones
   behind it. Now it stays queued, the next pass begins with it, and only a document that is too
