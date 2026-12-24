@@ -11408,6 +11408,19 @@ impl GraphStore {
         Ok(switches)
     }
 
+    /// The token at which a stage goes on or ends. Later updates of its graph do not move it.
+    #[cfg(feature = "search")]
+    pub(crate) fn search_stage_due(&self, job: &StageJob) -> Result<u64> {
+        let graph = hash_term(&EncodedTerm::from_named_node(&job.graph.0));
+        for key in [graph_delete_key(graph), graph_reindex_key(graph)] {
+            if let Some(tokens) = self.graphs.get(key)? {
+                return Ok(decode_dirty_tokens(tokens.as_ref(), "search stage tokens")?.oldest);
+            }
+        }
+        // Every stage has work in the queue until it is published, so this needs a damaged queue.
+        Ok(job.target)
+    }
+
     /// The generation of every staged graph of one index, and the token at which it is due.
     #[cfg(feature = "search")]
     pub(crate) fn staged_search_graphs(
@@ -11422,14 +11435,7 @@ impl GraphStore {
             }
             let stored = decode_search_stage(value.as_ref())?;
             if stored.format == SEARCH_META_FORMAT && stored.index_id == index_id {
-                // A deleted graph is not indexed further, so its stage ends with the deletion.
-                let deletion = graph_delete_key(decode_term_id(&key[1..], "search stage graph")?);
-                let due = match self.graphs.get(deletion)? {
-                    Some(tokens) => {
-                        decode_dirty_tokens(tokens.as_ref(), "graph delete tokens")?.oldest
-                    }
-                    None => stored.job.target,
-                };
+                let due = self.search_stage_due(&stored.job)?;
                 staged.push((stored.job.graph, stored.job.generation, due));
             }
         }

@@ -3491,7 +3491,8 @@ impl SearchIndex {
                 };
                 if let Some(stage) = pass.store.search_stage(&request)? {
                     // The stage may have begun after the flush, which then covers it too.
-                    pass.cover_until(stage.target);
+                    let due = pass.store.search_stage_due(&stage)?;
+                    pass.cover_until(due);
                     continue;
                 }
             }
