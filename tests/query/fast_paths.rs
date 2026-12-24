@@ -583,6 +583,7 @@ fn count_bindings_equivalent() {
     .unwrap();
     node.rebuild_graph_diagnostics(&graph).unwrap();
     node.ensure_query_indexes();
+    node.wait_query_index().unwrap();
 
     for triple in [
         "?s ?p ?o",
@@ -686,6 +687,7 @@ fn star_preserves_multiplicity() {
     node.apply_changes_unchecked(&graph, changes).unwrap();
     node.rebuild_graph_diagnostics(&graph).unwrap();
     node.ensure_query_indexes();
+    node.wait_query_index().unwrap();
 
     for query in [
         "SELECT (COUNT(*) AS ?count) WHERE { \
@@ -893,6 +895,7 @@ fn chain_domains_explicit() {
     .unwrap();
     node.rebuild_graph_diagnostics(&graph).unwrap();
     node.ensure_query_indexes();
+    node.wait_query_index().unwrap();
 
     for body in [
         "?s <urn:p:1> ?key . ?key <urn:q:1> ?value",

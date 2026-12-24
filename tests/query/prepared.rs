@@ -40,6 +40,7 @@ fn prepared_reads_fresh() {
         )],
     )
     .unwrap();
+    node.wait_query_index().unwrap();
 
     let sparql = "SELECT ?s ?o WHERE { ?s <urn:test:prepared:p> ?o }";
     let old = node

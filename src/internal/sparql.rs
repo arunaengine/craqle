@@ -790,6 +790,9 @@ thread_local! {
 /// union view filtered by graph term ID.
 const EXPLICIT_GRAPH_LIMIT: usize = 32;
 
+/// Quads of a graph that a query reads without the index rather than wait for it.
+const SOURCE_QUADS: usize = 128;
+
 const COMMON_PREFIXES: &str = "\
 PREFIX schema: <http://schema.org/>\n\
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
@@ -1167,8 +1170,7 @@ impl SparqlEngine {
     ) -> Result<(QueryExecution, ReadStatistics)> {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, parse_time);
-        let view =
-            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
+        let view = self.query_view(scope, (options, &clock))?;
         authorize_graph_scope(&view, scope, explicit_auth)?;
         let reads = |graph: &GraphId, policy: &GraphPolicy| {
             explicit_auth
@@ -1253,6 +1255,33 @@ impl SparqlEngine {
             collect_plan_statistics,
         )
         .map_err(|error| clock.store_error(error))
+    }
+
+    /// The state that a query reads, with every commit that ended before the query began.
+    fn query_view(
+        &self,
+        scope: GraphScope<'_>,
+        (options, clock): (&QueryOptions, &RequestClock),
+    ) -> Result<StoreReadView<'_>> {
+        if options.read_mode == QueryReadMode::Auto
+            && let Some(graph) = single_graph(scope)
+        {
+            // Commits of other graphs that wait for the index cannot change the answer.
+            let view = StoreReadView::of_graph(&self.store, graph);
+            let all = QuadPattern {
+                graph: Some(graph),
+                ..QuadPattern::default()
+            };
+            let is_small = || -> Result<bool> {
+                let mut quads = view.snapshot().source_quad_cursor(&self.store, all);
+                let mut quads = std::iter::from_fn(|| quads.next_candidate());
+                Ok(quads.nth(SOURCE_QUADS).transpose()?.is_none())
+            };
+            if !self.store.view_waits(view.snapshot())? || is_small()? {
+                return Ok(view);
+            }
+        }
+        StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())
     }
 
     fn execute_query(

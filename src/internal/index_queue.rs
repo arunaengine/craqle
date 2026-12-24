@@ -456,7 +456,7 @@ impl GraphStore {
     }
 
     /// Whether commits of the graph of this view, or of any graph, wait for the index.
-    pub(super) fn view_waits(&self, view: &StoreReadSnapshot) -> Result<bool> {
+    pub(crate) fn view_waits(&self, view: &StoreReadSnapshot) -> Result<bool> {
         let Some(queue) = view.queue else {
             return self.queue_waits(view);
         };
@@ -1173,6 +1173,52 @@ mod tests {
         held.finish();
         let view = store.query_snapshot(|| Ok::<_, StoreError>(())).unwrap();
         assert!(view.query_index_admission(&store).unwrap().trusted);
+    }
+
+    /// A query on one graph uses its index rows while commits of other graphs wait. While its own
+    /// commits wait, it reads the source of a small graph and settles the index of a large one.
+    #[test]
+    fn foreign_commit_passes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(GraphStore::open(directory.path()).unwrap());
+        let search = Arc::new(crate::search::SearchIndex::open_in_memory().unwrap());
+        let engine = crate::sparql::SparqlEngine::new(store.clone(), search);
+        let graphs = ["own", "other"].map(|name| GraphId::new(&format!("urn:test:queue:{name}")));
+        let actor = ActorId::from_bytes([9; 32]);
+        let add = |graph: &GraphId, counters: std::ops::Range<u64>| {
+            commit_queued(&store, |batch| {
+                for counter in counters {
+                    let quad = quad(&store, graph, &format!("row-{counter}"));
+                    let dot = Dot { actor, counter };
+                    store.insert_quad(batch, QuadAdd { quad, dot }).unwrap();
+                }
+            });
+        };
+        for graph in &graphs {
+            store.create_graph(graph).unwrap();
+        }
+        add(&graphs[0], 1..2);
+        store.catch_up_index().unwrap();
+        // Nobody can settle the index from here on.
+        let held = store.qv_gate.try_acquire().unwrap();
+        let ask = |graph: &GraphId| {
+            let sparql = "SELECT ?o WHERE { ?s <urn:test:predicate> ?o }";
+            let mode = crate::QueryReadMode::Auto;
+            let graphs = std::slice::from_ref(graph);
+            let (results, read) = engine.query_graph_mode(sparql, graphs, mode).unwrap();
+            let crate::QueryResults::Solutions(rows) = results else {
+                panic!("expected rows");
+            };
+            (rows.len(), read.fallback_reason)
+        };
+        add(&graphs[1], 1..2);
+        assert_eq!(ask(&graphs[0]), (1, None));
+        add(&graphs[0], 2..3);
+        let behind = Some("source-commit-projection-pending".to_owned());
+        assert_eq!(ask(&graphs[0]), (2, behind));
+        held.finish();
+        add(&graphs[0], 3..200);
+        assert_eq!(ask(&graphs[0]), (199, None));
     }
 
     /// A state that was covered stays usable while later commits wait.

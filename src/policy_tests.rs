@@ -2,13 +2,16 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::{
-    Action, AuthorizationError, CraqleErrorKind, CraqleNode, CraqleOptions, EncodedTerm, GraphId,
-    GraphPolicy, MaterializedQuadChange, QueryOptions, QueryRequest, QueryResults, Result,
-    SearchStorage, vocab,
+    Action, AllowAllAuthorizer, AuthorizationError, CraqleErrorKind, CraqleNode, CraqleOptions,
+    EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange, QueryOptions, QueryRequest,
+    QueryResults, Result, RoCrateWrite, SearchStorage, vocab,
 };
 #[cfg(feature = "search")]
-use crate::{AllowAllAuthorizer, Authorizer, GraphSearchRequest, RoCrateWrite, SearchRequest};
+use crate::{Authorizer, GraphSearchRequest, SearchRequest};
 
 const ALLOWED: &str = "urn:test:policy:allowed";
 const DENIED: &str = "urn:test:policy:denied";
@@ -317,4 +320,62 @@ fn old_words_hidden() {
     let private = paths(&["/a"], false);
     node.store.set_graph_policy(&second, &private).unwrap();
     assert_eq!(hits(&node, &public_only, (&second, "keptword")), [0; 4]);
+}
+
+/// A query on one graph sees each commit that ended before it began, with the content and the
+/// policy of one state, whether or not the index follows.
+#[test]
+fn own_commit_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(directory.path()).unwrap();
+    let graph = GraphId::new("urn:test:own-commit");
+    let ended = AtomicUsize::new(0);
+    let sparql = format!("SELECT ?o WHERE {{ <{graph}> <http://schema.org/name> ?o }}");
+    let write = |version: usize| {
+        node.store.pause_index_worker(version % 20 < 5);
+        let write = RoCrateWrite {
+            graph: graph.clone(),
+            jsonld: &crate::staged_tests::document(&graph, &format!("v{version}")),
+            policy: GraphPolicy {
+                public: true,
+                permission_paths: vec![format!("/v{version}")],
+            },
+            durability: crate::CraqleRequestDurability::WalAlreadyDurable,
+            actor: None,
+            commit: None,
+        };
+        node.apply_rocrate_with(&AllowAllAuthorizer, write).unwrap();
+        ended.store(version, Ordering::SeqCst);
+    };
+    write(1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| (2..=200).for_each(write));
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while ended.load(Ordering::SeqCst) < 200 {
+                    let least = ended.load(Ordering::SeqCst);
+                    let seen = Mutex::new(Vec::new());
+                    let auth = |_: &GraphId,
+                                policy: &GraphPolicy,
+                                _: Action|
+                     -> std::result::Result<(), AuthorizationError> {
+                        let paths = policy.permission_paths.clone();
+                        seen.lock().unwrap().extend(paths);
+                        Ok(())
+                    };
+                    let graphs = std::slice::from_ref(&graph);
+                    let results = node.query_in_graphs(&auth, graphs, &sparql).unwrap();
+                    let QueryResults::Solutions(rows) = results else {
+                        panic!("expected solutions, got {results:?}");
+                    };
+                    assert_eq!(rows.len(), 1);
+                    let version = rows[0]["o"].0.trim_matches('"').to_owned();
+                    assert!(version[1..].parse::<usize>().unwrap() >= least);
+                    for path in seen.into_inner().unwrap() {
+                        assert_eq!(path[1..], version);
+                    }
+                }
+            });
+        }
+    });
 }

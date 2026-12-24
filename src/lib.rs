@@ -4508,7 +4508,8 @@ impl CraqleNode {
     }
 
     /// Waits until the query index covers every commit that has ended and returns the database
-    /// sequence it covers. SPARQL queries wait for it themselves, reads of one graph never do.
+    /// sequence it covers. SPARQL queries over several graphs wait for it themselves. Reads of one
+    /// graph never do, and a query on one graph only for a large graph that just changed.
     pub fn wait_query_index(&self) -> Result<u64> {
         Ok(self.store.catch_up_index()?)
     }
