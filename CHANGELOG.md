@@ -113,8 +113,9 @@ All notable changes to Craqle are documented here.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so were the ones
   behind it. Now it stays queued, the next pass begins with it, and only a document that is too
-  large for the whole budget is left out, with one warning in the log. What earlier versions noted
-  this way is tried again once after the update.
+  large for the whole budget is left out, with one warning in the log. A graph that is left out for
+  such a document is tried again with each later change. What earlier versions noted this way is
+  tried again once after the update.
 - The text search finds a graph only by words of a revision that the caller could read. After a
   private graph became public, words of its private text found it until the index had caught up.
   A graph that opens to more readers is indexed again and comes to them with that. The index is
