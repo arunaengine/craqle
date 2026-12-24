@@ -231,6 +231,60 @@ fn change_commits_whole() {
     });
 }
 
+/// A create that was accepted before is built from the log of its caller, whatever the rules for its
+/// date are by now, also a second time. A new one is refused.
+#[test]
+fn old_creates_built() {
+    each_database(|folder, kind| {
+        let database = open_database(folder, kind);
+        let node = open_node(&database, "old/").unwrap();
+        let [alone, staged] =
+            ["alone", "staged"].map(|name| GraphId::new(&format!("https://example.org/{name}/")));
+        let create = |graph: &GraphId, durability| {
+            let write = CrateWrite {
+                request: CreateCrateRequest::new(
+                    graph.clone(),
+                    "Old",
+                    "A crate with the year alone",
+                    "2024",
+                    None,
+                    policy("/old"),
+                ),
+                version: RoCrateVersion::default(),
+                durability,
+                actor: None,
+            };
+            if *graph == alone {
+                return node.create_crate_with_durability(
+                    &AllowAllAuthorizer,
+                    write.request,
+                    durability,
+                );
+            }
+            let mut change = node.begin_change([graph.clone()]).unwrap();
+            let mut tx = database.transaction().unwrap();
+            let batch = change
+                .stage(&mut tx)
+                .create_crate(&AllowAllAuthorizer, write)?;
+            tx.commit().unwrap();
+            change.publish().follow_up().unwrap();
+            Ok(batch)
+        };
+        for graph in [&alone, &staged] {
+            let refused = create(graph, CraqleRequestDurability::Durable).unwrap_err();
+            assert!(refused.to_string().contains("invalid_date_published"));
+            assert!(!node.contains_graph(graph).unwrap());
+            assert!(!create(graph, WAL).unwrap().ops.is_empty());
+            assert!(create(graph, WAL).unwrap().ops.is_empty());
+            let refused = create(graph, CraqleRequestDurability::Durable).unwrap_err();
+            assert!(refused.to_string().contains("invalid_date_published"));
+            let stored = node.graph_snapshot(graph).unwrap();
+            assert!(format!("{stored:?}").contains("2024"));
+        }
+        await_settled(&node);
+    });
+}
+
 /// A change reads its own documents as the node does after the commit, so that a row made from
 /// them can be part of that commit. A refused one leaves nothing of them.
 #[test]

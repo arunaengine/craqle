@@ -67,6 +67,8 @@ All notable changes to Craqle are documented here.
   other graphs.
 - `create_crate` for a graph that somebody created or filled meanwhile fails with
   `StalePreparedState` instead of adding to that content.
+- `create_crate` refuses a `datePublished` that is no date, as `validate_create_crate` does. With
+  `WalAlreadyDurable` it builds what the caller accepted before, whatever its date looks like.
 - A search rebuild commits the index once per pass instead of once per subject.
 - A rebuild of the text index ends also while others write without a pause. What is written during
   the rebuild is found once it has ended, or once it waits for a graph that cannot be indexed.

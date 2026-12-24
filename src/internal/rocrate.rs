@@ -562,13 +562,21 @@ impl RoCrateManager {
                     None,
                     version,
                 ));
-                validate_import_triples(&graph_id, &target, None)?;
+                if !self.replays_log() {
+                    validate_import_triples(&graph_id, &target, None)?;
+                }
                 diff_triples(&graph_id, &self.replacement_base(&cx, &target)?, &target)?
             }
         };
         Ok(self
             .engine
             .apply_changes_hints(&graph_id, changes, self.plain_extras())?)
+    }
+
+    /// Whether a create comes from the log of the caller. It was accepted before, maybe by older
+    /// rules, so it is built without checking the crate again.
+    fn replays_log(&self) -> bool {
+        !self.settings.persist
     }
 
     /// Checks and commits a crate for a graph that had no content when `base` was read.
@@ -578,7 +586,9 @@ impl RoCrateManager {
         (base, changes): (PreparedGraphBase, Vec<MaterializedQuadChange>),
     ) -> Result<Batch, RoCrateError> {
         // The changes are the whole crate, so checking it covers the rules for changes.
-        validate_import_triples(graph, &triples_from_changes(&changes), None)?;
+        if !self.replays_log() {
+            validate_import_triples(graph, &triples_from_changes(&changes), None)?;
+        }
         let write = crate::replication::PreparedWrite {
             graph,
             changes,
