@@ -220,6 +220,9 @@ const SEARCH_NEXT_KEY: &[u8] = b"N";
 const SEARCH_COVERAGE_KEY: &[u8] = b"C";
 const SEARCH_HEAD_KEY: &[u8] = b"H";
 const SEARCH_SCHEMA_KEY: &[u8] = b"V";
+/// The budget of the last opening, stored once the failures are gone that a smaller budget or an
+/// earlier version noted.
+const SEARCH_RETRY_KEY: &[u8] = b"T";
 #[cfg(feature = "search")]
 const SEARCH_MANIFEST_KEY: &[u8] = b"M";
 #[cfg(feature = "search")]
@@ -2704,8 +2707,15 @@ impl SearchSnapshot {
         };
         let value = self
             .snapshot
-            .get(&self.graphs, graph_diagnostics_key(graph))?
-            .ok_or(StoreError::InvalidSearchState("search-diagnostics-missing"))?;
+            .get(&self.graphs, graph_diagnostics_key(graph))?;
+        let Some(value) = value else {
+            // A graph can have a policy before it has content, and diagnostics come with that.
+            let mut quads = self.snapshot.prefix(&self.quads, graph.to_be_bytes());
+            return match quads.next() {
+                None => Ok(HashSet::new()),
+                Some(_) => Err(StoreError::InvalidSearchState("search-diagnostics-missing")),
+            };
+        };
         if value.len() > byte_limit {
             return Err(StoreError::LimitExceeded {
                 resource: "search diagnostics bytes",
@@ -7880,6 +7890,7 @@ impl GraphStore {
     }
 
     fn migrate_search_meta(&self) -> Result<()> {
+        let budget = self.memory_budget().prepared_work_bytes();
         if let Some(value) = self.search_meta.get(SEARCH_SCHEMA_KEY)? {
             let found = u16::from_be_bytes(
                 value
@@ -7893,7 +7904,14 @@ impl GraphStore {
                     supported: SEARCH_META_FORMAT,
                 });
             }
-            if found == SEARCH_META_FORMAT {
+            let noted = self.search_meta.get(SEARCH_RETRY_KEY)?;
+            let noted = noted.and_then(|value| decode_u64(value.as_ref(), "search budget").ok());
+            if found == SEARCH_META_FORMAT && noted.is_some_and(|noted| noted >= budget) {
+                if noted != Some(budget) {
+                    let mut batch = self.buffered_batch();
+                    batch.insert(&self.search_meta, SEARCH_RETRY_KEY, budget.to_be_bytes());
+                    self.commit_fjall_batch(batch)?;
+                }
                 return Ok(());
             }
         }
@@ -7914,6 +7932,7 @@ impl GraphStore {
                     SEARCH_SCHEMA_KEY,
                     SEARCH_META_FORMAT.to_be_bytes(),
                 );
+                batch.insert(&self.search_meta, SEARCH_RETRY_KEY, budget.to_be_bytes());
                 self.commit_fjall_batch(batch)?;
                 return Ok(());
             }
@@ -10011,7 +10030,9 @@ impl GraphStore {
             oversized: None,
         };
         let range = resume_range(&[SEARCH_ORDER_PREFIX], after.as_ref().map(|key| &key[..]));
-        for guard in self.search_queue.range(range) {
+        // Plain reads show parts of a commit, and content that is read later may lack its rest.
+        let snapshot = self.db.snapshot();
+        for guard in snapshot.range(&self.search_queue, range) {
             let (key, identity) = guard.into_inner()?;
             let cursor = decode_search_order(key.as_ref())?;
             if scan.max_token.is_some_and(|bound| cursor.token > bound) {
@@ -10026,18 +10047,17 @@ impl GraphStore {
                 page.next = Some(cursor);
                 continue;
             }
-            let current = self
-                .graphs
-                .get(identity.as_ref())?
+            let current = snapshot
+                .get(&self.graphs, identity.as_ref())?
                 .ok_or(StoreError::InvalidSearchState("queue-order-orphan"))?;
             let tokens = decode_dirty_tokens(current.as_ref(), "fts queue tokens")?;
             if tokens.oldest != cursor.token {
                 return Err(StoreError::InvalidSearchState("queue-order-token-mismatch"));
             }
-            let graph_bytes =
-                self.terms
-                    .size_of(cursor.graph.to_be_bytes())?
-                    .ok_or(StoreError::TermNotFound(cursor.graph.0))? as usize;
+            let graph_bytes = snapshot
+                .size_of(&self.terms, cursor.graph.to_be_bytes())?
+                .ok_or(StoreError::TermNotFound(cursor.graph.0))?
+                as usize;
             let encoded = key
                 .len()
                 .saturating_add(identity.len())
@@ -10196,8 +10216,9 @@ impl GraphStore {
         self.commit_fjall_batch(batch)
     }
 
+    /// Notes why a graph is left out, removes its stage and returns the note as it is stored.
     #[cfg(feature = "search")]
-    pub(crate) fn quarantine_search_failure(&self, failure: &StageFailure) -> Result<()> {
+    pub(crate) fn quarantine_search_failure(&self, failure: &StageFailure) -> Result<RetryState> {
         if !matches!(failure.state.id.kind, QueueKind::Reindex)
             || failure.state.id.subject.is_some()
         {
@@ -10207,17 +10228,15 @@ impl GraphStore {
         let graph_id = self
             .graph_id_for(&failure.state.id.graph)?
             .ok_or(StoreError::InvalidSearchState("search-stage-graph-missing"))?;
-        let current =
-            self.graphs
-                .get(graph_reindex_key(graph_id))?
-                .ok_or(StoreError::InvalidSearchState(
-                    "search-reindex-debt-missing",
-                ))?;
+        // Deleted or queued again since the pass read its entry, so another try follows.
+        let mut again = failure.state.clone();
+        (again.attempts, again.retry_at_ms) = (1, 0);
+        let Some(current) = self.graphs.get(graph_reindex_key(graph_id))? else {
+            return Ok(again);
+        };
         let tokens = decode_dirty_tokens(current.as_ref(), "graph reindex tokens")?;
         if failure.state.owed_from != tokens.oldest || failure.state.target != tokens.latest {
-            return Err(StoreError::InvalidSearchState(
-                "search-stage-failure-target",
-            ));
+            return Ok(again);
         }
         let cursor = QueueCursor {
             token: tokens.oldest,
@@ -10225,6 +10244,7 @@ impl GraphStore {
             graph: graph_id,
             subject: None,
         };
+        let mut state = failure.state.clone();
         if let Some(value) = self.search_meta.get(search_failure_key(cursor))? {
             let existing: RetryState = postcard::from_bytes(value.as_ref())?;
             if existing.id != failure.state.id
@@ -10235,6 +10255,20 @@ impl GraphStore {
                 return Err(StoreError::InvalidSearchState(
                     "search-stage-failure-conflict",
                 ));
+            }
+        } else {
+            // A change that is newer than the stage found no note to clear, so another try follows.
+            let seen = failure.job.as_ref().map_or(state.target, |job| job.target);
+            let mut changed = seen < tokens.latest;
+            for guard in self.graphs.prefix(graph_dirty_scope(graph_id)) {
+                if changed {
+                    break;
+                }
+                let (_, value) = guard.into_inner()?;
+                changed = decode_dirty_tokens(value.as_ref(), "graph dirty tokens")?.latest > seen;
+            }
+            if changed {
+                (state.attempts, state.retry_at_ms) = (1, 0);
             }
         }
         let stage = self.stored_search_stage(&failure.state.id.graph)?;
@@ -10252,7 +10286,7 @@ impl GraphStore {
         batch.insert(
             &self.search_meta,
             search_failure_key(cursor),
-            postcard::to_allocvec(&failure.state)?,
+            postcard::to_allocvec(&state)?,
         );
         if let Some(stage) = stage {
             batch.remove(&self.search_meta, search_stage_key(&failure.state.id.graph));
@@ -10264,7 +10298,8 @@ impl GraphStore {
                 },
             )?;
         }
-        self.commit_fjall_batch(batch)
+        self.commit_fjall_batch(batch)?;
+        Ok(state)
     }
 
     #[cfg(feature = "search")]
@@ -10433,6 +10468,41 @@ impl GraphStore {
         Ok(stored)
     }
 
+    /// Whether search work of a graph is queued behind `target`, or the graph is empty.
+    #[cfg(feature = "search")]
+    pub(crate) fn search_work_queued(&self, graph: &GraphId, target: u64) -> Result<bool> {
+        let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let snapshot = self.db.snapshot();
+        for scope in [
+            graph_dirty_scope(graph),
+            graph_reindex_key(graph),
+            graph_delete_key(graph),
+        ] {
+            for guard in snapshot.prefix(&self.graphs, scope) {
+                let (_, value) = guard.into_inner()?;
+                if decode_dirty_tokens(value.as_ref(), "fts queue tokens")?.oldest > target {
+                    return Ok(true);
+                }
+            }
+        }
+        let quads = snapshot.prefix(&self.quads, graph.to_be_bytes()).next();
+        Ok(snapshot.contains_key(&self.graphs, graph_meta_key(graph))? && quads.is_none())
+    }
+
+    /// Loses the order of the search queue, and with `whole` all other search rows too. Test-only.
+    #[cfg(all(test, feature = "search"))]
+    pub(crate) fn drop_search_rows(&self, whole: bool) {
+        let mut batch = self.buffered_batch();
+        let spaces = [&self.search_queue, &self.search_meta];
+        for space in spaces.into_iter().take(1 + usize::from(whole)) {
+            for guard in space.iter() {
+                let (key, _) = guard.into_inner().unwrap();
+                batch.remove(space, key);
+            }
+        }
+        self.commit_fjall_batch(batch).unwrap();
+    }
+
     #[cfg(feature = "search")]
     pub(crate) fn scan_search_manifest(
         &self,
@@ -10548,19 +10618,24 @@ impl GraphStore {
             let active = generation
                 .as_ref()
                 .and_then(|stored| stored.generation.active);
+            let live = view
+                .snapshot
+                .get(&view.graphs, graph_meta_key(graph))?
+                .is_some();
+            // What is left of a deleted graph names the index that it was deleted from, and so does
+            // everything of it while its deletion is queued. This index counts none of that.
+            let gone = !live && (delete_owed.is_some() || active.is_none() && stage.is_none());
             let wrong_index = generation.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || stored.index_id != scan.index_id
+                stored.format != SEARCH_META_FORMAT || !gone && stored.index_id != scan.index_id
             }) || stage.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || stored.index_id != scan.index_id
+                stored.format != SEARCH_META_FORMAT || !gone && stored.index_id != scan.index_id
             });
             entries.push(ManifestRow {
                 graph: graph_id,
-                active,
+                active: active
+                    .filter(|_| generation.is_some_and(|stored| stored.index_id == scan.index_id)),
                 wrong_index,
-                live: view
-                    .snapshot
-                    .get(&view.graphs, graph_meta_key(graph))?
-                    .is_some(),
+                live,
                 source_owed,
                 delete_owed,
                 stage_target: stage.map(|stored| stored.job.target),
@@ -10572,7 +10647,6 @@ impl GraphStore {
             entries,
             next,
             remaining,
-            bytes,
             oversized,
         })
     }
@@ -10658,12 +10732,25 @@ impl GraphStore {
         })
     }
 
-    /// Graph generations of every in-flight search stage of one index.
+    /// The token at which a stage goes on or ends. Later updates of its graph do not move it.
     #[cfg(feature = "search")]
-    pub(crate) fn staged_search_generations(
+    pub(crate) fn search_stage_due(&self, job: &StageJob) -> Result<u64> {
+        let graph = hash_term(&EncodedTerm::from_named_node(&job.graph.0));
+        for key in [graph_delete_key(graph), graph_reindex_key(graph)] {
+            if let Some(tokens) = self.graphs.get(key)? {
+                return Ok(decode_dirty_tokens(tokens.as_ref(), "search stage tokens")?.oldest);
+            }
+        }
+        // Every stage has work in the queue until it is published, so this needs a damaged queue.
+        Ok(job.target)
+    }
+
+    /// The generation of every staged graph of one index, and the token at which it is due.
+    #[cfg(feature = "search")]
+    pub(crate) fn staged_search_graphs(
         &self,
         index_id: [u8; 16],
-    ) -> Result<Vec<(GraphId, GenerationId)>> {
+    ) -> Result<Vec<(GraphId, GenerationId, u64)>> {
         let mut staged = Vec::new();
         for guard in self.search_meta.prefix([SEARCH_STAGE_PREFIX]) {
             let (key, value) = guard.into_inner()?;
@@ -10672,7 +10759,8 @@ impl GraphStore {
             }
             let stored = decode_search_stage(value.as_ref())?;
             if stored.format == SEARCH_META_FORMAT && stored.index_id == index_id {
-                staged.push((stored.job.graph, stored.job.generation));
+                let due = self.search_stage_due(&stored.job)?;
+                staged.push((stored.job.graph, stored.job.generation, due));
             }
         }
         Ok(staged)
@@ -12233,7 +12321,17 @@ impl GraphStore {
         } = commit;
         let _queue = self.fts_queue_guard();
         let mut search_token = None;
+        let mut changed = None;
         for key in pending_fts.order {
+            if let FtsQueueKey::Subject { graph, .. } = key
+                && changed.replace(graph) != Some(graph)
+            {
+                // A graph that a too large text kept out gets another try with each change.
+                let failure = search_failure_key(FtsQueueKey::Reindex(graph).cursor(0));
+                if self.search_meta.contains_key(failure)? {
+                    batch.remove(&self.search_meta, failure);
+                }
+            }
             if let FtsQueueKey::Delete(graph) = key {
                 self.stage_delete_queue(&mut batch, graph)?;
             }
@@ -13426,6 +13524,46 @@ mod tests {
                 .trusted
         );
         assert!(store.index_contains(quad));
+    }
+
+    /// What was called too large gets one more try after an update and with each larger budget.
+    #[test]
+    #[cfg(feature = "search")]
+    fn earlier_failures_retried() {
+        let (dir, mut store) = setup_store();
+        let graph = GraphId::new("urn:test:marked");
+        store.create_graph(&graph).unwrap();
+        let state = RetryState {
+            id: QueueId {
+                kind: QueueKind::Reindex,
+                graph,
+                subject: None,
+            },
+            owed_from: 1,
+            target: 1,
+            attempts: 1,
+            retry_at_ms: u64::MAX,
+            code: "item-too-large".to_owned(),
+            error_kind: crate::CraqleErrorKind::QueryLimit,
+        };
+        for (earlier, mebibytes, retried) in [
+            (true, 8, true),
+            (false, 8, false),
+            (false, 4, false),
+            (false, 8, true),
+        ] {
+            store.set_fts_failure(&state).unwrap();
+            if earlier {
+                let mut batch = store.buffered_batch();
+                batch.remove(&store.search_meta, SEARCH_RETRY_KEY);
+                store.commit_fjall_batch(batch).unwrap();
+            }
+            drop(store);
+            let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(mebibytes << 20);
+            store = GraphStore::open_with_budget(dir.path(), PersistMode::Buffer, memory).unwrap();
+            let kept = store.fts_failure(&state.id).unwrap();
+            assert_eq!(kept.is_none(), retried, "{mebibytes} MiB");
+        }
     }
 
     #[test]
@@ -15940,6 +16078,64 @@ mod tests {
         let drained = store.scan_fts_subjects(&bound).unwrap();
 
         assert!(drained.entries.iter().any(|entry| entry.subject == subject));
+    }
+
+    /// Reads pages of the queue while whole batches come and, on request, go with their graph.
+    #[cfg(feature = "search")]
+    fn read_during_writes(deletes: bool) {
+        let (_dir, store) = setup_store();
+        let term = |name: &str| store.resolve_term(&named(name)).unwrap();
+        let graph_id = term("urn:test:graph");
+        let subjects = (0..100).map(|number| term(&format!("urn:test:subject:{number}")));
+        let subjects: Vec<TermId> = subjects.collect();
+        let bound = QueueScan {
+            max_token: None,
+            after: None,
+            row_limit: 100,
+            byte_limit: 1_048_576,
+        };
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..100 {
+                    let mut batch = store.new_batch();
+                    for subject in subjects.iter().copied() {
+                        let key = FtsSubject { graph_id, subject };
+                        store.enqueue_fts(&mut batch, key).unwrap();
+                    }
+                    store.commit(batch).unwrap();
+                    let mut batch = store.new_batch();
+                    if deletes {
+                        batch.pending_fts.push(FtsQueueKey::Delete(graph_id));
+                    }
+                    store.commit(batch).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                let page = store.scan_fts_subjects(&bound).unwrap();
+                let content = store.db.snapshot();
+                let head = content.get(&store.search_meta, SEARCH_HEAD_KEY).unwrap();
+                let seen = head.map(|head| u64::from_be_bytes(head.as_ref().try_into().unwrap()));
+                let latest = page.entries.iter().map(|entry| entry.tokens.latest).max();
+                assert!(
+                    deletes || latest <= seen,
+                    "{latest:?} is newer than the content {seen:?}"
+                );
+            }
+        });
+    }
+
+    /// A pass never settles a change that the content it reads afterwards does not have yet.
+    #[test]
+    #[cfg(feature = "search")]
+    fn page_shows_commits() {
+        read_during_writes(false);
+    }
+
+    /// A graph that is deleted while the queue is read takes its order and its tokens together.
+    #[test]
+    #[cfg(feature = "search")]
+    fn page_survives_deletion() {
+        read_during_writes(true);
     }
 
     #[test]

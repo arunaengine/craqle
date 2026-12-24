@@ -37,6 +37,35 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- A change is no longer lost for the text search. If a pass ran at the moment at which a change was
+  stored, it could index the earlier text and note the change as done. The search then showed the
+  earlier text, missed a new document or still found a removed text, until the document changed
+  again or its graph was indexed anew. The stored documents were always right. The main branch has
+  had this fault since 2026-09-23, no release has it. The update does not repair what was lost
+  before, `reindex_search` does. That call ends with an error at a graph that has a text that is too
+  large or that is deleted meanwhile, and leaves the graphs after it as they are.
+- Documents no longer stay out of the text search because others came before them. A document
+  that did not fit into the rest of a pass was noted as too large for good, and so could be the
+  ones behind it. Now it stays queued, the next pass begins with it, and only a document that is too
+  large for the budget of one pass or has more than 2,048 searchable values is left out, with a
+  warning in the log. A graph that is left out for such a document is tried again with each later
+  change. What was noted this way is tried again once after the update, and when the store opens
+  with a larger memory budget than before.
+- Documents come back into the text search once the unreachable entities of their graph fit the
+  memory budget again. Before, each of them stayed out until it changed itself.
+- A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
+  joins a graph that is being indexed, or when a graph is created or deleted while that index is
+  completed. With an empty graph every later flush failed too, and after a restart the text search
+  found nothing.
+- A store that lost the folder of its text index finishes the new index also when graphs were
+  deleted before or are deleted meanwhile. Flushes could fail with `CorruptDerivedData` there.
+- A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
+  graphs hold all the memory that the budget allows for them, also if they are deleted meanwhile.
+- The deletion of a graph while its changes are read for the text search or while it is indexed as
+  a whole no longer fails the flushes that wait at that moment. They can still end with the error of
+  a too large document if indexing that graph had already failed once for it.
+- Opening a store no longer builds the whole text index again because one graph is empty or still
+  waits to be indexed. Until that was done, the text search found nothing.
 - `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
   right that was withdrawn while they waited for it no longer counts.
 - `reconcile_graph`, the calls that retry, acknowledge or delete a rejected record and the repair of

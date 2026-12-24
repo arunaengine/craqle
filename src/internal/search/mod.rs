@@ -113,6 +113,8 @@ pub enum SearchError {
     ItemTooLarge { bytes: usize, limit: usize },
     #[error("search item uses {rows} source rows, limit is {limit}")]
     SourceTooLarge { rows: usize, limit: usize },
+    #[error("the unreachable entities of the graph use {actual} bytes or rows, limit is {limit}")]
+    ListTooLarge { actual: u64, limit: u64 },
     #[error("search index document has malformed {detail}")]
     Damaged { detail: &'static str },
 }
@@ -125,6 +127,7 @@ impl SearchError {
             Self::ItemTooLarge { .. } | Self::SourceTooLarge { .. } | Self::Deadline => {
                 crate::CraqleErrorKind::QueryLimit
             }
+            Self::ListTooLarge { .. } => crate::CraqleErrorKind::QueryLimit,
             Self::Tantivy(_) | Self::Io(_) | Self::Unbound => crate::CraqleErrorKind::Storage,
             Self::Damaged { .. } => crate::CraqleErrorKind::CorruptDerivedData,
             Self::Store(error) => error.kind(),
@@ -156,6 +159,16 @@ struct DrainPass<'a> {
     progress: DrainProgress,
     byte_limit: usize,
     advanced: bool,
+}
+
+impl DrainPass<'_> {
+    /// Leaves work for the next pass that ends only when a flush covers all work up to `token`.
+    fn cover_until(&mut self, token: u64) {
+        if self.bound.max_token.is_some_and(|bound| token > bound) {
+            self.progress.recovery = self.progress.recovery.max(Some(token));
+        }
+        self.progress.remaining = true;
+    }
 }
 
 struct GraphWork<'a> {
@@ -271,6 +284,8 @@ struct ManifestState {
     hash: [u8; 32],
     epoch: u64,
     valid: bool,
+    /// Whether work up to the target is still queued.
+    owed: bool,
     digest_match: bool,
 }
 
@@ -809,6 +824,8 @@ struct OrphanInput<'a> {
 struct StoreSyncCaches {
     snapshot: SearchSnapshot,
     orphaned_subjects: HashMap<GraphId, HashSet<TermId>>,
+    /// Graphs whose unreachable entities could not be read in this pass.
+    unlisted: HashSet<GraphId>,
     orphan_bytes: usize,
     graph_terms: HashMap<GraphId, Option<TermId>>,
 }
@@ -818,6 +835,7 @@ impl StoreSyncCaches {
         Self {
             snapshot: store.search_snapshot(),
             orphaned_subjects: HashMap::new(),
+            unlisted: HashSet::new(),
             orphan_bytes: 0,
             graph_terms: HashMap::new(),
         }
@@ -835,21 +853,8 @@ impl StoreSyncCaches {
             let orphaned = match input.store.search_orphan_ids(&self.snapshot, scope) {
                 Ok(orphaned) => orphaned,
                 Err(crate::store::StoreError::Cancelled) => return Err(SearchError::Cancelled),
-                Err(crate::store::StoreError::LimitExceeded {
-                    resource: "search diagnostics rows",
-                    limit,
-                    actual,
-                }) => {
-                    return Err(SearchError::SourceTooLarge {
-                        rows: usize::try_from(actual).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    });
-                }
                 Err(crate::store::StoreError::LimitExceeded { limit, actual, .. }) => {
-                    return Err(SearchError::ItemTooLarge {
-                        bytes: usize::try_from(actual).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    });
+                    return Err(SearchError::ListTooLarge { actual, limit });
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -859,9 +864,9 @@ impl StoreSyncCaches {
                     .saturating_mul(std::mem::size_of::<TermId>() * 4),
             );
             if bytes > input.byte_limit {
-                return Err(SearchError::ItemTooLarge {
-                    bytes,
-                    limit: input.byte_limit,
+                return Err(SearchError::ListTooLarge {
+                    actual: bytes as u64,
+                    limit: input.byte_limit as u64,
                 });
             }
             self.orphan_bytes = self.orphan_bytes.saturating_add(bytes);
@@ -1209,8 +1214,9 @@ impl SearchIndex {
             .fold(0usize, |bytes, source| bytes.saturating_add(source.bytes))
     }
 
+    /// What one pass may hold, whatever graphs are staged beside it.
     fn work_bytes(&self) -> usize {
-        self.prepared_bytes.saturating_sub(self.stage_bytes()) / 4
+        self.prepared_bytes / 4
     }
 
     fn apply_switch(&self, switched: &GenerationSwitch) {
@@ -1269,13 +1275,12 @@ impl SearchIndex {
 
     fn load_manifest(&self, store: &GraphStore, target: u64) -> Result<ManifestState> {
         let snapshot = store.search_manifest_snapshot()?;
-        let map_limit = self.prepared_bytes / 2;
         let mut generations = GenerationView::default();
         let mut hash = [0u8; 32];
         let mut count = 0u64;
-        let mut valid = snapshot.oldest_owed()?.is_none_or(|owed| owed > target);
+        let owed = snapshot.oldest_owed()?.is_some_and(|owed| owed <= target);
+        let mut valid = !owed;
         let mut after = None;
-        let mut retained = 0usize;
         loop {
             let page = store.scan_search_manifest(
                 &snapshot,
@@ -1283,7 +1288,7 @@ impl SearchIndex {
                     index_id: self.index_id,
                     after,
                     row_limit: SOURCE_PAGE_ROWS,
-                    byte_limit: map_limit.saturating_sub(retained),
+                    byte_limit: self.prepared_bytes / 2,
                 },
             )?;
             if let Some(oversized) = page.oversized {
@@ -1292,18 +1297,24 @@ impl SearchIndex {
                     limit: oversized.limit,
                 });
             }
-            retained = retained.saturating_add(page.bytes);
             for row in page.entries {
-                let old_debt = row.source_owed.is_some_and(|owed| owed <= target)
-                    || row.delete_owed.is_some_and(|owed| owed <= target)
-                    || row.stage_target.is_some_and(|owed| owed <= target);
+                // The queue holds nothing that is due when this counts, so no graph may owe any.
+                let lost_debt = row.source_owed.is_some_and(|owed| owed <= target)
+                    || row.delete_owed.is_some_and(|owed| owed <= target);
                 let missing_live = row.live
                     && row.active.is_none()
                     && row.source_owed.is_none_or(|owed| owed <= target);
                 let stale_dead = !row.live
                     && row.active.is_some()
                     && row.delete_owed.is_none_or(|owed| owed <= target);
-                if row.wrong_index || old_debt || missing_live || stale_dead {
+                // A graph that came or went just now is no damage while its work is queued.
+                let unsettled = row.stage_target.is_some_and(|owed| owed <= target)
+                    || missing_live
+                    || stale_dead;
+                if row.wrong_index
+                    || lost_debt
+                    || valid && unsettled && !store.search_work_queued(&row.graph, target)?
+                {
                     valid = false;
                 }
                 if let Some(generation) = row.active {
@@ -1340,6 +1351,7 @@ impl SearchIndex {
             hash,
             epoch: digest.epoch,
             valid,
+            owed,
             digest_match: digest.count == count && digest.hash == hash,
         })
     }
@@ -1382,6 +1394,12 @@ impl SearchIndex {
             || current.is_none_or(|coverage| coverage.rebuild.is_some());
         let (count, hash, epoch, generations) = if full_scan {
             let manifest = self.load_manifest(store, target)?;
+            // Work that joined a running stage keeps an early place, so another pass takes it.
+            if manifest.owed {
+                return Err(SearchError::Store(
+                    crate::store::StoreError::InvalidSearchState("search-coverage-debt-remains"),
+                ));
+            }
             if !manifest.valid {
                 return Err(SearchError::Store(
                     crate::store::StoreError::InvalidSearchState(
@@ -1465,7 +1483,7 @@ impl SearchIndex {
             .iter()
             .map(|(graph, generation)| key(graph, *generation))
             .collect();
-        for (graph, generation) in store.staged_search_generations(self.index_id)? {
+        for (graph, generation, _) in store.staged_search_graphs(self.index_id)? {
             keep.push(key(graph.as_str(), generation));
         }
         let unaddressed = BooleanQuery::new(vec![
@@ -1671,7 +1689,7 @@ impl SearchIndex {
         store: &GraphStore,
         input: FailureInput<'_>,
     ) -> Result<Option<DrainFailure>> {
-        let Some(state) = store.fts_failure(input.id)? else {
+        let Some(mut state) = store.fts_failure(input.id)? else {
             return Ok(None);
         };
         if state.target != input.target {
@@ -1684,7 +1702,7 @@ impl SearchIndex {
                 graph: state.id.graph.clone(),
             };
             let stage = store.search_stage(&request)?;
-            store.quarantine_search_failure(&StageFailure {
+            state = store.quarantine_search_failure(&StageFailure {
                 index_id: self.index_id,
                 state: state.clone(),
                 job: stage.clone(),
@@ -1722,7 +1740,7 @@ impl SearchIndex {
         let delay = RETRY_BASE_MS
             .saturating_mul(1u64 << shift)
             .min(RETRY_MAX_MS);
-        let state = RetryState {
+        let mut state = RetryState {
             id: failed.input.id.clone(),
             owed_from: failed.input.owed_from,
             target: failed.input.target,
@@ -1735,13 +1753,20 @@ impl SearchIndex {
             code,
             error_kind: failed.error.kind(),
         };
+        // The unreachable entities may be readable again without a change of this entry, which
+        // alone would end a note.
+        let unlisted = matches!(failed.error, SearchError::ListTooLarge { .. })
+            || matches!(class, FailureClass::ItemRetryable);
+        if permanent && unlisted && state.id.kind == QueueKind::Subject {
+            return Ok(drain_failure(&state, &failed.error.to_string()));
+        }
         if permanent && state.id.kind == QueueKind::Reindex {
             let request = GenerationRequest {
                 index_id: self.index_id,
                 graph: state.id.graph.clone(),
             };
             let stage = store.search_stage(&request)?;
-            store.quarantine_search_failure(&StageFailure {
+            state = store.quarantine_search_failure(&StageFailure {
                 index_id: self.index_id,
                 state: state.clone(),
                 job: stage.clone(),
@@ -1754,6 +1779,14 @@ impl SearchIndex {
             }
         } else {
             store.set_fts_failure(&state)?;
+        }
+        if state.retry_at_ms == u64::MAX {
+            tracing::warn!(
+                graph = %state.id.graph,
+                kind = ?state.id.kind,
+                error = %failed.error,
+                "search leaves this out until it changes"
+            );
         }
         Ok(drain_failure(&state, &failed.error.to_string()))
     }
@@ -2476,7 +2509,9 @@ impl SearchIndex {
         // Durable failures are reported after independent bounded work drains;
         // otherwise one bad item can hide a healthy inactive generation.
         if pass.progress.remaining && (pass.progress.covered != 0 || pass.advanced) {
-            pass.progress.failures.clear();
+            pass.progress
+                .failures
+                .retain(|failure| failure.retry_at_ms == 0);
         }
         Ok(pass.progress)
     }
@@ -2609,6 +2644,18 @@ impl SearchIndex {
         !save.page.remaining && save.started
     }
 
+    /// Lets the next pass begin with this entry.
+    fn leave_from(&self, entry: &DirtySubject) {
+        let before = QueueCursor {
+            token: entry.tokens.oldest.saturating_sub(1),
+            kind: QueueKind::Subject,
+            graph: TermId(u128::MAX),
+            subject: Some(TermId(u128::MAX)),
+        };
+        let cursors = self.scan_cursors.lock();
+        cursors.unwrap_or_else(PoisonError::into_inner).subjects = Some(before);
+    }
+
     /// Settle the graphs whose search documents a removal invalidated.
     fn drain_deleted_graphs(&self, pass: &mut DrainPass<'_>) -> Result<()> {
         let scan = self.queue_scan(QueueInput {
@@ -2653,7 +2700,7 @@ impl SearchIndex {
                     store: pass.store,
                     graph: &entry.graph,
                     control: &pass.control,
-                    byte_limit: pass.byte_limit.saturating_sub(page.bytes),
+                    byte_limit: pass.byte_limit,
                 },
                 entry.tokens.latest,
             ) {
@@ -2753,6 +2800,7 @@ impl SearchIndex {
             return Ok(());
         }
 
+        let mut waits = false;
         let mut covered = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
@@ -2766,12 +2814,24 @@ impl SearchIndex {
                 pass.progress.failures.push(failure);
                 continue;
             }
+            // Staged graphs hold their sources until they are done, so new ones wait for room.
+            if self.stage_bytes() > self.prepared_bytes / 2 {
+                let request = GenerationRequest {
+                    index_id: self.index_id,
+                    graph: entry.graph.clone(),
+                };
+                if pass.store.search_stage(&request)?.is_none() {
+                    waits = true;
+                    pass.progress.remaining = true;
+                    continue;
+                }
+            }
             match self.rebuild_queued_graph(
                 GraphWork {
                     store: pass.store,
                     graph: &entry.graph,
                     control: &pass.control,
-                    byte_limit: pass.byte_limit.saturating_sub(page.bytes),
+                    byte_limit: pass.byte_limit,
                 },
                 entry.tokens.latest,
             ) {
@@ -2797,6 +2857,22 @@ impl SearchIndex {
                         .push(self.record_failure(pass.store, FailedItem { input, error })?);
                 }
             }
+        }
+        // The graphs that hold the room may be due only later. One that is deleted for good gives
+        // its room back at once, and its deletion stays in the queue.
+        if waits && covered.is_empty() && !pass.advanced {
+            let mut last = 0;
+            for (graph, generation, due) in pass.store.staged_search_graphs(self.index_id)? {
+                if pass.store.graph_tombstoned(&graph)? {
+                    self.stage_sources
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&generation);
+                } else {
+                    last = last.max(due);
+                }
+            }
+            pass.cover_until(last);
         }
         if covered.is_empty() {
             return Ok(());
@@ -2886,11 +2962,21 @@ impl SearchIndex {
         });
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
-            if prepared_bytes.saturating_add(caches.orphan_bytes) >= prepare_limit {
+            // The first document has the whole budget, so only its own size makes it too large.
+            let used = match prepared.is_empty() {
+                true => 0,
+                false => prepared_bytes.saturating_add(caches.orphan_bytes),
+            };
+            if used >= prepare_limit && used > 0 {
                 // The rest stays queued: acknowledging entries this pass never
                 // prepared would drop their updates permanently.
+                self.leave_from(entry);
                 pass.progress.remaining = true;
                 break;
+            }
+            // Reading them may take the whole graph, so one try a pass is enough.
+            if caches.unlisted.contains(&entry.graph) {
+                continue;
             }
             if !seen.insert((entry.graph.clone(), entry.subject)) {
                 pass.progress.remaining = true;
@@ -2906,15 +2992,14 @@ impl SearchIndex {
                 pass.progress.failures.push(failure);
                 continue;
             }
-            if pass
-                .store
-                .search_stage(&GenerationRequest {
-                    index_id: self.index_id,
-                    graph: entry.graph.clone(),
-                })?
-                .is_some()
-            {
-                pass.progress.remaining = true;
+            let request = GenerationRequest {
+                index_id: self.index_id,
+                graph: entry.graph.clone(),
+            };
+            if let Some(stage) = pass.store.search_stage(&request)? {
+                // The stage may have begun after the flush, which then covers it too.
+                let due = pass.store.search_stage_due(&stage)?;
+                pass.cover_until(due);
                 continue;
             }
             if rebuild_pending && self.active_generation(entry.graph.as_str()).is_none() {
@@ -2928,19 +3013,27 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 continue;
             }
-            let switched = pass.store.ensure_search_generation(&GenerationRequest {
-                index_id: self.index_id,
-                graph: entry.graph.clone(),
-            })?;
+            let switched = match pass.store.ensure_search_generation(&request) {
+                // Deleted after this pass read the entry, and the deletion removes its texts.
+                Err(crate::store::StoreError::GraphNotFound(_))
+                    if pass.store.graph_tombstoned(&entry.graph)? =>
+                {
+                    let settled = std::slice::from_ref(entry);
+                    pass.store.acknowledge_fts_queue(settled)?;
+                    pass.progress.covered += settled.len();
+                    continue;
+                }
+                switched => switched?,
+            };
             self.apply_switch(&switched);
             let Some(generation) = switched.active else {
                 pass.progress.remaining = true;
                 continue;
             };
-            let orphan_bytes = caches.orphan_bytes;
-            let byte_limit = prepare_limit
-                .saturating_sub(prepared_bytes)
-                .saturating_sub(orphan_bytes);
+            let byte_limit = match used {
+                0 => pass.byte_limit,
+                _ => prepare_limit.saturating_sub(used),
+            };
             match self.prepare_queued_entry(
                 &mut caches,
                 PrepareSubject {
@@ -2955,6 +3048,15 @@ impl SearchIndex {
                 Ok(op) => {
                     prepared_bytes = prepared_bytes.saturating_add(op.held_bytes());
                     prepared.push((op, entry.clone()));
+                }
+                Err(
+                    SearchError::ItemTooLarge { .. }
+                    | SearchError::SourceTooLarge { .. }
+                    | SearchError::ListTooLarge { .. },
+                ) if used > 0 => {
+                    self.leave_from(entry);
+                    pass.progress.remaining = true;
+                    break;
                 }
                 Err(error) if matches!(error, SearchError::Cancelled) => return Err(error),
                 Err(error) => {
@@ -3111,8 +3213,8 @@ impl SearchIndex {
                 .unwrap_or_else(PoisonError::into_inner);
             sources.get(&job.generation).cloned()
         };
-        let (source, source_bytes) = match source {
-            Some(source) => (source, 0),
+        let source = match source {
+            Some(source) => source,
             None => {
                 let snapshot = work.store.search_snapshot();
                 let mut sources = self
@@ -3164,17 +3266,17 @@ impl SearchIndex {
                     bytes,
                 });
                 sources.insert(job.generation, source.clone());
-                (source, bytes)
+                source
             }
         };
 
         self.check_cancel(work.control)?;
-        let page_limit = work_limit.saturating_sub(source_bytes);
+        // The source is staged memory, so each subject has the whole budget as in the queue.
         let page = source.snapshot.scan_graph(&GraphScan {
             graph: graph_tid,
             after: job.cursor,
             row_limit: 1,
-            byte_limit: page_limit / 2,
+            byte_limit: work_limit / 2,
         })?;
         if let Some(oversized) = page.oversized {
             return Err(SearchError::ItemTooLarge {
@@ -3199,7 +3301,7 @@ impl SearchIndex {
             subject: quad.subject,
             generation: job.generation,
             control: work.control,
-            byte_limit: page_limit.saturating_sub(page.bytes),
+            byte_limit: work_limit,
         })?;
         let indexed = usize::from(matches!(&prepared.op, PreparedDocOp::Upsert { .. }));
         {
@@ -3778,22 +3880,23 @@ fn prepare_subject_op(
     let Some(graph_tid) = graph_tid else {
         return Ok(PreparedDocOp::Delete { doc });
     };
-    let cache_before = caches.orphan_bytes;
     let hidden = caches
         .orphaned(OrphanInput {
             store: req.store,
             graph: req.graph,
             graph_tid,
-            byte_limit: text_limit,
+            byte_limit: req.byte_limit,
             control: req.control,
-        })?
-        .contains(&req.subject);
-    if hidden {
+        })
+        .map(|orphaned| orphaned.contains(&req.subject));
+    if hidden.is_err() {
+        caches.unlisted.insert(req.graph.clone());
+    }
+    if hidden? {
         return Ok(PreparedDocOp::Delete { doc });
     }
-    let remaining = text_limit.saturating_sub(caches.orphan_bytes.saturating_sub(cache_before));
-    let source_limit = remaining / 2;
-    let text_limit = remaining.saturating_sub(source_limit);
+    let source_limit = text_limit / 2;
+    let text_limit = text_limit.saturating_sub(source_limit);
 
     let mut all_text = String::new();
     let mut after = None;
@@ -4114,6 +4217,7 @@ fn failure_code(error: &SearchError) -> &'static str {
     match error {
         SearchError::ItemTooLarge { .. } => "item-too-large",
         SearchError::SourceTooLarge { .. } => "item-too-large",
+        SearchError::ListTooLarge { .. } => "list-too-large",
         SearchError::Cancelled => "cancelled",
         SearchError::Deadline => "deadline",
         SearchError::Unbound => "index-unbound",
@@ -4131,11 +4235,14 @@ fn failure_class(error: &SearchError) -> FailureClass {
         SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. } => {
             FailureClass::ItemPermanent
         }
+        SearchError::ListTooLarge { .. } => FailureClass::ItemPermanent,
         SearchError::Store(error) if error.rejects_record() => FailureClass::ItemPermanent,
         SearchError::Store(crate::store::StoreError::InvalidSearchState(code))
             if matches!(
                 *code,
-                "search-diagnostics-missing" | "search-diagnostics-stale"
+                "search-diagnostics-missing"
+                    | "search-diagnostics-stale"
+                    | "search-stage-tombstoned"
             ) =>
         {
             FailureClass::ItemRetryable
@@ -4790,7 +4897,12 @@ mod tests {
         assert_eq!(graph.as_str(), hits[0].graph_id);
     }
 
-    fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
+    pub(super) fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
+        write_text(store, graph, (index, &format!("rebuildneedle{index}")));
+    }
+
+    /// Writes a subject of its own for each index.
+    pub(super) fn write_text(store: &GraphStore, graph: &GraphId, (index, text): (u64, &str)) {
         let actor = crate::ActorId::from_bytes([43; 32]);
         let mut clock = crate::VectorClock::new();
         clock.advance(actor, index + 1);
@@ -4804,7 +4916,7 @@ mod tests {
             .encode_term(&EncodedTerm::from_named_node(&crate::vocab::schema_name()))
             .unwrap();
         let object = store
-            .encode_term(&EncodedTerm(format!("\"rebuildneedle{index}\"")))
+            .encode_term(&EncodedTerm(format!("\"{text}\"")))
             .unwrap();
         let mut batch = store.new_batch();
         store
