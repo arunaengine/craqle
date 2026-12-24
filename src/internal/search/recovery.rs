@@ -2491,6 +2491,87 @@ fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
     (store, index)
 }
 
+/// Waits until the background work has done this.
+fn wait_until(done: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// A rebuild ends although a graph is created in each of its passes, and no text of these is lost.
+#[test]
+fn rebuild_outruns_writer() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    let passes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (writer, counted) = (store.clone(), passes.clone());
+    *index.hooks.pass.lock().unwrap() = Some(Box::new(move || {
+        let number = counted.load(Ordering::SeqCst);
+        if number < 60 && rebuild_bound(&writer) {
+            let graph = GraphId::new(&format!("urn:test:meanwhile:{number}"));
+            writer.create_graph(&graph).unwrap();
+            write_needle(&writer, &graph, 1);
+            counted.store(number + 1, Ordering::SeqCst);
+        }
+    }));
+    let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    worker.waker.wake();
+    wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
+    let written = passes.load(Ordering::SeqCst);
+    assert!((1..10).contains(&written), "{written} passes");
+    worker.flush().unwrap();
+    assert_eq!(index.search("rebuildneedle0", 100).unwrap().len(), 1);
+    let found = index.search("rebuildneedle1", 100).unwrap().len();
+    assert_eq!(found as u64, written);
+}
+
+/// The first pass of a rebuild takes the list of all graphs, however little a pass may read, so
+/// graphs that come later do not move its target.
+#[test]
+fn rebuild_lists_once() {
+    let dir = tempdir().unwrap();
+    let (store, _) = needle_store(dir.path(), 20, 1);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    let target = store.current_dirty_token();
+    let covers = |target: u64| {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 5;
+        request.bound.max_token = Some(target);
+        index.drain_queues(&store, request).unwrap().recovery
+    };
+    let first = covers(target);
+    assert!(first > Some(target));
+    for number in 0..20 {
+        queue_graph(&store, number, 1);
+    }
+    assert_eq!(covers(first.unwrap()), first);
+}
+
+/// A rebuild that a graph keeps from its end, since it can never be indexed, holds no later text up.
+#[test]
+fn stuck_rebuild_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = first_rebuild(dir.path());
+    Arc::get_mut(&mut index).unwrap().prepared_bytes = 16 * 1_024;
+    let large = GraphId::new(RAW_GRAPH);
+    write_text(&store, &large, (0, &"word ".repeat(1_000)));
+    let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    worker.flush().unwrap_err();
+    for number in 1..4 {
+        let graph = GraphId::new(&format!("urn:test:late:{number}"));
+        store.create_graph(&graph).unwrap();
+        write_needle(&store, &graph, number);
+        worker.waker.wake();
+        let query = format!("rebuildneedle{number}");
+        let found = || index.search(&query, 8).unwrap().len() == 1;
+        wait_until(found, "a later text is never found");
+        assert!(rebuild_bound(&store));
+    }
+}
+
 /// Work that joins a graph while the first rebuild stages it is drained by the same flush.
 #[test]
 fn joined_work_drained() {

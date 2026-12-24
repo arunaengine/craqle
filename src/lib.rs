@@ -1223,6 +1223,9 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
     let mut cleanup_reported = false;
     let mut retry_at = None;
     let mut rest_until: Option<Instant> = None;
+    // What a rebuild covers. Later work waits until it ends or gets no further, so that it ends
+    // while others write.
+    let mut rebuild: Option<u64> = None;
     loop {
         pending.retain(|request| !request.control.is_cancelled());
         let wait = if active {
@@ -1270,17 +1273,18 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
             .enumerate()
             .min_by_key(|(_, request)| request.target)
             .map(|(index, _)| index);
-        let target = match selected {
-            Some(index) => pending[index].target,
+        let target = match (selected, rebuild) {
+            (Some(index), _) => pending[index].target,
+            (None, Some(target)) => target,
             // Work that is queued already need not wait until the query index catches up.
-            None if active => ctx.store.queued_token(),
-            None => ctx.store.current_dirty_token(),
+            _ if active => ctx.store.queued_token(),
+            _ => ctx.store.current_dirty_token(),
         };
         let target = target.max(certified.unwrap_or(0));
         // One caller abandoning its wait must not cancel shared indexing work.
         let mut control = search::queue::DrainControl::with_stop(ctx.stopping.clone());
         // Whoever flushes waits for the end of a pass.
-        control.overlap = selected.is_none().then_some(ctx.rest.limit);
+        control.overlap = (selected.is_none() && rebuild.is_none()).then_some(ctx.rest.limit);
         let started = Instant::now();
         let progress = drain_search_slice(
             &ctx,
@@ -1320,6 +1324,9 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
                     );
                     cleanup_reported = true;
                 }
+                rebuild = (progress.recovery)
+                    .filter(|recovery| progress.remaining || *recovery > target)
+                    .filter(|_| progress.failures.is_empty());
                 if let Some(recovery) = progress.recovery {
                     certified = None;
                     for request in &mut pending {

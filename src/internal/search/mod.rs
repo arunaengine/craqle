@@ -876,6 +876,8 @@ struct TestHooks {
     scope_decodes: AtomicU64,
     /// Parts of the next passes, whatever the number of their entries.
     parts: std::sync::atomic::AtomicUsize,
+    /// Runs at the start of each pass.
+    pass: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Runs before a part takes the snapshot that it reads.
     snapshot: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
@@ -2928,6 +2930,10 @@ impl SearchIndex {
             .work_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.pass.lock().unwrap().as_mut() {
+            hook();
+        }
         let coverage = store.search_coverage()?;
         if !self.pin_view().bound
             || coverage.is_none_or(|coverage| coverage.index_id != self.index_id)
@@ -2978,7 +2984,10 @@ impl SearchIndex {
         self.drain_cleanup(&mut pass)?;
         pass.byte_limit = self.work_bytes();
         pass.bound.chunk = quotas[0];
-        self.queue_rebuild(&mut pass)?;
+        // All graphs at once, since those that are created later would move the target of a rebuild.
+        while self.queue_rebuild(&mut pass)? {
+            self.check_cancel(&pass.control)?;
+        }
         // Durable failures are reported after independent bounded work drains;
         // otherwise one bad item can hide a healthy inactive generation.
         if pass.progress.remaining && (pass.progress.covered != 0 || pass.advanced) {
@@ -2998,12 +3007,13 @@ impl SearchIndex {
         quotas
     }
 
-    fn queue_rebuild(&self, pass: &mut DrainPass<'_>) -> Result<()> {
+    /// Queues the next graphs of a rebuild, and says whether more are left.
+    fn queue_rebuild(&self, pass: &mut DrainPass<'_>) -> Result<bool> {
         let Some(coverage) = pass.store.search_coverage()? else {
-            return Ok(());
+            return Ok(false);
         };
         if coverage.index_id != self.index_id || coverage.rebuild.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let page = pass.store.queue_search_rebuild(&RebuildScan {
             index_id: self.index_id,
@@ -3030,7 +3040,7 @@ impl SearchIndex {
                 limit: oversized.limit,
             });
         }
-        Ok(())
+        Ok(page.remaining)
     }
 
     fn drain_cleanup(&self, pass: &mut DrainPass<'_>) -> Result<()> {
