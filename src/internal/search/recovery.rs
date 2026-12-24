@@ -557,7 +557,7 @@ fn oldest_documents_first() {
     let dir = tempdir().unwrap();
     let (store, mut index) = settled(dir.path());
     index.prepared_bytes = 16 * 1_024;
-    for round in 0..12 {
+    for round in 0..16 {
         write_needles(&store, round * 20..(round + 1) * 20);
         index.drain_queues(&store, whole_queue(&store)).unwrap();
     }
@@ -582,7 +582,7 @@ fn large_document_passed() {
     }
     write_needles(&store, 5..60);
     let mut failures = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..20 {
         let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
         failures.extend(progress.failures);
     }
@@ -614,6 +614,132 @@ fn repeated_pass_unique() {
     let token = store.current_dirty_token();
     drain_all(&index, &store);
     assert_eq!((count(), store.current_dirty_token()), (5, token));
+}
+
+/// Creates graphs with settled diagnostics and gives each a number of subjects with this text.
+fn write_graphs(store: &GraphStore, graphs: &[GraphId], (subjects, text): (u64, &str)) {
+    for graph in graphs {
+        if !store.contains_graph(graph).unwrap() {
+            store.create_graph(graph).unwrap();
+            let diagnostics = crate::GraphDiagnostics::default();
+            store.set_graph_diagnostics(graph, &diagnostics).unwrap();
+        }
+        for number in 0..subjects {
+            write_text(store, graph, (number, text));
+        }
+    }
+}
+
+/// Entries that are prepared in several parts are each found once, also those that found no room
+/// in the share of their part and stayed queued.
+#[test]
+fn parts_cover_queue() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 64 * 1_024;
+    index.hooks.parts.store(3, Ordering::SeqCst);
+    let graphs: Vec<_> = (0..20)
+        .map(|number| GraphId::new(&format!("urn:test:parts:{number}")))
+        .collect();
+    let text = format!("partneedle {}", "word ".repeat(80));
+    write_graphs(&store, &graphs, (3, &text));
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "partneedle"), 60);
+    assert_eq!(index.pin_view().searcher.num_docs(), 60);
+
+    // A pass acknowledges only what it prepared.
+    write_graphs(&store, &graphs, (3, "partneedle again"));
+    write_graphs(&store, &graphs, (3, &text.replace("word", "longer words")));
+    let mut covered = 0;
+    let mut passes = 0;
+    while covered < 60 {
+        let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+        assert!(progress.covered > 0 && progress.failures.is_empty());
+        covered += progress.covered;
+        passes += 1;
+        assert_eq!(found(&mut index, "again"), covered);
+    }
+    assert!(passes > 2, "{passes} passes");
+    assert_eq!(index.pin_view().searcher.num_docs(), 60);
+}
+
+/// A pass takes several pages, of which each is committed while the next one is prepared. When a
+/// commit fails, nothing leaves the queue for it.
+#[test]
+fn pages_follow_on() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let few = || {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 50;
+        request
+    };
+    write_needles(&store, 0..100);
+    let progress = index.drain_queues(&store, few()).unwrap();
+    assert_eq!(progress.covered, 100);
+    assert_eq!(found(&mut index, "fullneedle"), 100);
+
+    write_needles(&store, 100..200);
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    index.drain_queues(&store, few()).unwrap_err();
+    assert_eq!(found(&mut index, "fullneedle"), 100);
+    assert_eq!(store.drain_fts_queue(1_000).unwrap().len(), 100);
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "fullneedle"), 200);
+    assert_eq!(index.pin_view().searcher.num_docs(), 200);
+}
+
+/// Texts and policy of a graph come from one state, also when they change while a pass in several
+/// parts prepares it. So nobody finds an old text by the new policy.
+#[test]
+fn graph_stays_whole() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let store = Arc::new(store);
+    let graphs: Vec<_> = (0..12)
+        .map(|number| GraphId::new(&format!("urn:test:whole:{number}")))
+        .collect();
+    write_graphs(&store, &graphs, (8, "oldneedle"));
+    index.hooks.parts.store(3, Ordering::SeqCst);
+    let (changed, changes) = (store.clone(), graphs.clone());
+    let mut snapshots = 0;
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        snapshots += 1;
+        // The graph of the oldest entry is read before, the graphs of other parts are not.
+        if snapshots == 2 {
+            write_graphs(&changed, &changes, (8, "newneedle"));
+            let policy = GraphPolicy {
+                public: true,
+                permission_paths: Vec::new(),
+            };
+            for graph in &changes {
+                changed.set_graph_policy(graph, &policy).unwrap();
+            }
+        }
+    }));
+    let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+    assert!(progress.covered >= 96);
+    let hits = |query: &str, public: bool| {
+        let allows = |_: &str, policy: &[u8]| Ok(!public || GraphPolicy::from_index(policy).public);
+        let request = AuthorizedQuery {
+            query,
+            limit: 1_000,
+            subject: None,
+            allows: &allows,
+        };
+        let mut counts = BTreeMap::<String, usize>::new();
+        for hit in index.search_authorized(request).unwrap() {
+            *counts.entry(hit.graph_id).or_default() += 1;
+        }
+        counts
+    };
+    assert_eq!(hits("oldneedle", false).values().sum::<usize>(), 96);
+    let new = hits("newneedle", false);
+    assert!((1..12).contains(&new.len()), "{new:?}");
+    assert!(new.values().all(|count| *count == 8), "{new:?}");
+    assert_eq!(hits("oldneedle", true), new);
+    drain_all(&index, &store);
+    assert_eq!(hits("newneedle", true).values().sum::<usize>(), 96);
 }
 
 /// What changes while its graph is indexed as a whole waits for that and is not lost.
