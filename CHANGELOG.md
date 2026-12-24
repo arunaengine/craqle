@@ -21,6 +21,8 @@ All notable changes to Craqle are documented here.
 - `CraqleNode::plan_remove_data` plans removing one root-linked `File` entity (also typed
   `MediaObject`): the triples it holds and the root's `hasPart` link to it, without side
   effects. Other subjects stay, also their references to it; other entities are refused.
+- `check_encoded` refuses an encoded term that no merge accepts, for callers that store the batch
+  of another node before they merge it.
 
 ### Changed
 
@@ -37,6 +39,10 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- `plan_patch_data`, `plan_patch_contextual`, `plan_remove_data` and
+  `plan_rocrate_document_checked` refuse with `SyncInputRejected` what `merge_batch` rejects for its
+  content, such as an address with a space, an invalid language tag or a term of more than 4 MiB.
+  Before, the plan succeeded and every later merge of it failed.
 - A change is no longer lost for the text search. If a pass ran at the moment at which a change was
   stored, it could index the earlier text and note the change as done. The search then showed the
   earlier text, missed a new document or still found a removed text, until the document changed

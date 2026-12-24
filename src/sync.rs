@@ -2269,6 +2269,21 @@ fn check_term(term: &EncodedTerm) -> SyncResult<TermShape> {
     Err(rejected(text))
 }
 
+/// Refuses an encoded term that no merge accepts, as [`crate::CraqleNode::merge_batch`] would.
+/// Callers that log a batch of another node before they merge it check its terms with this.
+pub fn check_encoded(term: &str) -> crate::Result<()> {
+    let checked = check_term(&EncodedTerm(term.to_owned()));
+    checked.map(|_| ()).map_err(rejected_input)
+}
+
+/// The reason why content is refused before it is stored.
+pub(crate) fn rejected_input(error: CraqleSyncError) -> crate::CraqleError {
+    match error {
+        CraqleSyncError::InvalidEvent(reason) => crate::CraqleError::SyncInputRejected(reason),
+        error => error.into(),
+    }
+}
+
 /// Every dot a claimed context holds that `known` does not cover.
 pub(crate) fn missing_dots(claim: &VectorClock, known: &VectorClock) -> Vec<Dot> {
     claim
@@ -2370,7 +2385,7 @@ fn check_graph(graph: &GraphId) -> SyncResult<()> {
 
 /// Validate every term a record carries before any of it reaches the store, so
 /// content a retry could never accept is rejected here.
-fn check_changes(changes: &[MaterializedQuadChange]) -> SyncResult<()> {
+pub(crate) fn check_changes(changes: &[MaterializedQuadChange]) -> SyncResult<()> {
     let mut envelope = Envelope::new();
     for change in changes {
         let terms = match change {
