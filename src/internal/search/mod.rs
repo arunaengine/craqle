@@ -18,6 +18,7 @@ use tantivy::SegmentReader;
 use tantivy::TERMINATED;
 #[cfg(test)]
 use tantivy::collector::{BytesFilterCollector, TopDocs};
+use tantivy::columnar::{BytesColumn, TermOrdHit};
 use tantivy::directory::error::OpenReadError;
 use tantivy::index::SegmentId;
 use tantivy::query::{
@@ -518,8 +519,8 @@ struct PruneSegment<'a> {
 /// One scored document whose required metadata the collector decodes.
 struct ActiveDoc<'a, E> {
     view: &'a SearchView,
-    scopes: Option<&'a tantivy::columnar::BytesColumn>,
-    stable: Option<&'a tantivy::columnar::BytesColumn>,
+    scopes: Option<&'a BytesColumn>,
+    stable: Option<&'a BytesColumn>,
     doc: DocId,
     allows: &'a IndexedFn<'a, E>,
     scope_cache: &'a mut ScopeCache,
@@ -605,12 +606,53 @@ impl TopRanked {
         }
     }
 
+    /// The worst kept document of a full list.
+    fn worst(&self) -> Option<&RankedDoc> {
+        let full = self.ranked.len() >= self.limit;
+        self.ranked.peek().filter(|_| full)
+    }
+
     /// Scores at or below this value cannot enter; ties with the worst kept score still can.
     fn threshold(&self) -> Score {
-        match self.ranked.peek() {
-            Some(worst) if self.ranked.len() >= self.limit => worst.score.next_down(),
-            _ => Score::NEG_INFINITY,
+        let worst = self.worst();
+        worst.map_or(Score::NEG_INFINITY, |worst| worst.score.next_down())
+    }
+}
+
+/// The sorted stable keys of one segment and where the worst kept one stands among them.
+struct KeyOrder<'a> {
+    /// Without it no document is excluded.
+    stable: Option<&'a BytesColumn>,
+    /// The worst kept key and the first ordinal behind it.
+    worst: Option<([u8; 32], u64)>,
+}
+
+impl KeyOrder<'_> {
+    /// Whether a scored document cannot enter the full list, told without unpacking its key.
+    fn excludes(&mut self, top: &TopRanked, (doc, score): (DocId, Score)) -> bool {
+        let (Some(column), Some(worst)) = (self.stable, top.worst()) else {
+            return false;
+        };
+        match score.total_cmp(&worst.score) {
+            _ if !score.is_finite() => return false,
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Less => return true,
+            std::cmp::Ordering::Equal => {}
         }
+        if self.worst.is_none_or(|(key, _)| key != worst.stable) {
+            // Whoever unpacks the documents reports a column that cannot be read.
+            let behind = match column.dictionary().term_ord_or_next(worst.stable) {
+                Ok(TermOrdHit::Exact(ordinal)) => ordinal + 1,
+                Ok(TermOrdHit::Next(ordinal)) => ordinal,
+                Err(_) => return false,
+            };
+            self.worst = Some((worst.stable, behind));
+        }
+        let ordinal = column.term_ords(doc).next();
+        let behind = self.worst.map(|(_, behind)| behind);
+        ordinal
+            .zip(behind)
+            .is_some_and(|(key, behind)| key >= behind)
     }
 }
 
@@ -2291,12 +2333,21 @@ impl SearchIndex {
                     query: query.as_ref(),
                 });
                 let initial = top.threshold();
+                let mut order = KeyOrder {
+                    stable: stable.as_ref(),
+                    worst: None,
+                };
+                #[cfg(test)]
+                if self.hooks.exhaustive.load(Ordering::SeqCst) {
+                    order.stable = None;
+                }
                 // Ineligible documents return the current threshold, so they never raise it.
-                let mut offer = |doc: DocId, score: &mut dyn FnMut() -> Score| {
+                let mut offer = |doc: DocId, score: Score| {
                     (req.check)()?;
                     if reader
                         .alive_bitset()
                         .is_none_or(|alive| alive.is_alive(doc))
+                        && !order.excludes(&top, (doc, score))
                         && let Some(stable) = self.active_key(ActiveDoc {
                             view: &view,
                             scopes: scopes.as_ref(),
@@ -2306,7 +2357,6 @@ impl SearchIndex {
                             scope_cache: &mut scope_cache,
                         })?
                     {
-                        let score = score();
                         if !score.is_finite() {
                             return Err(E::from(SearchError::Tantivy(
                                 tantivy::TantivyError::SystemError(
@@ -2363,7 +2413,7 @@ impl SearchIndex {
                                 }
                                 let score = scorer.score();
                                 if !score.is_finite() || score > threshold {
-                                    threshold = offer(doc, &mut || score)?;
+                                    threshold = offer(doc, score)?;
                                 }
                             }
                         }
@@ -2381,7 +2431,7 @@ impl SearchIndex {
                             if failed.is_some() {
                                 return Score::INFINITY;
                             }
-                            offer(doc, &mut || score).unwrap_or_else(|error| {
+                            offer(doc, score).unwrap_or_else(|error| {
                                 failed = Some(error);
                                 Score::INFINITY
                             })
@@ -2394,7 +2444,7 @@ impl SearchIndex {
                     continue;
                 }
                 while scorer.doc() != TERMINATED {
-                    offer(scorer.doc(), &mut || scorer.score())?;
+                    offer(scorer.doc(), scorer.score())?;
                     let _ = scorer.advance();
                 }
             }
@@ -3966,10 +4016,7 @@ impl SearchIndex {
         &self,
         view: &SearchView,
         reader: &tantivy::SegmentReader,
-    ) -> Result<(
-        Option<tantivy::columnar::BytesColumn>,
-        Option<tantivy::columnar::BytesColumn>,
-    )> {
+    ) -> Result<(Option<BytesColumn>, Option<BytesColumn>)> {
         let open = |field| {
             #[cfg(test)]
             if let Some(error) = self
@@ -4303,7 +4350,7 @@ fn scope_at(view: &SearchView, address: DocAddress) -> Option<Vec<u8>> {
 }
 
 /// Reads a required single-value bytes field that every current document carries.
-fn column_bytes(column: Option<&tantivy::columnar::BytesColumn>, doc: DocId) -> Result<Vec<u8>> {
+fn column_bytes(column: Option<&BytesColumn>, doc: DocId) -> Result<Vec<u8>> {
     let damaged = || SearchError::Damaged {
         detail: "metadata column",
     };
@@ -6368,6 +6415,52 @@ mod tests {
         assert!(assert_same_top(&index, "switched") > 0);
         let hits = prune_hits(&index, "common", (400, false));
         assert!(hits.iter().all(|hit| hit.graph_id != prune_graph(1)));
+    }
+
+    /// Equal scores rank by key, whichever segment holds them, and few of them are unpacked.
+    #[test]
+    fn ties_match_exhaustive() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        index
+            .writer()
+            .unwrap()
+            .set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        for segment in 0..4 {
+            for position in 0..300 {
+                let subject = format!("urn:test:tied:{segment}:{position}");
+                // Two scores with many documents each.
+                let text = ["tied", "tied tied"][position % 2];
+                index
+                    .index_resource(&prune_graph(position), &subject, Some(text))
+                    .unwrap();
+            }
+            // A second copy of a document of an earlier segment.
+            if segment > 0 {
+                let subject = format!("urn:test:tied:0:{segment}");
+                index
+                    .seed_duplicate(&prune_graph(segment), &subject)
+                    .unwrap();
+            }
+            index.commit().unwrap();
+        }
+        assert!(index.pin_view().searcher.segment_readers().len() >= 4);
+        for limit in [1, 7, 50, 299, 1_199, 2_000] {
+            for request in [(limit, false), (limit, true)] {
+                index.hooks.exhaustive.store(true, Ordering::SeqCst);
+                let oracle = prune_hits(&index, "tied", request);
+                index.hooks.exhaustive.store(false, Ordering::SeqCst);
+                let before = index.hooks.scope_decodes.load(Ordering::SeqCst);
+                let hits = prune_hits(&index, "tied", request);
+                let decoded = index.hooks.scope_decodes.load(Ordering::SeqCst) - before;
+                let order = |hits: &[SearchHit]| -> Vec<_> {
+                    let hits = hits.iter();
+                    hits.map(|hit| (hit.subject_iri.clone(), hit.score.to_bits()))
+                        .collect()
+                };
+                assert_eq!(order(&oracle), order(&hits), "{request:?}");
+                assert!(limit > 50 || decoded < 800, "{decoded} for {request:?}");
+            }
+        }
     }
 
     #[test]
