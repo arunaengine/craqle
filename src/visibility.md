@@ -13,6 +13,9 @@ Craqle has several read boundaries. They are not one transaction across indexes.
   index covers every commit that ended before the query began. If that takes longer,
   it reads the source rows, or fails when only the index can answer it. Reads, exports
   and validation of one graph never use an index that is behind.
+- A query on one chosen graph does not wait for commits of other graphs. While commits of
+  that graph wait for the index, it reads the source rows of a graph with up to 128 quads
+  and waits as above for a larger one.
 - [`CraqleNode::wait_query_index`] does the same wait and returns the covered database
   sequence. [`CraqleNode::query_index_position`] returns that sequence without waiting.
 - Text search reads the last published search view, which can lag behind

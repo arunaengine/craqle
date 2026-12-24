@@ -57,6 +57,16 @@ All notable changes to Craqle are documented here.
   thread, and after a background commit it rests nine times as long as the pass took, at most one
   second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
   rest at once, and none follows a flush.
+- The text search keeps up with more writes than before. It prepares queued texts in up to four
+  threads while the last ones are committed, takes more of them at once, and makes the files of a
+  commit durable side by side. A rest and the pass before it take at most one second together.
+- A search with many hits of the same score unpacks only those that can still enter the result.
+- A crate that passes several checks is parsed once. The quads of crates read lately stay in
+  memory, up to 32 MiB per process. An export reads each subject once.
+- A SPARQL query on one chosen graph no longer waits until the query index covers the commits of
+  other graphs.
+- `create_crate` for a graph that somebody created or filled meanwhile fails with
+  `StalePreparedState` instead of adding to that content.
 - A search rebuild commits the index once per pass instead of once per subject.
 - The text index finds documents by short hashes of their graph and subject instead of four long
   names, and the search worker reads its queue in sorted pages. A small document costs more than
