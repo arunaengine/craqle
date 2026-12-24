@@ -4,6 +4,8 @@
 //! Public compatibility and migration details are in README.md and CHANGELOG.md.
 #![doc = include_str!("visibility.md")]
 #![warn(unreachable_pub)]
+// The proof that a node with its database may cross threads exceeds the default limit.
+#![recursion_limit = "256"]
 
 #[path = "internal/cache.rs"]
 mod cache;
