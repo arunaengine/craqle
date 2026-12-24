@@ -172,6 +172,15 @@ pub enum PreparedGraphBase {
     Existing { data_version: [u8; 32] },
 }
 
+impl PreparedGraphBase {
+    fn data_version(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::New => None,
+            Self::Existing { data_version } => Some(*data_version),
+        }
+    }
+}
+
 /// Bounds applied before and while parsing and expanding a RO-Crate document.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -533,6 +542,8 @@ impl RoCrateManager {
         license: Option<&str>,
         version: RoCrateVersion,
     ) -> Result<Batch, RoCrateError> {
+        // Read before the content, so that a write in between is a conflict.
+        let base = self.graph_base(&graph_id)?;
         let cx = self.crate_ctx(&graph_id)?;
         if self.graph_is_empty(&cx)? {
             let license_value = license.map(encoded_license_value).transpose()?;
@@ -544,9 +555,7 @@ impl RoCrateManager {
                 license_value,
                 version,
             );
-            return Ok(self
-                .engine
-                .apply_changes_hints(&graph_id, changes, self.plain_extras())?);
+            return self.commit_scaffold(&graph_id, (base, changes));
         }
 
         let changes = match license {
@@ -577,6 +586,24 @@ impl RoCrateManager {
         Ok(self
             .engine
             .apply_changes_hints(&graph_id, changes, self.plain_extras())?)
+    }
+
+    /// Checks and commits a crate for a graph that had no content when `base` was read.
+    fn commit_scaffold(
+        &self,
+        graph: &GraphId,
+        (base, changes): (PreparedGraphBase, Vec<MaterializedQuadChange>),
+    ) -> Result<Batch, RoCrateError> {
+        // The changes are the whole crate, so checking it covers the rules for changes.
+        validate_import_triples(graph, &triples_from_changes(&changes), None)?;
+        let write = crate::replication::PreparedWrite {
+            graph,
+            changes,
+            data_version: base.data_version(),
+            shape_versions: &[],
+            extras: self.plain_extras(),
+        };
+        Ok(self.engine.apply_bulk_prepared(write)?)
     }
 
     /// Validate and materialize the changes for creating a crate without applying them.
@@ -1165,14 +1192,7 @@ impl RoCrateManager {
         };
         let encode_time = encode_started.elapsed();
 
-        let store = self.engine.store();
-        let base = if store.contains_graph(graph_id)? {
-            PreparedGraphBase::Existing {
-                data_version: store.graph_version_digest(graph_id)?,
-            }
-        } else {
-            PreparedGraphBase::New
-        };
+        let base = self.graph_base(graph_id)?;
 
         let structural_started = Instant::now();
         let pointers = SubmittedPointers::new(&value, graph_id);
@@ -1220,16 +1240,12 @@ impl RoCrateManager {
         document: PreparedRoCrateDocument,
         shape_versions: &[(GraphId, [u8; 32])],
     ) -> Result<Batch, RoCrateError> {
-        let expected_data_version = match document.base {
-            PreparedGraphBase::New => None,
-            PreparedGraphBase::Existing { data_version } => Some(data_version),
-        };
         let batch = self
             .engine
             .apply_bulk_prepared(crate::replication::PreparedWrite {
                 graph: &document.graph,
                 changes: document.encoded_changes,
-                data_version: expected_data_version,
+                data_version: document.base.data_version(),
                 shape_versions,
                 extras: crate::replication::EventExtras {
                     settings: self.settings.clone(),
@@ -1252,6 +1268,17 @@ impl RoCrateManager {
             }),
             ..crate::replication::EventExtras::default()
         }
+    }
+
+    /// The state of a graph that a write prepared now relies on.
+    fn graph_base(&self, graph_id: &GraphId) -> Result<PreparedGraphBase, RoCrateError> {
+        let store = self.engine.store();
+        Ok(match store.contains_graph(graph_id)? {
+            true => PreparedGraphBase::Existing {
+                data_version: store.graph_version_digest(graph_id)?,
+            },
+            false => PreparedGraphBase::New,
+        })
     }
 
     fn base_is_current(
@@ -5075,6 +5102,48 @@ mod tests {
             LocalState::read(&store, &graph),
             "failed commit must retain old data plus old render hints"
         );
+    }
+
+    /// A scaffold for a graph that somebody created or filled meanwhile is a conflict.
+    #[test]
+    fn late_scaffold_refused() {
+        let (_synced_dir, synced_store, _, synced) = flaky_manager();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::GraphStore::open(dir.path()).unwrap());
+        let search = Arc::new(crate::search::SearchIndex::open_in_memory().unwrap());
+        let sparql = Arc::new(crate::sparql::SparqlEngine::new(store.clone(), search));
+        let actor = crate::core::ActorId::random();
+        let engine = Arc::new(ReplicationEngine::new(store.clone(), sparql, actor));
+        let version = RoCrateVersion::default();
+        for (store, manager) in [(synced_store, synced), (store, RoCrateManager::new(engine))] {
+            for exists in [false, true] {
+                let graph = GraphId::new(&format!("urn:test:late:{exists}"));
+                if exists {
+                    store.create_graph(&graph).unwrap();
+                }
+                let base = manager.graph_base(&graph).unwrap();
+                let first = ["First", "Text", "2026-01-01"];
+                manager
+                    .create_crate_version(
+                        graph.clone(),
+                        first[0],
+                        first[1],
+                        first[2],
+                        None,
+                        version,
+                    )
+                    .unwrap();
+                let before = LocalState::read(&store, &graph);
+                let changes =
+                    scaffold_with_license(&graph, "Second", first[1], first[2], None, version);
+                let late = manager.commit_scaffold(&graph, (base, changes));
+                assert_eq!(
+                    late.unwrap_err().kind(),
+                    crate::CraqleErrorKind::StalePreparedState
+                );
+                assert_eq!(before, LocalState::read(&store, &graph));
+            }
+        }
     }
 
     #[test]
