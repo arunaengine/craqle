@@ -10030,7 +10030,9 @@ impl GraphStore {
             oversized: None,
         };
         let range = resume_range(&[SEARCH_ORDER_PREFIX], after.as_ref().map(|key| &key[..]));
-        for guard in self.search_queue.range(range) {
+        // Plain reads show parts of a commit, and content that is read later may lack its rest.
+        let snapshot = self.db.snapshot();
+        for guard in snapshot.range(&self.search_queue, range) {
             let (key, identity) = guard.into_inner()?;
             let cursor = decode_search_order(key.as_ref())?;
             if scan.max_token.is_some_and(|bound| cursor.token > bound) {
@@ -10045,18 +10047,17 @@ impl GraphStore {
                 page.next = Some(cursor);
                 continue;
             }
-            let current = self
-                .graphs
-                .get(identity.as_ref())?
+            let current = snapshot
+                .get(&self.graphs, identity.as_ref())?
                 .ok_or(StoreError::InvalidSearchState("queue-order-orphan"))?;
             let tokens = decode_dirty_tokens(current.as_ref(), "fts queue tokens")?;
             if tokens.oldest != cursor.token {
                 return Err(StoreError::InvalidSearchState("queue-order-token-mismatch"));
             }
-            let graph_bytes =
-                self.terms
-                    .size_of(cursor.graph.to_be_bytes())?
-                    .ok_or(StoreError::TermNotFound(cursor.graph.0))? as usize;
+            let graph_bytes = snapshot
+                .size_of(&self.terms, cursor.graph.to_be_bytes())?
+                .ok_or(StoreError::TermNotFound(cursor.graph.0))?
+                as usize;
             let encoded = key
                 .len()
                 .saturating_add(identity.len())
@@ -16077,6 +16078,66 @@ mod tests {
         let drained = store.scan_fts_subjects(&bound).unwrap();
 
         assert!(drained.entries.iter().any(|entry| entry.subject == subject));
+    }
+
+    /// Reads pages of the queue while whole batches come and, on request, go with their graph.
+    #[cfg(feature = "search")]
+    fn read_during_writes(deletes: bool) {
+        let (_dir, store) = setup_store();
+        let term = |name: &str| store.resolve_term(&named(name)).unwrap();
+        let graph_id = term("urn:test:graph");
+        let subjects = (0..100).map(|number| term(&format!("urn:test:subject:{number}")));
+        let subjects: Vec<TermId> = subjects.collect();
+        let bound = QueueScan {
+            max_token: None,
+            after: None,
+            row_limit: 100,
+            byte_limit: 1_048_576,
+        };
+        let writing = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..100 {
+                    let mut batch = store.new_batch();
+                    for subject in subjects.iter().copied() {
+                        let key = FtsSubject { graph_id, subject };
+                        store.enqueue_fts(&mut batch, key).unwrap();
+                    }
+                    store.commit(batch).unwrap();
+                    let mut batch = store.new_batch();
+                    if deletes {
+                        batch.pending_fts.push(FtsQueueKey::Delete(graph_id));
+                    }
+                    store.commit(batch).unwrap();
+                }
+                writing.store(false, Ordering::SeqCst);
+            });
+            while writing.load(Ordering::SeqCst) {
+                let page = store.scan_fts_subjects(&bound).unwrap();
+                let content = store.db.snapshot();
+                let head = content.get(&store.search_meta, SEARCH_HEAD_KEY).unwrap();
+                let seen = head.map(|head| u64::from_be_bytes(head.as_ref().try_into().unwrap()));
+                let latest = page.entries.iter().map(|entry| entry.tokens.latest).max();
+                assert!(
+                    deletes || latest <= seen,
+                    "{latest:?} is newer than the content {seen:?}"
+                );
+            }
+        });
+    }
+
+    /// A pass never settles a change that the content it reads afterwards does not have yet.
+    #[test]
+    #[cfg(feature = "search")]
+    fn page_shows_commits() {
+        read_during_writes(false);
+    }
+
+    /// A graph that is deleted while the queue is read takes its order and its tokens together.
+    #[test]
+    #[cfg(feature = "search")]
+    fn page_survives_deletion() {
+        read_during_writes(true);
     }
 
     #[test]
