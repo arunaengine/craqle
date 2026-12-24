@@ -4825,9 +4825,7 @@ impl CraqleNode {
             policy,
             durability: CraqleRequestDurability::Durable,
         })?;
-        if let Some(receipt) = receipt {
-            self.persist_receipt(receipt)?;
-        } else {
+        if receipt.is_none() {
             self.persist_store()?;
         }
         Ok(())
@@ -4859,7 +4857,11 @@ impl CraqleNode {
     }
 
     fn persist_policy(&self, request: PolicyWrite<'_>) -> Result<Option<MutationReceipt>> {
-        Ok(self.replication.update_policy(request)?)
+        let persists = request.durability.persists_store();
+        match self.replication.update_policy(request)? {
+            Some(receipt) if persists => self.persist_receipt(receipt).map(Some),
+            receipt => Ok(receipt),
+        }
     }
 
     #[cfg(test)]
