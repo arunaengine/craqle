@@ -587,6 +587,17 @@ impl State for Newest {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static STORED_RANGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Ranges that this thread opened in snapshots so far. Test-only.
+#[cfg(test)]
+pub(super) fn stored_ranges() -> usize {
+    STORED_RANGES.get()
+}
+
 impl State for Committed {
     #[inline]
     fn stored(&self, space: &commonstorage::Keyspace, key: &[u8]) -> Result<Option<ByteView>> {
@@ -598,6 +609,8 @@ impl State for Committed {
         space: &commonstorage::Keyspace,
         range: (Bound<&[u8]>, Bound<&[u8]>),
     ) -> commonstorage::Rows {
+        #[cfg(test)]
+        STORED_RANGES.set(stored_ranges() + 1);
         self.snapshot.range::<&[u8], _>(space, range)
     }
 

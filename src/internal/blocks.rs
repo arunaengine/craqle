@@ -471,14 +471,14 @@ pub(super) fn find_sorted<const N: usize>(
     let mut entry = None;
     for key in keys {
         if block.as_ref().is_none_or(|(end, _)| end < key) {
-            let stored = open(key).next().map(|row| row.into_inner()).transpose()?;
-            block = match stored {
-                Some((end, bytes)) => {
-                    let end = shape.key(&end).ok_or_else(damaged)?;
-                    Some((end, Block::open(bytes, shape)?))
-                }
-                None => None,
+            let Some(stored) = open(key).next() else {
+                // No block is left for this key or a later one.
+                found.resize(keys.len(), None);
+                break;
             };
+            let (end, bytes) = stored.into_inner()?;
+            let end = shape.key(&end).ok_or_else(damaged)?;
+            block = Some((end, Block::open(bytes, shape)?));
             entry = None;
         }
         if let Some((_, block)) = &mut block {

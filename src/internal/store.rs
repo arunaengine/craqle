@@ -11341,7 +11341,17 @@ impl GraphStore {
         let mut bytes = 0usize;
         let mut remaining = false;
         let mut oversized = None;
-        for (rows, graph) in candidates.into_iter().enumerate() {
+        // Read together, since each read alone passes over all work that was done lately.
+        let owed = |key: fn(TermId) -> [u8; 17]| {
+            let keys = candidates
+                .iter()
+                .map(|graph| ByteView::from(key(*graph).as_slice()));
+            (view.snapshot).get_sorted(&view.graphs, &keys.collect::<Vec<_>>())
+        };
+        let owed = owed(graph_reindex_key)?
+            .into_iter()
+            .zip(owed(graph_delete_key)?);
+        for ((rows, graph), (reindex, delete)) in candidates.into_iter().enumerate().zip(owed) {
             if rows == scan.row_limit {
                 remaining = true;
                 break;
@@ -11381,15 +11391,11 @@ impl GraphStore {
                 .get(&view.search_meta, search_stage_key(&graph_id))?
                 .map(|value| decode_search_stage(value.as_ref()))
                 .transpose()?;
-            let source_owed = view
-                .snapshot
-                .get(&view.graphs, graph_reindex_key(graph))?
+            let source_owed = reindex
                 .map(|value| decode_dirty_tokens(value.as_ref(), "graph reindex tokens"))
                 .transpose()?
                 .map(|tokens| tokens.oldest);
-            let delete_owed = view
-                .snapshot
-                .get(&view.graphs, graph_delete_key(graph))?
+            let delete_owed = delete
                 .map(|value| decode_dirty_tokens(value.as_ref(), "graph delete tokens"))
                 .transpose()?
                 .map(|tokens| tokens.oldest);
@@ -12972,6 +12978,36 @@ mod tests {
         let store = GraphStore::open(dir.path()).unwrap();
         store.set_small_graph(0);
         (dir, store)
+    }
+
+    /// A page of the manifest opens as many ranges for a few graphs as for hundreds, also once all
+    /// their search work is done and its blocks are gone.
+    #[cfg(feature = "search")]
+    #[test]
+    fn manifest_reads_bounded() {
+        let ranges = |graphs: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = GraphStore::open(dir.path()).unwrap();
+            for number in 0..graphs {
+                let graph = GraphId::new(&format!("urn:test:manifest:{number}"));
+                store.create_graph(&graph).unwrap();
+                store.ensure_reindex(&graph).unwrap();
+            }
+            store.clear_fts_queue().unwrap();
+            let snapshot = store.search_manifest_snapshot().unwrap();
+            let before = crate::store::reading::stored_ranges();
+            let scan = ManifestScan {
+                index_id: [0; 16],
+                after: None,
+                row_limit: 1_000,
+                byte_limit: 1 << 20,
+            };
+            let page = store.scan_search_manifest(&snapshot, &scan).unwrap();
+            assert_eq!(page.entries.len(), graphs);
+            assert!(page.entries.iter().all(|row| row.source_owed.is_none()));
+            crate::store::reading::stored_ranges() - before
+        };
+        assert_eq!(ranges(3), ranges(400));
     }
 
     /// Resumed pages seek past the cursor and stop at the prefix end, even for 0xff bytes.
