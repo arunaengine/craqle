@@ -460,6 +460,51 @@ fn large_document_passed() {
     assert_eq!(found(&mut index, "largeneedle"), 10);
 }
 
+/// Unreachable entities that a pass could not read keep no document out once it can, whether there
+/// were too many of them or they were out of date until the last attempt.
+#[test]
+fn readable_list_retried() {
+    for too_many in [true, false] {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = settled(dir.path());
+        index.prepared_bytes = 16 * 1_024;
+        let graph = GraphId::new(RAW_GRAPH);
+        for number in 0..3 {
+            write_needle(&store, &graph, number);
+        }
+        if too_many {
+            let entities = [1, 2].map(|number| format!("urn:test:rebuild-writes#s{number}"));
+            let diagnostics = crate::GraphDiagnostics::from_orphaned_entities(entities.into());
+            store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        } else {
+            *index.hooks.fail_graph.lock().unwrap() = Some(RAW_GRAPH.to_owned());
+        }
+        for attempt in 1..=u64::from(MAX_RETRY_ATTEMPTS) {
+            index.set_retry_now(attempt * (RETRY_MAX_MS + 1));
+            let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+            let left_out = progress
+                .failures
+                .iter()
+                .any(|failure| failure.retry_at_ms == u64::MAX);
+            let last = attempt == u64::from(MAX_RETRY_ATTEMPTS);
+            assert_eq!(left_out, too_many || last, "{too_many}, {attempt}");
+        }
+        // Only the entities that can be reached again change.
+        *index.hooks.fail_graph.lock().unwrap() = None;
+        if too_many {
+            for number in 1..3 {
+                write_needle(&store, &graph, number);
+            }
+        }
+        let diagnostics = crate::GraphDiagnostics::default();
+        store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        crate::flush_search_queue(&store, &index).unwrap();
+        for number in 0..3 {
+            assert_eq!(found(&mut index, &format!("rebuildneedle{number}")), 1);
+        }
+    }
+}
+
 /// Graphs that are indexed as a whole wait for each other when they need too much together.
 #[test]
 fn staged_graphs_wait() {

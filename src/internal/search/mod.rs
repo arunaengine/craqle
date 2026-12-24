@@ -113,6 +113,8 @@ pub enum SearchError {
     ItemTooLarge { bytes: usize, limit: usize },
     #[error("search item uses {rows} source rows, limit is {limit}")]
     SourceTooLarge { rows: usize, limit: usize },
+    #[error("the unreachable entities of the graph use {actual} bytes or rows, limit is {limit}")]
+    ListTooLarge { actual: u64, limit: u64 },
     #[error("search index document has malformed {detail}")]
     Damaged { detail: &'static str },
 }
@@ -125,6 +127,7 @@ impl SearchError {
             Self::ItemTooLarge { .. } | Self::SourceTooLarge { .. } | Self::Deadline => {
                 crate::CraqleErrorKind::QueryLimit
             }
+            Self::ListTooLarge { .. } => crate::CraqleErrorKind::QueryLimit,
             Self::Tantivy(_) | Self::Io(_) | Self::Unbound => crate::CraqleErrorKind::Storage,
             Self::Damaged { .. } => crate::CraqleErrorKind::CorruptDerivedData,
             Self::Store(error) => error.kind(),
@@ -821,6 +824,8 @@ struct OrphanInput<'a> {
 struct StoreSyncCaches {
     snapshot: SearchSnapshot,
     orphaned_subjects: HashMap<GraphId, HashSet<TermId>>,
+    /// Graphs whose unreachable entities could not be read in this pass.
+    unlisted: HashSet<GraphId>,
     orphan_bytes: usize,
     graph_terms: HashMap<GraphId, Option<TermId>>,
 }
@@ -830,6 +835,7 @@ impl StoreSyncCaches {
         Self {
             snapshot: store.search_snapshot(),
             orphaned_subjects: HashMap::new(),
+            unlisted: HashSet::new(),
             orphan_bytes: 0,
             graph_terms: HashMap::new(),
         }
@@ -847,21 +853,8 @@ impl StoreSyncCaches {
             let orphaned = match input.store.search_orphan_ids(&self.snapshot, scope) {
                 Ok(orphaned) => orphaned,
                 Err(crate::store::StoreError::Cancelled) => return Err(SearchError::Cancelled),
-                Err(crate::store::StoreError::LimitExceeded {
-                    resource: "search diagnostics rows",
-                    limit,
-                    actual,
-                }) => {
-                    return Err(SearchError::SourceTooLarge {
-                        rows: usize::try_from(actual).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    });
-                }
                 Err(crate::store::StoreError::LimitExceeded { limit, actual, .. }) => {
-                    return Err(SearchError::ItemTooLarge {
-                        bytes: usize::try_from(actual).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    });
+                    return Err(SearchError::ListTooLarge { actual, limit });
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -871,9 +864,9 @@ impl StoreSyncCaches {
                     .saturating_mul(std::mem::size_of::<TermId>() * 4),
             );
             if bytes > input.byte_limit {
-                return Err(SearchError::ItemTooLarge {
-                    bytes,
-                    limit: input.byte_limit,
+                return Err(SearchError::ListTooLarge {
+                    actual: bytes as u64,
+                    limit: input.byte_limit as u64,
                 });
             }
             self.orphan_bytes = self.orphan_bytes.saturating_add(bytes);
@@ -1760,6 +1753,13 @@ impl SearchIndex {
             code,
             error_kind: failed.error.kind(),
         };
+        // The unreachable entities may be readable again without a change of this entry, which
+        // alone would end a note.
+        let unlisted = matches!(failed.error, SearchError::ListTooLarge { .. })
+            || matches!(class, FailureClass::ItemRetryable);
+        if permanent && unlisted && state.id.kind == QueueKind::Subject {
+            return Ok(drain_failure(&state, &failed.error.to_string()));
+        }
         if permanent && state.id.kind == QueueKind::Reindex {
             let request = GenerationRequest {
                 index_id: self.index_id,
@@ -2972,6 +2972,10 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 break;
             }
+            // Reading them may take the whole graph, so one try a pass is enough.
+            if caches.unlisted.contains(&entry.graph) {
+                continue;
+            }
             if !seen.insert((entry.graph.clone(), entry.subject)) {
                 pass.progress.remaining = true;
                 continue;
@@ -3042,9 +3046,11 @@ impl SearchIndex {
                     prepared_bytes = prepared_bytes.saturating_add(op.held_bytes());
                     prepared.push((op, entry.clone()));
                 }
-                Err(SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. })
-                    if used > 0 =>
-                {
+                Err(
+                    SearchError::ItemTooLarge { .. }
+                    | SearchError::SourceTooLarge { .. }
+                    | SearchError::ListTooLarge { .. },
+                ) if used > 0 => {
                     self.leave_from(entry);
                     pass.progress.remaining = true;
                     break;
@@ -3878,9 +3884,12 @@ fn prepare_subject_op(
             graph_tid,
             byte_limit: text_limit,
             control: req.control,
-        })?
-        .contains(&req.subject);
-    if hidden {
+        })
+        .map(|orphaned| orphaned.contains(&req.subject));
+    if hidden.is_err() {
+        caches.unlisted.insert(req.graph.clone());
+    }
+    if hidden? {
         return Ok(PreparedDocOp::Delete { doc });
     }
     let source_limit = text_limit / 2;
@@ -4205,6 +4214,7 @@ fn failure_code(error: &SearchError) -> &'static str {
     match error {
         SearchError::ItemTooLarge { .. } => "item-too-large",
         SearchError::SourceTooLarge { .. } => "item-too-large",
+        SearchError::ListTooLarge { .. } => "list-too-large",
         SearchError::Cancelled => "cancelled",
         SearchError::Deadline => "deadline",
         SearchError::Unbound => "index-unbound",
@@ -4222,6 +4232,7 @@ fn failure_class(error: &SearchError) -> FailureClass {
         SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. } => {
             FailureClass::ItemPermanent
         }
+        SearchError::ListTooLarge { .. } => FailureClass::ItemPermanent,
         SearchError::Store(error) if error.rejects_record() => FailureClass::ItemPermanent,
         SearchError::Store(crate::store::StoreError::InvalidSearchState(code))
             if matches!(
