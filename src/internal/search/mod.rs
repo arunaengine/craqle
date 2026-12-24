@@ -6660,7 +6660,9 @@ mod tests {
     /// Equal scores rank by key, whichever segment holds them, and few of them are unpacked.
     #[test]
     fn ties_match_exhaustive() {
-        let index = SearchIndex::open_in_memory().unwrap();
+        // One writer keeps the documents in the same order in every run.
+        let budget = MemoryBudget::new(1 << 30, 256 << 20).with_search_writer(20_000_000);
+        let index = SearchIndex::memory_with_budget(budget).unwrap();
         index
             .writer()
             .unwrap()
@@ -6684,7 +6686,7 @@ mod tests {
             index.commit().unwrap();
         }
         assert!(index.pin_view().searcher.segment_readers().len() >= 4);
-        for limit in [1, 7, 50, 299, 1_199, 2_000] {
+        for limit in [1, 2, 3, 5, 7, 11, 23, 50, 299, 1_199, 2_000] {
             for request in [(limit, false), (limit, true)] {
                 index.hooks.exhaustive.store(true, Ordering::SeqCst);
                 let oracle = prune_hits(&index, "tied", request);
