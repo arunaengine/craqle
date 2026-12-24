@@ -3842,6 +3842,10 @@ impl CraqleNode {
             if changes.is_empty() {
                 return Ok(None);
             }
+            if single_change_graph(&changes)? != graph {
+                drop(_write);
+                return self.apply_sparql_update_with_options(auth, sparql_update, options);
+            }
         }
         let batch = self.replication.local_apply_changes(&graph, changes)?;
         Ok(Some(self.finish_batch(&graph, batch)?))
