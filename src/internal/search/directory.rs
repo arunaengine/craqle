@@ -24,9 +24,8 @@ const SEGMENT_CHARS: usize = 32;
 const LARGE_FILE: usize = 4 * 1_048_576;
 const SYNC_THREADS: usize = 16;
 
-/// The folder of a text index. Tantivy wants each file of a segment durable as soon as it is
-/// complete, and its list before each of them, one after the other. They only have to be when
-/// the commit file names them, so they become durable side by side when Tantivy syncs the folder.
+/// The folder of a text index. New files have to be durable when a commit names them, so this
+/// syncs them side by side before that. Tantivy waits for each file, and for its list before it.
 #[derive(Clone, Debug)]
 pub(super) struct IndexDirectory {
     stored: MmapDirectory,

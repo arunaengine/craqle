@@ -24,7 +24,7 @@
     },
     {
       "path": "src/internal/search",
-      "members": ["queue.rs", "bench.rs", "recovery.rs"],
+      "members": ["queue.rs", "bench.rs", "directory.rs", "recovery.rs"],
       "reason": "The three search-prefixed protocol and test files share the search owner.",
       "source": "Aruna STYLE.md shared-prefix rule"
     },
