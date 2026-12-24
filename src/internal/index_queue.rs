@@ -1036,9 +1036,14 @@ fn queue_graph(key: &[u8]) -> Option<TermId> {
 
 #[cfg(test)]
 mod tests {
+    use commonstorage::Durability;
+
     use super::*;
+    use crate::commit_tests::Choices;
     use crate::core::{ActorId, Dot, EncodedTerm, GraphId, VectorClock};
-    use crate::store::{QuadAdd, QuadRemove, hash_term};
+    use crate::memory::MemoryBudget;
+    use crate::shared_tests::each_database;
+    use crate::store::{QuadAdd, QuadRemove, StoreOptions, hash_term};
 
     fn named(value: &str) -> EncodedTerm {
         EncodedTerm(format!("<{value}>"))
@@ -1059,6 +1064,48 @@ mod tests {
         let mut batch = store.new_batch();
         change(&mut batch);
         store.commit_silently(batch);
+    }
+
+    /// Few quads that come and go, each time in a commit whose queue row waits.
+    struct Toggles {
+        actor: ActorId,
+        witnessed: VectorClock,
+        counter: u64,
+        live: std::collections::HashSet<(GraphId, u64)>,
+    }
+
+    impl Toggles {
+        fn new() -> Self {
+            Self {
+                actor: ActorId::from_bytes([4; 32]),
+                witnessed: VectorClock::new(),
+                counter: 0,
+                live: Default::default(),
+            }
+        }
+
+        fn toggle(&mut self, store: &GraphStore, (graph, name): (&GraphId, u64)) {
+            let row = quad(store, graph, &name.to_string());
+            let place = (graph.clone(), name);
+            self.counter += 1;
+            let (actor, counter) = (self.actor, self.counter);
+            commit_queued(store, |batch| match self.live.remove(&place) {
+                true => {
+                    let removal = QuadRemove {
+                        quad: row,
+                        witnessed: &self.witnessed,
+                    };
+                    store.remove_quad(batch, removal).unwrap();
+                }
+                false => {
+                    self.live.insert(place);
+                    let dot = Dot { actor, counter };
+                    let add = QuadAdd { quad: row, dot };
+                    store.insert_quad(batch, add).unwrap();
+                }
+            });
+            self.witnessed.advance(actor, counter);
+        }
     }
 
     fn assert_covered(store: &GraphStore, rows: u64) {
@@ -1209,6 +1256,79 @@ mod tests {
         );
     }
 
+    /// The index equals the graphs however much a pass takes at once, at whichever commit it stops,
+    /// and whether the same process goes on or the next one.
+    #[test]
+    fn stopped_passes_continue() {
+        each_database(|folder, kind| {
+            let open = || {
+                let options = StoreOptions {
+                    kind,
+                    persist_mode: Durability::Buffer,
+                    memory: MemoryBudget::default(),
+                };
+                GraphStore::open_with_budget(folder, options).unwrap()
+            };
+            let graphs = [1, 2, 3].map(|index| GraphId::new(&format!("urn:test:stops:{index}")));
+            let mut store = open();
+            for graph in &graphs {
+                store.create_graph(graph).unwrap();
+            }
+            let (mut choices, mut toggles) = (Choices(17), Toggles::new());
+            for changes in [1, 5, PASS_CHANGES] {
+                for commits in 0.. {
+                    // Few quads, so that a pass often finds several changes of one.
+                    for _ in 0..12 {
+                        let graph = &graphs[choices.below(3) as usize];
+                        toggles.toggle(&store, (graph, choices.below(6)));
+                    }
+                    store.set_pass_changes(changes);
+                    store.arm_index_failure(commits);
+                    let is_stopped = store.catch_up_index().is_err();
+                    if commits % 2 == 1 {
+                        drop(store);
+                        store = open();
+                    }
+                    store.arm_index_failure(usize::MAX);
+                    assert_covered(&store, toggles.live.len() as u64);
+                    if !is_stopped {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    /// A writer waits for an index that is far behind, but not for ever if nobody can settle it.
+    #[test]
+    fn writers_wait_briefly() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = GraphStore::open(directory.path()).unwrap();
+        let core = Arc::get_mut(&mut store.core).expect("no other handle is open");
+        core.qv_commit_wait = Duration::from_millis(50);
+        let graph = GraphId::new("urn:test:queue:slow");
+        store.create_graph(&graph).unwrap();
+        store.catch_up_index().unwrap();
+        let row = quad(&store, &graph, "waiting");
+        commit_queued(&store, |batch| {
+            let actor = ActorId::from_bytes([3; 32]);
+            let dot = Dot { actor, counter: 1 };
+            let add = QuadAdd { quad: row, dot };
+            store.insert_quad(batch, add).unwrap();
+        });
+        store.await_index();
+        assert_eq!(store.waiting_rows(), 1, "the index is not far behind yet");
+        store
+            .follower
+            .catch_up(Instant::now().checked_sub(LAG_LIMIT));
+        let held = store.qv_gate.try_acquire().unwrap();
+        store.await_index();
+        assert_eq!(store.waiting_rows(), 1);
+        held.finish();
+        store.await_index();
+        assert_eq!(store.waiting_rows(), 0);
+    }
+
     /// A query that cannot wait any longer gets a state whose index is refused.
     #[test]
     fn busy_index_refused() {
@@ -1287,6 +1407,40 @@ mod tests {
         held.finish();
         add(&graphs[0], 3..200);
         assert_eq!(ask(&graphs[0]), (199, None));
+    }
+
+    /// While others commit, the state that a pass covers shows the same commits in its source and
+    /// in its index.
+    #[test]
+    fn covered_commits_equal() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:equal");
+        store.create_graph(&graph).unwrap();
+        let done = AtomicBool::new(false);
+        let (mut covered, mut report) = (0, None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut toggles = Toggles::new();
+                while !done.load(Ordering::SeqCst) {
+                    toggles.toggle(&store, (&graph, toggles.counter % 5));
+                }
+            });
+            while covered < 20 && report.is_none() {
+                store.settle_index_queue().unwrap();
+                let Some(state) = store.follower.covered() else {
+                    continue;
+                };
+                let view = StoreReadSnapshot::covered(state.source, state.index);
+                let ready = crate::store::IndexVerifyState::Ready;
+                let checked = store.verify_index_snapshot(&view, true, ready, None, None);
+                report = Some(checked).filter(|checked| !checked.as_ref().is_ok_and(|it| it.valid));
+                covered += 1;
+            }
+            // The writer ends before anything is judged, or a failure would wait for it for ever.
+            done.store(true, Ordering::SeqCst);
+        });
+        assert!(report.is_none(), "{report:?}");
     }
 
     /// A state that was covered stays usable while later commits wait.
