@@ -1271,7 +1271,7 @@ fn leftover_entries_counted() {
     for graph in [&gone, &kept] {
         store.create_graph(graph).unwrap();
     }
-    for number in 0..12 {
+    for number in 0..80 {
         write_needle(&store, &gone, number);
     }
     store.delete_graph(&gone).unwrap();
@@ -1279,7 +1279,8 @@ fn leftover_entries_counted() {
     drain_all(&index, &store);
     write_text(&store, &kept, (0, &"word ".repeat(1_000)));
     let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
-    for number in 0..12 {
+    // More than one pass of so small a size reads.
+    for number in 0..80 {
         let subject = format!("urn:test:rebuild-writes#s{number}");
         let late = crate::store::FtsSubject {
             graph_id: term(EncodedTerm::from_named_node(&gone.0)),

@@ -3635,9 +3635,8 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Reads the entries of a pass from the store, in several parts side by side when there are
-    /// many. The outcomes have the order of the entries. One that found no room has none, and one
-    /// whose graph just failed has an empty one.
+    /// Reads the entries of a pass in their order, side by side when there are many. One without
+    /// room has no outcome, and one whose graph just failed has an empty one.
     fn prepare_entries(
         &self,
         pass: &DrainPass<'_>,
