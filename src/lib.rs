@@ -2150,6 +2150,8 @@ impl CraqleNode {
                 }
             };
             let binding_guard = self.store.binding_guard()?;
+            // No policy changes under this guard, so the right to read the rules holds until then.
+            self.authorize_shape_versions(auth, &status.shape_versions)?;
             if self.store.graph_version_digest(&binding.data_graph)? == data_version
                 && self.store.graph_version_digest(&binding.shapes_graph)? == shapes_version
                 && self.shacl.versions_are_current(&status.shape_versions)?
@@ -3041,15 +3043,20 @@ impl CraqleNode {
         self.replication_rejections.load(Ordering::Relaxed)
     }
 
+    /// The rejected records of all graphs that the caller may read.
     pub fn list_rejected_replication_records(
         &self,
         auth: &dyn Authorizer,
     ) -> Result<Vec<RejectedReplicationRecord>> {
-        let records = self.store.replication_rejections()?;
-        for record in &records {
-            self.authorize_rejection_record(auth, record, Action::Read)?;
+        let mut readable = Vec::new();
+        for record in self.store.replication_rejections()? {
+            match self.authorize_rejection_record(auth, &record, Action::Read) {
+                Ok(()) => readable.push(record),
+                Err(CraqleError::Authorization(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(records)
+        Ok(readable)
     }
 
     pub fn inspect_rejected_replication_record(
@@ -5087,13 +5094,16 @@ impl GraphAccess<'_> {
         Ok(self.auth.authorize(graph, &policy, action)?)
     }
 
-    /// Checks a graph that may not exist yet, then by the policy it is going to have.
+    /// Checks a graph that may not exist yet, then by the policy it is going to have. A deleted
+    /// graph keeps its last one, so that others learn nothing about it.
     fn check_new(&self, next: (&GraphId, &GraphPolicy), action: Action) -> Result<()> {
         let (graph, next_policy) = next;
         if self.store.contains_graph(graph)? {
             return self.check(graph, action);
         }
-        Ok(self.auth.authorize(graph, next_policy, action)?)
+        let deleted = self.store.deleted_graph_policy(graph)?;
+        let policy = deleted.as_ref().unwrap_or(next_policy);
+        Ok(self.auth.authorize(graph, policy, action)?)
     }
 }
 
