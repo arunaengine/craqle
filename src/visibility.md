@@ -30,7 +30,7 @@ Craqle has several read boundaries. They are not one transaction across indexes.
 - With Irokle, the content and the policy of one published write are two commits. Set a stricter
   policy before the content that needs it, or former readers can see that content for a moment.
 - A SPARQL update reads other graphs before it waits for the graph it writes. A right to read
-  them that ends during this wait still counts.
+  them that ends during this wait can still count when the update uses its first evaluation.
 - Scores of the text search count the texts of all graphs, so they hint at how common a word is
   in graphs that the caller may not read.
 

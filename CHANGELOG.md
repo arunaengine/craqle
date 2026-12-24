@@ -103,7 +103,10 @@ All notable changes to Craqle are documented here.
   that change before the commit.
 - Installing a graph snapshot is one commit with its diagnostics.
 - Content, policy, diagnostics and the receipt of one document are one commit. With
-  `CraqleRequestDurability::Durable` that commit itself reaches the configured durability.
+  `CraqleRequestDurability::Durable` that commit itself reaches the configured durability. The
+  policy is still a second commit in two cases. A write that Craqle itself publishes through Irokle
+  commits the content first, so set a stricter policy before the content that needs it. A new graph
+  from `commit_prepared_rocrate_document` begins with the default policy, which names nobody.
 
 ### Fixed
 
