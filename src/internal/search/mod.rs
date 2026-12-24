@@ -138,6 +138,8 @@ pub enum SearchError {
     ItemTooLarge { bytes: usize, limit: usize },
     #[error("search item uses {rows} source rows, limit is {limit}")]
     SourceTooLarge { rows: usize, limit: usize },
+    #[error("the unreachable entities of the graph use {actual} bytes or rows, limit is {limit}")]
+    ListTooLarge { actual: u64, limit: u64 },
     #[error("search index document has malformed {detail}")]
     Damaged { detail: &'static str },
 }
@@ -150,6 +152,7 @@ impl SearchError {
             Self::ItemTooLarge { .. } | Self::SourceTooLarge { .. } | Self::Deadline => {
                 crate::CraqleErrorKind::QueryLimit
             }
+            Self::ListTooLarge { .. } => crate::CraqleErrorKind::QueryLimit,
             Self::Tantivy(_) | Self::Io(_) | Self::Unbound => crate::CraqleErrorKind::Storage,
             Self::Damaged { .. } => crate::CraqleErrorKind::CorruptDerivedData,
             Self::Store(error) => error.kind(),
@@ -1103,7 +1106,7 @@ struct PreparePart<'a> {
     /// Bytes of the prepared texts.
     held: usize,
     /// Outcomes by the place of their entry in the pass.
-    outcomes: Vec<(usize, Result<ReadyUpdate>)>,
+    outcomes: Vec<(usize, Result<Option<ReadyUpdate>>)>,
 }
 
 /// A prepared update as the index takes it.
@@ -1146,6 +1149,8 @@ struct StoreSyncCaches {
     snapshot: SearchSnapshot,
     policies: HashMap<GraphId, Arc<[u8]>>,
     orphaned_subjects: HashMap<GraphId, HashSet<TermId>>,
+    /// Graphs whose unreachable entities could not be read in this pass.
+    unlisted: HashSet<GraphId>,
     orphan_bytes: usize,
     graph_terms: HashMap<GraphId, Option<TermId>>,
 }
@@ -1156,6 +1161,7 @@ impl StoreSyncCaches {
             snapshot: store.search_snapshot(),
             policies: HashMap::new(),
             orphaned_subjects: HashMap::new(),
+            unlisted: HashSet::new(),
             orphan_bytes: 0,
             graph_terms: HashMap::new(),
         }
@@ -1183,21 +1189,8 @@ impl StoreSyncCaches {
             let orphaned = match input.store.search_orphan_ids(&self.snapshot, scope) {
                 Ok(orphaned) => orphaned,
                 Err(crate::store::StoreError::Cancelled) => return Err(SearchError::Cancelled),
-                Err(crate::store::StoreError::LimitExceeded {
-                    resource: "search diagnostics rows",
-                    limit,
-                    actual,
-                }) => {
-                    return Err(SearchError::SourceTooLarge {
-                        rows: usize::try_from(actual).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    });
-                }
                 Err(crate::store::StoreError::LimitExceeded { limit, actual, .. }) => {
-                    return Err(SearchError::ItemTooLarge {
-                        bytes: usize::try_from(actual).unwrap_or(usize::MAX),
-                        limit: usize::try_from(limit).unwrap_or(usize::MAX),
-                    });
+                    return Err(SearchError::ListTooLarge { actual, limit });
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -1207,9 +1200,9 @@ impl StoreSyncCaches {
                     .saturating_mul(std::mem::size_of::<TermId>() * 4),
             );
             if bytes > input.byte_limit {
-                return Err(SearchError::ItemTooLarge {
-                    bytes,
-                    limit: input.byte_limit,
+                return Err(SearchError::ListTooLarge {
+                    actual: bytes as u64,
+                    limit: input.byte_limit as u64,
                 });
             }
             self.orphan_bytes = self.orphan_bytes.saturating_add(bytes);
@@ -1713,6 +1706,7 @@ impl SearchIndex {
                     && row.delete_owed.is_none_or(|owed| owed <= target);
                 // A graph that came or went just now is no damage while its work is on its way.
                 let unsettled = row.stage_target.is_some_and(|owed| owed <= target)
+                    || row.leftover
                     || missing_live
                     || stale_dead;
                 if row.wrong_index
@@ -2157,6 +2151,13 @@ impl SearchIndex {
             code,
             error_kind: failed.error.kind(),
         };
+        // The unreachable entities may be readable again without a change of this entry, which
+        // alone would end a note.
+        let unlisted = matches!(failed.error, SearchError::ListTooLarge { .. })
+            || matches!(class, FailureClass::ItemRetryable);
+        if permanent && unlisted && state.id.kind == QueueKind::Subject {
+            return Ok(drain_failure(&state, &failed.error.to_string()));
+        }
         if permanent && state.id.kind == QueueKind::Reindex {
             let request = GenerationRequest {
                 index_id: self.index_id,
@@ -2939,7 +2940,9 @@ impl SearchIndex {
         // Durable failures are reported after independent bounded work drains;
         // otherwise one bad item can hide a healthy inactive generation.
         if pass.progress.remaining && (pass.progress.covered != 0 || pass.advanced) {
-            pass.progress.failures.clear();
+            pass.progress
+                .failures
+                .retain(|failure| failure.retry_at_ms == 0);
         }
         Ok(pass.progress)
     }
@@ -3298,11 +3301,21 @@ impl SearchIndex {
                 }
             }
         }
-        // The graphs that hold the room may be due only later, such as the end of deleted ones.
+        // The graphs that hold the room may be due only later. One that is deleted for good gives
+        // its room back at once, and its deletion stays in the queue.
         if waits && covered.is_empty() && !pass.advanced {
-            let held = pass.store.staged_search_graphs(self.index_id)?;
-            let last = held.iter().map(|(_, _, due)| *due).max();
-            pass.cover_until(last.unwrap_or(0));
+            let mut last = 0;
+            for (graph, generation, due) in pass.store.staged_search_graphs(self.index_id)? {
+                if pass.store.graph_tombstoned(&graph)? {
+                    self.stage_sources
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&generation);
+                } else {
+                    last = last.max(due);
+                }
+            }
+            pass.cover_until(last);
         }
         self.commit_stages(StagedJobs {
             store: pass.store,
@@ -3523,7 +3536,7 @@ impl SearchIndex {
         for entry in ready {
             match generations.get(&entry.graph).copied().flatten() {
                 Some(generation) => wanted.push((entry, generation)),
-                // The deletion of the graph removes its texts, so this entry owes nothing more.
+                // Deleted after this pass read the entry, and the deletion removes its texts.
                 None if pass.store.graph_tombstoned(&entry.graph)? => deleted.push(entry.clone()),
                 None => {
                     let graph = entry.graph.to_string();
@@ -3532,13 +3545,14 @@ impl SearchIndex {
             }
         }
         pass.store.acknowledge_fts_queue(&deleted)?;
+        pass.progress.covered += deleted.len();
         let limit = pass.byte_limit.saturating_sub(page.bytes);
         let outcomes = self.prepare_entries(pass, (&wanted, limit))?;
         let mut updates = Vec::with_capacity(wanted.len());
         let mut left = false;
         for ((entry, _), outcome) in wanted.into_iter().zip(outcomes) {
             match outcome {
-                Some(Ok(update)) => updates.push((update, entry.clone())),
+                Some(Ok(update)) => updates.extend(update.map(|update| (update, entry.clone()))),
                 Some(Err(error)) => self.fail_subject(pass, (entry, error))?,
                 // What this pass had no room for stays queued. Acknowledging it would drop its
                 // update permanently.
@@ -3622,12 +3636,13 @@ impl SearchIndex {
     }
 
     /// Reads the entries of a pass from the store, in several parts side by side when there are
-    /// many. The outcomes have the order of the entries. One that found no room has none.
+    /// many. The outcomes have the order of the entries. One that found no room has none, and one
+    /// whose graph just failed has an empty one.
     fn prepare_entries(
         &self,
         pass: &DrainPass<'_>,
         (entries, limit): (&[ReadyEntry<'_>], usize),
-    ) -> Result<Vec<Option<Result<ReadyUpdate>>>> {
+    ) -> Result<Vec<Option<Result<Option<ReadyUpdate>>>>> {
         let mut outcomes: Vec<_> = entries.iter().map(|_| None).collect();
         let Some(oldest) = entries.first() else {
             return Ok(outcomes);
@@ -3701,6 +3716,12 @@ impl SearchIndex {
                 }
                 StoreSyncCaches::new(pass.store)
             });
+            // Reading them may take the whole graph, so one try a pass is enough.
+            if caches.unlisted.contains(&entry.graph) {
+                part.outcomes.push((place, Ok(None)));
+                part.waiting.pop_front();
+                continue;
+            }
             let request = PrepareSubject {
                 store: pass.store,
                 graph: &entry.graph,
@@ -3712,14 +3733,18 @@ impl SearchIndex {
             let outcome = match (self.prepare_queued_entry(caches, request), limit) {
                 (Err(SearchError::Cancelled), _) => return Err(SearchError::Cancelled),
                 (
-                    Err(SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. }),
+                    Err(
+                        SearchError::ItemTooLarge { .. }
+                        | SearchError::SourceTooLarge { .. }
+                        | SearchError::ListTooLarge { .. },
+                    ),
                     PartLimit::Share(_),
                 ) => return Ok(()),
                 (outcome, _) => outcome,
             };
             let outcome = outcome.map(|op| self.ready_update(&op));
             part.held += outcome.as_ref().map_or(0, |update| update.held);
-            part.outcomes.push((place, outcome));
+            part.outcomes.push((place, outcome.map(Some)));
             part.waiting.pop_front();
         }
         Ok(())
@@ -4525,11 +4550,14 @@ fn prepare_subject_op(
             store: req.store,
             graph: req.graph,
             graph_tid,
-            byte_limit: text_limit,
+            byte_limit: req.byte_limit,
             control: req.control,
-        })?
-        .contains(&req.subject);
-    if hidden {
+        })
+        .map(|orphaned| orphaned.contains(&req.subject));
+    if hidden.is_err() {
+        caches.unlisted.insert(req.graph.clone());
+    }
+    if hidden? {
         return Ok(PreparedDocOp::Delete { doc });
     }
     let source_limit = text_limit / 2;
@@ -4869,6 +4897,7 @@ fn failure_code(error: &SearchError) -> &'static str {
     match error {
         SearchError::ItemTooLarge { .. } => "item-too-large",
         SearchError::SourceTooLarge { .. } => "item-too-large",
+        SearchError::ListTooLarge { .. } => "list-too-large",
         SearchError::Cancelled => "cancelled",
         SearchError::Deadline => "deadline",
         SearchError::Unbound => "index-unbound",
@@ -4886,11 +4915,14 @@ fn failure_class(error: &SearchError) -> FailureClass {
         SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. } => {
             FailureClass::ItemPermanent
         }
+        SearchError::ListTooLarge { .. } => FailureClass::ItemPermanent,
         SearchError::Store(error) if error.rejects_record() => FailureClass::ItemPermanent,
         SearchError::Store(crate::store::StoreError::InvalidSearchState(code))
             if matches!(
                 *code,
-                "search-diagnostics-missing" | "search-diagnostics-stale"
+                "search-diagnostics-missing"
+                    | "search-diagnostics-stale"
+                    | "search-stage-tombstoned"
             ) =>
         {
             FailureClass::ItemRetryable

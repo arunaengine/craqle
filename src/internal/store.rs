@@ -11001,17 +11001,15 @@ impl GraphStore {
         let graph_id = self
             .graph_id_for(&failure.state.id.graph)?
             .ok_or(StoreError::InvalidSearchState("search-stage-graph-missing"))?;
-        let current =
-            self.graphs
-                .get(graph_reindex_key(graph_id))?
-                .ok_or(StoreError::InvalidSearchState(
-                    "search-reindex-debt-missing",
-                ))?;
+        // Deleted or queued again since the pass read its entry, so another try follows.
+        let mut again = failure.state.clone();
+        (again.attempts, again.retry_at_ms) = (1, 0);
+        let Some(current) = self.graphs.get(graph_reindex_key(graph_id))? else {
+            return Ok(again);
+        };
         let tokens = decode_dirty_tokens(current.as_ref(), "graph reindex tokens")?;
         if failure.state.owed_from != tokens.oldest || failure.state.target != tokens.latest {
-            return Err(StoreError::InvalidSearchState(
-                "search-stage-failure-target",
-            ));
+            return Ok(again);
         }
         let cursor = QueueCursor {
             token: tokens.oldest,
@@ -11402,17 +11400,25 @@ impl GraphStore {
                 .snapshot
                 .get(&view.graphs, graph_meta_key(graph))?
                 .is_some();
-            // What is left of a deleted graph names the index that it was deleted from.
-            let gone = !live && active.is_none() && stage.is_none();
-            let wrong_index = generation.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || !gone && stored.index_id != scan.index_id
-            }) || stage.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || stored.index_id != scan.index_id
-            });
+            let wrong_format = generation
+                .as_ref()
+                .is_some_and(|stored| stored.format != SEARCH_META_FORMAT)
+                || stage
+                    .as_ref()
+                    .is_some_and(|stored| stored.format != SEARCH_META_FORMAT);
+            let indexed = generation.map(|stored| stored.index_id);
+            let staged = stage.as_ref().map(|stored| stored.index_id);
+            let foreign = [indexed, staged]
+                .into_iter()
+                .flatten()
+                .any(|index_id| index_id != scan.index_id);
             entries.push(ManifestRow {
                 graph: graph_id,
-                active,
-                wrong_index,
+                // What is left of a deleted graph names the index that it was deleted from, which
+                // this index does not count.
+                active: active.filter(|_| indexed == Some(scan.index_id)),
+                wrong_index: wrong_format || live && foreign,
+                leftover: !live && foreign && (active.is_some() || stage.is_some()),
                 live,
                 source_owed,
                 delete_owed,
@@ -16458,6 +16464,64 @@ mod tests {
                 store.scan_fts_reindexes(&scan).unwrap();
             }
         });
+    }
+
+    /// Reads pages of the queue while whole batches come and, on request, go with their graph.
+    #[cfg(feature = "search")]
+    fn read_during_writes(deletes: bool) {
+        let (_dir, store) = setup_store();
+        let term = |name: &str| store.resolve_term(&named(name)).unwrap();
+        let graph_id = term("urn:test:graph");
+        let subjects = (0..100).map(|number| term(&format!("urn:test:subject:{number}")));
+        let subjects: Vec<TermId> = subjects.collect();
+        let bound = QueueScan {
+            max_token: None,
+            after: None,
+            row_limit: 100,
+            byte_limit: 1_048_576,
+        };
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..100 {
+                    let mut batch = store.new_batch();
+                    for subject in subjects.iter().copied() {
+                        let key = FtsSubject { graph_id, subject };
+                        store.enqueue_fts(&mut batch, key).unwrap();
+                    }
+                    store.commit(batch).unwrap();
+                    let mut batch = store.new_batch();
+                    if deletes {
+                        batch.pending_fts.push(FtsQueueKey::Delete(graph_id));
+                    }
+                    store.commit(batch).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                let page = store.scan_fts_subjects(&bound).unwrap();
+                let content = store.snapshot();
+                let head = content.get(&store.search_meta, SEARCH_HEAD_KEY).unwrap();
+                let seen = head.map(|head| u64::from_be_bytes(head.as_ref().try_into().unwrap()));
+                let latest = page.entries.iter().map(|entry| entry.tokens.latest).max();
+                assert!(
+                    deletes || latest <= seen,
+                    "{latest:?} is newer than the content {seen:?}"
+                );
+            }
+        });
+    }
+
+    /// A pass never settles a change that the content it reads afterwards does not have yet.
+    #[test]
+    #[cfg(feature = "search")]
+    fn page_shows_commits() {
+        read_during_writes(false);
+    }
+
+    /// A graph that is deleted while the queue is read takes its order and its tokens together.
+    #[test]
+    #[cfg(feature = "search")]
+    fn page_survives_deletion() {
+        read_during_writes(true);
     }
 
     #[test]

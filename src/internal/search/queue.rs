@@ -43,6 +43,8 @@ pub(crate) struct ManifestRow {
     pub(crate) graph: GraphId,
     pub(crate) active: Option<GenerationId>,
     pub(crate) wrong_index: bool,
+    /// Indexed by an earlier index and deleted since, so its deletion has to follow.
+    pub(crate) leftover: bool,
     pub(crate) live: bool,
     pub(crate) source_owed: Option<u64>,
     pub(crate) delete_owed: Option<u64>,

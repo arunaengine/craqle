@@ -786,6 +786,101 @@ fn staged_graph_updates() {
     assert_eq!(found(&mut index, "laterneedle"), 40);
 }
 
+/// Unreachable entities that a pass could not read keep no document out once it can, whether there
+/// were too many of them or they were out of date until the last attempt.
+#[test]
+fn readable_list_retried() {
+    for too_many in [true, false] {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = settled(dir.path());
+        index.prepared_bytes = 16 * 1_024;
+        let graph = GraphId::new(RAW_GRAPH);
+        for number in 0..3 {
+            write_needle(&store, &graph, number);
+        }
+        if too_many {
+            let entities = [1, 2].map(|number| format!("urn:test:rebuild-writes#s{number}"));
+            let diagnostics = crate::GraphDiagnostics::from_orphaned_entities(entities.into());
+            store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        } else {
+            *index.hooks.fail_graph.lock().unwrap() = Some(RAW_GRAPH.to_owned());
+        }
+        for attempt in 1..=u64::from(MAX_RETRY_ATTEMPTS) {
+            index.set_retry_now(attempt * (RETRY_MAX_MS + 1));
+            let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+            let left_out = progress
+                .failures
+                .iter()
+                .any(|failure| failure.retry_at_ms == u64::MAX);
+            let last = attempt == u64::from(MAX_RETRY_ATTEMPTS);
+            assert_eq!(left_out, too_many || last, "{too_many}, {attempt}");
+        }
+        // Only the entities that can be reached again change.
+        *index.hooks.fail_graph.lock().unwrap() = None;
+        if too_many {
+            for number in 1..3 {
+                write_needle(&store, &graph, number);
+            }
+        }
+        let diagnostics = crate::GraphDiagnostics::default();
+        store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        crate::flush_search_queue(&store, &index).unwrap();
+        for number in 0..3 {
+            assert_eq!(found(&mut index, &format!("rebuildneedle{number}")), 1);
+        }
+    }
+}
+
+/// Graphs with too many unreachable entities keep no other graph out that is prepared beside them.
+#[test]
+fn unlisted_graphs_passed() {
+    for parts in 1..=4 {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = settled(dir.path());
+        index.prepared_bytes = 16 * 1_024;
+        index.hooks.parts.store(parts, Ordering::SeqCst);
+        for number in 0..24 {
+            let graph = GraphId::new(&format!("urn:test:beside:{}", number % 8));
+            store.create_graph(&graph).unwrap();
+            write_needle(&store, &graph, number);
+            let entities = [1, 2].map(|entity| format!("urn:test:rebuild-writes#s{entity}"));
+            let entities = match number % 2 {
+                0 => entities.into(),
+                _ => Vec::new(),
+            };
+            let diagnostics = crate::GraphDiagnostics::from_orphaned_entities(entities);
+            store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        }
+        for _ in 0..60 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        assert_eq!(found(&mut index, "rebuildneedle"), 12, "{parts} parts");
+        crate::flush_search_queue(&store, &index).unwrap_err();
+    }
+}
+
+/// The unreachable entities of a graph have the same room whichever document asks for them first, so
+/// one with a long name keeps no other out.
+#[test]
+fn long_subject_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 6 * 1_024;
+    let graph = GraphId::new(RAW_GRAPH);
+    let term = |term: EncodedTerm| store.encode_term(&term).unwrap();
+    let name = format!("urn:test:{}", "x".repeat(512));
+    let long = crate::store::FtsSubject {
+        graph_id: term(EncodedTerm::from_named_node(&graph.0)),
+        subject: term(EncodedTerm::from_subject_id(&name)),
+    };
+    let mut batch = store.new_batch();
+    store.enqueue_fts(&mut batch, long).unwrap();
+    store.commit(batch).unwrap();
+    write_needle(&store, &graph, 1);
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(found(&mut index, "rebuildneedle1"), 1);
+}
+
 /// Graphs that are indexed as a whole wait for each other when they need too much together.
 #[test]
 fn staged_graphs_wait() {
@@ -853,39 +948,93 @@ fn rebuild_limit_equal() {
     assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
 }
 
+/// A graph with one text whose rebuild is queued.
+fn queue_graph(store: &GraphStore, number: usize, text: u64) -> GraphId {
+    let graph = GraphId::new(&format!("urn:test:held:{number}"));
+    store.create_graph(&graph).unwrap();
+    write_needle(store, &graph, text);
+    store.ensure_reindex(&graph).unwrap();
+    graph
+}
+
+/// 33 staged graphs that hold all the room, a last one that waits for it, and the target of a
+/// flush for all of them.
+fn full_room(root: &Path) -> (GraphStore, SearchIndex, Vec<GraphId>, u64) {
+    let (store, mut index) = settled(root);
+    index.prepared_bytes = 16 * 1_024;
+    let mut held: Vec<_> = (0..34)
+        .map(|number| queue_graph(&store, number, 0))
+        .collect();
+    let target = store.current_dirty_token();
+    // One pass reads only some of the graphs.
+    for _ in 0..2 {
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+    }
+    held.retain(|graph| {
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: graph.clone(),
+        };
+        store.search_stage(&request).unwrap().is_some()
+    });
+    assert_eq!(held.len(), 33);
+    (store, index, held, target)
+}
+
+/// A flush ends although the graphs that hold all the room are deleted for good and replaced
+/// again and again, while one that it waits for finds no room.
+#[test]
+fn replaced_graphs_yield() {
+    let dir = tempdir().unwrap();
+    let (store, mut index, held, begun) = full_room(dir.path());
+    let mut target = begun;
+    let ended = (0..60).any(|round| {
+        if round % 3 == 0 {
+            // By now the graphs of this range are staged, and the next one waits.
+            let first = round / 3 * held.len();
+            let staged = first..first + held.len();
+            for number in staged.clone() {
+                queue_graph(&store, number + held.len() + 1, 1);
+            }
+            for number in staged {
+                let graph = GraphId::new(&format!("urn:test:held:{number}"));
+                store.delete_graph(&graph).unwrap();
+                store.set_graph_tombstone(&graph).unwrap();
+            }
+        }
+        let mut request = whole_queue(&store);
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        assert!(progress.failures.is_empty(), "{:?}", progress.failures);
+        let raised = progress.recovery.is_some_and(|recovery| recovery > target);
+        target = target.max(progress.recovery.unwrap_or(0));
+        !progress.remaining && !raised
+    });
+    assert!(ended, "the flush never ends");
+    assert_eq!(target, begun, "the flush covers nothing that came after it");
+    index.complete_coverage(&store, target).unwrap();
+    drain_all(&index, &store);
+    assert_eq!(0, index.stage_bytes());
+    assert_eq!(found(&mut index, "rebuildneedle0"), 1);
+}
+
 /// A flush ends although graphs that were deleted since hold all the room for staged ones, also
 /// when each pass finds more new graphs than it can stage.
 #[test]
 fn deleted_graphs_yield() {
-    for new in [0, 100] {
+    for (new, for_good) in [(0, true), (100, true), (0, false), (100, false)] {
         let dir = tempdir().unwrap();
-        let (store, mut index) = settled(dir.path());
-        index.prepared_bytes = 16 * 1_024;
-        let graphs = (0..34).map(|number| GraphId::new(&format!("urn:test:held:{number}")));
-        let graphs: Vec<_> = graphs.collect();
-        for graph in &graphs {
-            store.create_graph(graph).unwrap();
-            write_needle(&store, graph, 0);
-            store.ensure_reindex(graph).unwrap();
-        }
-        let mut target = store.current_dirty_token();
-        // One pass reads only some of the graphs.
-        for _ in 0..2 {
-            index.drain_queues(&store, whole_queue(&store)).unwrap();
-        }
-        let staged = |graph: &&GraphId| {
-            let request = GenerationRequest {
-                index_id: index.index_id,
-                graph: (*graph).clone(),
-            };
-            store.search_stage(&request).unwrap().is_some()
-        };
-        let held: Vec<_> = graphs.iter().filter(staged).collect();
-        assert_eq!(held.len(), graphs.len() - 1);
-        for graph in held {
+        let (store, mut index, held, mut target) = full_room(dir.path());
+        let mut expected = target;
+        for graph in &held {
             store.delete_graph(graph).unwrap();
+            if for_good {
+                store.set_graph_tombstone(graph).unwrap();
+            } else {
+                // Without a tombstone the graph may come back, so the flush covers the deletion.
+                expected = store.current_dirty_token();
+            }
         }
-        let deletions = store.current_dirty_token();
         let ended = (0..60).any(|round| {
             for number in 0..new {
                 let graph = GraphId::new(&format!("urn:test:new:{round}:{number}"));
@@ -903,8 +1052,8 @@ fn deleted_graphs_yield() {
         });
         assert!(ended, "the flush never ends, {new} new graphs a pass");
         assert_eq!(
-            target, deletions,
-            "the flush covers the deletions and no more"
+            target, expected,
+            "{new} new graphs, deleted for good: {for_good}"
         );
         index.complete_coverage(&store, target).unwrap();
         if new == 0 {
@@ -1060,6 +1209,237 @@ fn flush_stays_bounded() {
     assert!(ended, "the flush never ends");
     index.complete_coverage(&store, target).unwrap();
     assert_eq!(index.search("rebuildneedle1", 8).unwrap().len(), 1);
+}
+
+/// A graph that is deleted after a pass read its entries fails neither the pass nor other graphs.
+#[test]
+fn deletion_meanwhile_passed() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let [gone, kept] = ["urn:test:gone", "urn:test:kept"].map(GraphId::new);
+    for graph in [&gone, &kept] {
+        store.create_graph(graph).unwrap();
+        write_needle(&store, graph, 0);
+    }
+    // More than one page of so small a pass.
+    for number in 1..4 {
+        write_needle(&store, &kept, number);
+    }
+    let guard = index.lock_graph(gone.as_str());
+    let passed = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            let mut request = whole_queue(&store);
+            request.bound.chunk = 5;
+            index.drain_queues(&store, request)
+        });
+        // A pass notes where the next page begins once it read one, and then waits for the graph.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while index.scan_cursors.lock().unwrap().subjects.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no page was read");
+            std::thread::yield_now();
+        }
+        store.delete_graph(&gone).unwrap();
+        store.set_graph_tombstone(&gone).unwrap();
+        drop(guard);
+        pass.join().unwrap()
+    });
+    assert!(passed.unwrap().remaining);
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
+
+    // An entry of the deleted graph that is still in the queue is settled as well.
+    let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
+    let late = crate::store::FtsSubject {
+        graph_id: term(EncodedTerm::from_named_node(&gone.0)),
+        subject: term(EncodedTerm::from_subject_id("urn:test:rebuild-writes#s0")),
+    };
+    let mut batch = store.new_batch();
+    store.enqueue_fts(&mut batch, late).unwrap();
+    store.commit(batch).unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert!(store.drain_fts_queue(1).unwrap().is_empty());
+}
+
+/// Entries whose graph was deleted after a pass read them count as progress, so a document that was
+/// left out before them does not hold up the ones behind them. Here they are queued again for that.
+#[test]
+fn leftover_entries_counted() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    let [gone, kept] = ["urn:test:gone", "urn:test:kept"].map(GraphId::new);
+    for graph in [&gone, &kept] {
+        store.create_graph(graph).unwrap();
+    }
+    for number in 0..12 {
+        write_needle(&store, &gone, number);
+    }
+    store.delete_graph(&gone).unwrap();
+    store.set_graph_tombstone(&gone).unwrap();
+    drain_all(&index, &store);
+    write_text(&store, &kept, (0, &"word ".repeat(1_000)));
+    let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
+    for number in 0..12 {
+        let subject = format!("urn:test:rebuild-writes#s{number}");
+        let late = crate::store::FtsSubject {
+            graph_id: term(EncodedTerm::from_named_node(&gone.0)),
+            subject: term(EncodedTerm::from_subject_id(&subject)),
+        };
+        let mut batch = store.new_batch();
+        store.enqueue_fts(&mut batch, late).unwrap();
+        store.commit(batch).unwrap();
+    }
+    write_needle(&store, &kept, 1);
+    // The worker pauses after a pass that reports a failure.
+    let reported = (0..20).any(|_| {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 25;
+        let progress = index.drain_queues(&store, request).unwrap();
+        !progress.failures.is_empty()
+    });
+    assert!(reported, "the large text is left out");
+    assert_eq!(found(&mut index, "rebuildneedle1"), 1);
+}
+
+/// A flush that waits for the work up to this token, and where its answer arrives.
+fn waiting_flush(target: u64) -> (Vec<crate::FlushRequest>, mpsc::Receiver<crate::SearchReply>) {
+    let (reply, answer) = mpsc::channel();
+    match crate::SearchWorkerMessage::flush_reply(reply, target) {
+        crate::SearchWorkerMessage::Flush(waiter) => (vec![waiter], answer),
+        _ => unreachable!(),
+    }
+}
+
+/// A flush gets the error of a graph with a too large text also while other documents of the graph
+/// keep changing. The graph stays in the queue and comes in once there is room.
+#[test]
+fn busy_graph_fails() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let graph = GraphId::new(RAW_GRAPH);
+    write_text(&store, &graph, (0, &"word ".repeat(1_000)));
+    crate::flush_search_queue(&store, &index).unwrap();
+    let room = std::mem::replace(&mut index.prepared_bytes, 16 * 1_024);
+    let (target, _) = store.ensure_reindex(&graph).unwrap();
+    let (mut pending, answer) = waiting_flush(target);
+    let mut failed = 0;
+    for number in 0..2 * MAX_RETRY_ATTEMPTS {
+        write_text(&store, &graph, (1, &format!("edit{number}")));
+        let mut request = whole_queue(&store);
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        failed += usize::from(!progress.failures.is_empty());
+        crate::settle_search_failures(&mut pending, &progress.failures);
+        if pending.is_empty() {
+            break;
+        }
+    }
+    assert!(matches!(answer.try_recv(), Ok(Err(_))), "no answer");
+    assert_eq!(failed, 2, "the first failure is tried again");
+    index.prepared_bytes = room;
+    crate::flush_search_queue(&store, &index).unwrap();
+}
+
+/// Of two graphs with a too large text and changing documents, each fails while the other one makes
+/// progress. A flush gets that error as well.
+#[test]
+fn alternating_failures_settle() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let graphs = [RAW_GRAPH, "urn:test:second"].map(GraphId::new);
+    store.create_graph(&graphs[1]).unwrap();
+    // A graph is indexed in the order of the ids, so the large text comes last.
+    let mut subjects = [0, 1, 2, 3];
+    subjects.sort_by_key(|number| {
+        let name = format!("urn:test:rebuild-writes#s{number}");
+        crate::store::hash_term(&EncodedTerm::from_subject_id(&name))
+    });
+    for (graph, large) in graphs.iter().zip([2, 3]) {
+        for number in &subjects[..large] {
+            write_needle(&store, graph, *number);
+        }
+        write_text(&store, graph, (subjects[large], &"word ".repeat(1_000)));
+    }
+    crate::flush_search_queue(&store, &index).unwrap();
+    index.prepared_bytes = 16 * 1_024;
+    store.ensure_reindex(&graphs[0]).unwrap();
+    let (target, _) = store.ensure_reindex(&graphs[1]).unwrap();
+    let (mut pending, answer) = waiting_flush(target);
+    for number in 0..4 {
+        for graph in &graphs {
+            write_text(&store, graph, (subjects[0], &format!("edit{number}")));
+        }
+        // So small a pass takes two texts. The first graph fails in each second one, while the
+        // other one goes on.
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 10;
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        assert!(progress.remaining, "pass {number}");
+        crate::settle_search_failures(&mut pending, &progress.failures);
+        assert_eq!(pending.is_empty(), number == 3, "pass {number}");
+    }
+    assert!(matches!(answer.try_recv(), Ok(Err(_))));
+}
+
+/// A graph that is deleted just before its finished rebuild is published fails no pass.
+#[test]
+fn deleted_rebuild_passed() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let gone = queue_graph(&store, 0, 0);
+    index.arm_stage_gate();
+    let passed = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            (0..10).try_for_each(|_| index.drain_queues(&store, whole_queue(&store)).map(drop))
+        });
+        index.await_stage_gate();
+        store.delete_graph(&gone).unwrap();
+        store.set_graph_tombstone(&gone).unwrap();
+        index.release_stage_gate();
+        pass.join().unwrap()
+    });
+    passed.unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert!(index.search("rebuildneedle0", 8).unwrap().is_empty());
+}
+
+/// A graph that cannot be indexed and is queued again after a pass read its entry fails no pass.
+#[test]
+fn requeued_failure_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    let graphs = [0, 1].map(|number| queue_graph(&store, number, 0));
+    write_text(&store, &graphs[0], (0, &"word ".repeat(1_000)));
+    let guard = index.lock_graph(graphs[0].as_str());
+    let passed = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            let mut request = whole_queue(&store);
+            // Its page of the graphs holds the first one, and the next pass begins after it.
+            request.bound.chunk = 10;
+            index.drain_queues(&store, request)
+        });
+        // A pass notes where the next page begins once it read one, and then waits for the graph.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while index.scan_cursors.lock().unwrap().reindexes.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no page was read");
+            std::thread::yield_now();
+        }
+        let term = EncodedTerm::from_named_node(&graphs[0].0);
+        let mut batch = store.new_batch();
+        let term = store.lookup_term(&term).unwrap().unwrap();
+        store.enqueue_fts_reindex(&mut batch, term).unwrap();
+        store.commit(batch).unwrap();
+        drop(guard);
+        pass.join().unwrap()
+    });
+    let failures = passed.unwrap().failures;
+    assert!(
+        failures
+            .iter()
+            .all(|failure| failure.retry_at_ms != u64::MAX)
+    );
 }
 
 /// A flush ends although its graph is staged for work that came after the flush.
@@ -1750,6 +2130,7 @@ fn lost_folder_rebuilt() {
     for case in [
         "deleted before",
         "deleted meanwhile",
+        "deletion unsettled",
         "stopped",
         "rows dropped",
     ] {
@@ -1777,12 +2158,20 @@ fn lost_folder_rebuilt() {
                 store.drop_search_rows(true);
                 store.persist().unwrap();
             }
-            "deleted meanwhile" | "stopped" => {
+            "deleted meanwhile" | "deletion unsettled" | "stopped" => {
                 let (store, index, owed) = open();
                 assert!(owed.is_some(), "{case}");
                 index.drain_queues(&store, whole_queue(&store)).unwrap();
-                if case == "deleted meanwhile" {
-                    store.delete_graph(&graphs[1]).unwrap();
+                if case != "stopped" {
+                    // A flush from before the deletion ends without it, also if the queue does not
+                    // show the deletion yet.
+                    let target = store.current_dirty_token();
+                    delete_unsettled(&store, &graphs[1]);
+                    if case == "deleted meanwhile" {
+                        store.catch_up_index().unwrap();
+                    }
+                    assert!(passes_end(&index, &store, target), "{case}");
+                    index.complete_coverage(&store, target).unwrap();
                 }
                 store.persist().unwrap();
             }
@@ -1791,7 +2180,11 @@ fn lost_folder_rebuilt() {
         let node = CraqleNode::open(dir.path()).unwrap();
         let flushed = node.flush_search_updates();
         assert!(flushed.is_ok(), "{case}: {flushed:?}");
-        let expected = if case == "deleted meanwhile" { 1 } else { 2 };
+        let expected = if case.starts_with("delet") && case != "deleted before" {
+            1
+        } else {
+            2
+        };
         assert_eq!(expected, hit_count(&node, "folderneedle"), "{case}");
         drop(node);
 
