@@ -158,6 +158,16 @@ struct DrainPass<'a> {
     advanced: bool,
 }
 
+impl DrainPass<'_> {
+    /// Leaves work for the next pass that ends only when a flush covers all work up to `token`.
+    fn cover_until(&mut self, token: u64) {
+        if self.bound.max_token.is_some_and(|bound| token > bound) {
+            self.progress.recovery = self.progress.recovery.max(Some(token));
+        }
+        self.progress.remaining = true;
+    }
+}
+
 struct GraphWork<'a> {
     store: &'a GraphStore,
     graph: &'a GraphId,
@@ -1475,7 +1485,7 @@ impl SearchIndex {
             .iter()
             .map(|(graph, generation)| key(graph, *generation))
             .collect();
-        for (graph, generation) in store.staged_search_generations(self.index_id)? {
+        for (graph, generation, _) in store.staged_search_graphs(self.index_id)? {
             keep.push(key(graph.as_str(), generation));
         }
         let unaddressed = BooleanQuery::new(vec![
@@ -2783,18 +2793,7 @@ impl SearchIndex {
             return Ok(());
         }
 
-        // If none of the graphs that hold the room is due now, the first one here starts anyway.
-        let staged = |graph: &GraphId| -> Result<bool> {
-            let request = GenerationRequest {
-                index_id: self.index_id,
-                graph: graph.clone(),
-            };
-            Ok(pass.store.search_stage(&request)?.is_some())
-        };
-        let mut starts = self.stage_bytes() > self.prepared_bytes / 2;
-        for entry in &page.entries {
-            starts = starts && !staged(&entry.graph)?;
-        }
+        let mut waits = false;
         let mut covered = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
@@ -2809,12 +2808,16 @@ impl SearchIndex {
                 continue;
             }
             // Staged graphs hold their sources until they are done, so new ones wait for room.
-            if self.stage_bytes() > self.prepared_bytes / 2
-                && !staged(&entry.graph)?
-                && !std::mem::take(&mut starts)
-            {
-                pass.progress.remaining = true;
-                continue;
+            if self.stage_bytes() > self.prepared_bytes / 2 {
+                let request = GenerationRequest {
+                    index_id: self.index_id,
+                    graph: entry.graph.clone(),
+                };
+                if pass.store.search_stage(&request)?.is_none() {
+                    waits = true;
+                    pass.progress.remaining = true;
+                    continue;
+                }
             }
             match self.rebuild_queued_graph(
                 GraphWork {
@@ -2847,6 +2850,12 @@ impl SearchIndex {
                         .push(self.record_failure(pass.store, FailedItem { input, error })?);
                 }
             }
+        }
+        // The graphs that hold the room may be due only later, such as the end of deleted ones.
+        if waits && covered.is_empty() && !pass.advanced {
+            let held = pass.store.staged_search_graphs(self.index_id)?;
+            let last = held.iter().map(|(_, _, due)| *due).max();
+            pass.cover_until(last.unwrap_or(0));
         }
         if covered.is_empty() {
             return Ok(());
