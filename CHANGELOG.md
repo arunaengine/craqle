@@ -47,7 +47,7 @@ All notable changes to Craqle are documented here.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
   serde_json to their latest releases.
 - Updates blake3 to 1.8.9, Oxigraph to 0.5.14 with its RDF and SPARQL crates, Rudof to
-  0.3.49, and the other dependencies to their latest releases. The native SHACL engine rejects
+  0.3.50, and the other dependencies to their latest releases. The native SHACL engine rejects
   the new SHACL 1.2 forms `sh:targetWhere` and `sh:nodeByExpression` as unsupported.
 - Upserts and patches of a root data entity write its type, name and root `hasPart` link again
   under their new dot, so a concurrent `plan_remove_data` cannot leave the edited entity
