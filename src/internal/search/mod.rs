@@ -5598,7 +5598,8 @@ mod tests {
             .set_graph_diagnostics(&graph, &crate::GraphDiagnostics::default())
             .unwrap();
 
-        let mut target = store.current_dirty_token();
+        let written = store.current_dirty_token();
+        let mut target = written;
         let mut completed = false;
         for _ in 0..8 {
             let progress = search
@@ -5626,7 +5627,8 @@ mod tests {
                 && search.active_generation(graph.as_str()).is_none()
             {
                 let before = store.current_dirty_token();
-                assert_eq!((before, false), store.ensure_reindex(&graph).unwrap());
+                // The graph waits already, at the place of its first change.
+                assert_eq!((written, false), store.ensure_reindex(&graph).unwrap());
                 assert_eq!(before, store.current_dirty_token());
             }
             if !progress.remaining {
