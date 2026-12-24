@@ -11,7 +11,7 @@ use craqle::{
     QueryResults, SearchStorage, vocab,
 };
 #[cfg(feature = "search")]
-use craqle::{GrantAuthorizer, PermissionGrant, PermissionLevel, SearchRequest};
+use craqle::{GrantAuthorizer, MemoryBudget, PermissionGrant, PermissionLevel, SearchRequest};
 
 #[cfg(feature = "search")]
 fn writer_auth() -> GrantAuthorizer {
@@ -189,12 +189,13 @@ fn tombstone_survives_reopen() {
 /// A store folder that Craqle wrote at revision 1654f49, as postcard rows of path, length and bytes.
 /// The path of a folder ends with a slash. Zeros at the end of a file are left out.
 const OLDER_STORE: &[u8] = include_bytes!("fixtures/older_store.golden");
+/// The same from revision c78ece1, with a text index and a text that is too large for 16 KiB.
+#[cfg(feature = "search")]
+const OLDER_INDEX: &[u8] = include_bytes!("fixtures/older_index.golden");
 
-/// Rows in table files, rows only in the write log and a deleted graph all read as before.
-#[test]
-fn older_store_opens() {
+fn unpacked(store: &[u8]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let files: Vec<(String, u64, Vec<u8>)> = postcard::from_bytes(OLDER_STORE).unwrap();
+    let files: Vec<(String, u64, Vec<u8>)> = postcard::from_bytes(store).unwrap();
     for (name, length, bytes) in files {
         let path = dir.path().join(&name);
         if name.ends_with('/') {
@@ -205,7 +206,13 @@ fn older_store_opens() {
         let file = std::fs::File::options().write(true).open(path).unwrap();
         file.set_len(length).unwrap();
     }
+    dir
+}
 
+/// Rows in table files, rows only in the write log and a deleted graph all read as before.
+#[test]
+fn older_store_opens() {
+    let dir = unpacked(OLDER_STORE);
     let options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
     let node = CraqleNode::open_with_options(dir.path(), options).unwrap();
     let status = node.query_index_status().unwrap();
@@ -240,6 +247,27 @@ fn older_store_opens() {
     );
     let deleted = GraphId::new("urn:fixture:deleted");
     assert!(!node.contains_graph(&deleted).unwrap());
+}
+
+/// The first opening replaces the text index. A text that stays out hides no other graph, neither
+/// then nor right after the next opening.
+#[cfg(feature = "search")]
+#[test]
+fn older_index_replaced() {
+    let dir = unpacked(OLDER_INDEX);
+    let open = || {
+        let memory = MemoryBudget::default().with_prepared_work(16 << 10);
+        let options = CraqleOptions::new().with_memory_budget(memory);
+        CraqleNode::open_with_options(dir.path(), options).unwrap()
+    };
+    let expected = ["first", "second", "third"].map(|name| format!("urn:fixture:{name}"));
+    let node = open();
+    node.flush_search_updates().unwrap_err();
+    assert_eq!(quokka_hits(&node, &writer_auth()), expected);
+    drop(node);
+
+    let node = open();
+    assert_eq!(quokka_hits(&node, &writer_auth()), expected);
 }
 
 #[cfg(feature = "search")]
