@@ -12,13 +12,14 @@ use commonstorage::DatabaseKind;
 use crate::shared_tests::each_database;
 use crate::staged_tests::document;
 use crate::{
-    Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleError, CraqleErrorKind,
-    CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability, CreateCrateRequest,
-    CreateEntityRequest, DescribeRequest, EncodedTerm, GrantAuthorizer, GraphId, GraphPolicy,
-    GraphReplicaSnapshot, HistoryRestore, MaterializedQuadChange, MutationId, MutationRequest,
-    NewDataEntity, PatchEntityRequest, PermissionGrant, PermissionLevel, PolicyWrite, QuadWrite,
-    ReconcileRequest, ReconcileSource, RejectedReplicationRecord, RemoveEntityRequest, RepairMode,
-    Result, RoCrateWrite, SearchStorage,
+    Action, AllowAllAuthorizer, AuthorizationError, Authorizer, ChangeWriter, CraqleError,
+    CraqleErrorKind, CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability,
+    CrateWrite, CreateCrateRequest, CreateEntityRequest, DescribeRequest, EncodedTerm,
+    GrantAuthorizer, GraphId, GraphPolicy, GraphReplicaSnapshot, HistoryRestore,
+    MaterializedQuadChange, MutationId, MutationRequest, NewDataEntity, PatchEntityRequest,
+    PermissionGrant, PermissionLevel, PolicyWrite, QuadWrite, ReconcileRequest, ReconcileSource,
+    RejectedReplicationRecord, RemoveEntityRequest, RepairMode, Result, RoCrateVersion,
+    RoCrateWrite, SearchStorage,
 };
 
 pub(crate) const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
@@ -29,6 +30,7 @@ const PATIENCE: Duration = Duration::from_secs(180);
 pub(crate) type Decision = std::result::Result<(), AuthorizationError>;
 type Call = fn(&CraqleNode, &GraphId, &dyn Authorizer) -> Result<()>;
 type Read = fn(&CraqleNode, &GraphId, &dyn Authorizer) -> Result<String>;
+type Staged = fn(&mut ChangeWriter<'_>, &GraphId, &dyn Authorizer) -> Result<()>;
 
 pub(crate) fn paths(path: &str) -> GraphPolicy {
     GraphPolicy {
@@ -365,6 +367,94 @@ fn waiting_calls_refused() {
             }
         }
         assert!(accepted.is_empty(), "accepted on {kind:?}: {accepted:?}");
+    });
+}
+
+/// All calls of a staged change that check a right.
+const STAGED: &[(&str, Staged)] = &[
+    ("create_crate", |writer, graph, auth| {
+        let write = CrateWrite {
+            request: request(graph),
+            version: RoCrateVersion::V1_2,
+            durability: WAL,
+            actor: None,
+        };
+        writer.create_crate(auth, write).map(drop)
+    }),
+    ("apply_rocrate", |writer, graph, auth| {
+        let jsonld = document(graph, "late");
+        let write = write(graph, &jsonld, paths("/writer"));
+        writer.apply_rocrate(auth, write).map(drop)
+    }),
+    ("apply_changes", |writer, graph, auth| {
+        let write = QuadWrite {
+            graph,
+            changes: vec![keyword(graph, "late")],
+            durability: WAL,
+            actor: None,
+        };
+        writer.apply_changes(auth, write).map(drop)
+    }),
+    ("set_policy", |writer, graph, auth| {
+        let write = PolicyWrite {
+            graph,
+            policy: paths("/writer"),
+            durability: WAL,
+        };
+        writer.set_policy(auth, write)
+    }),
+    ("delete_graph", |writer, graph, auth| {
+        writer.delete_graph(auth, graph)
+    }),
+    ("export_rocrate", |writer, graph, auth| {
+        writer.export_rocrate(auth, graph).map(drop)
+    }),
+    ("export_summary", |writer, graph, auth| {
+        writer.export_summary(auth, graph).map(drop)
+    }),
+];
+
+/// A staged call decides by the policy that its change leaves, also by one staged just before.
+#[test]
+fn staged_calls_refused() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, false);
+        let mut accepted = Vec::new();
+        for (name, call) in STAGED {
+            for withdrawn in ["not", "before", "within"] {
+                let graph = with_crate(&node, &format!("{name}-{withdrawn}"));
+                if withdrawn == "before" {
+                    node.set_graph_policy(ALL, &graph, paths("/owner")).unwrap();
+                }
+                let mut change = node.begin_change([graph.clone()]).unwrap();
+                let mut tx = node.store_database().transaction().unwrap();
+                let mut writer = change.stage(&mut tx);
+                if withdrawn == "within" {
+                    let write = PolicyWrite {
+                        graph: &graph,
+                        policy: paths("/owner"),
+                        durability: WAL,
+                    };
+                    writer.set_policy(ALL, write).unwrap();
+                }
+                let before = writer.graph_snapshot(&graph).unwrap();
+                let result = call(&mut writer, &graph, &by_path("/writer"));
+                let kind = result.err().map(|error| error.kind());
+                let refused = kind == Some(CraqleErrorKind::Unauthorized);
+                if refused != (withdrawn != "not") {
+                    accepted.push((*name, withdrawn, kind));
+                }
+                if refused {
+                    assert_eq!(writer.graph_snapshot(&graph).unwrap(), before, "{name}");
+                    let policy = writer.graph_state(&graph).unwrap().policy;
+                    assert_eq!(policy, paths("/owner"), "{name}");
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "decided wrongly on {kind:?}: {accepted:?}"
+        );
     });
 }
 
