@@ -3,6 +3,9 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+// The proof that a node with its database may cross threads exceeds the default limit.
+#![recursion_limit = "256"]
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;

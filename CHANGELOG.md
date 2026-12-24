@@ -107,11 +107,22 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
+  joins a graph that is being indexed, or when a graph is created or deleted just then. With an
+  empty graph every later flush failed too, and after a restart the text search found nothing.
+- A store that lost the folder of its text index finishes the new index also when graphs were
+  deleted before. Every flush failed with `CorruptDerivedData` there.
+- A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
+  graphs hold all the memory that the budget allows for them. It can go on while such graphs are
+  deleted and replaced again and again without a pause.
+- Opening a store no longer builds the whole text index again because one graph is empty or still
+  waits to be indexed. Until that was done, the text search found nothing.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so were the ones
   behind it. Now it stays queued, the next pass begins with it, and only a document that is too
-  large for the whole budget is left out, with one warning in the log. What earlier versions noted
-  this way is tried again once after the update.
+  large for the whole budget is left out, with one warning in the log. A graph that is left out for
+  such a document is tried again with each later change. What was noted this way is tried again
+  once after the update, and when the store opens with a larger memory budget.
 - The text search finds a graph only by words of a revision that the caller could read. After a
   private graph became public, words of its private text found it until the index had caught up.
   A graph that opens to more readers is indexed again and comes to them with that. The index is

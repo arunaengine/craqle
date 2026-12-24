@@ -185,6 +185,16 @@ struct DrainPass<'a> {
     from_front: Option<bool>,
 }
 
+impl DrainPass<'_> {
+    /// Leaves work for the next pass that ends only when a flush covers all work up to `token`.
+    fn cover_until(&mut self, token: u64) {
+        if self.bound.max_token.is_some_and(|bound| token > bound) {
+            self.progress.recovery = self.progress.recovery.max(Some(token));
+        }
+        self.progress.remaining = true;
+    }
+}
+
 struct GraphWork<'a> {
     store: &'a GraphStore,
     graph: &'a GraphId,
@@ -328,6 +338,8 @@ struct ManifestState {
     hash: [u8; 32],
     epoch: u64,
     valid: bool,
+    /// Whether work up to the target is still queued.
+    owed: bool,
     digest_match: bool,
 }
 
@@ -1670,7 +1682,8 @@ impl SearchIndex {
         let mut generations = GenerationView::default();
         let mut hash = [0u8; 32];
         let mut count = 0u64;
-        let mut valid = snapshot.oldest_owed()?.is_none_or(|owed| owed > target);
+        let owed = snapshot.oldest_owed()?.is_some_and(|owed| owed <= target);
+        let mut valid = !owed;
         let mut after = None;
         loop {
             let page = store.scan_search_manifest(
@@ -1689,16 +1702,23 @@ impl SearchIndex {
                 });
             }
             for row in page.entries {
-                let old_debt = row.source_owed.is_some_and(|owed| owed <= target)
-                    || row.delete_owed.is_some_and(|owed| owed <= target)
-                    || row.stage_target.is_some_and(|owed| owed <= target);
+                // The queue holds nothing that is due when this counts, so no graph may owe any.
+                let lost_debt = row.source_owed.is_some_and(|owed| owed <= target)
+                    || row.delete_owed.is_some_and(|owed| owed <= target);
                 let missing_live = row.live
                     && row.active.is_none()
                     && row.source_owed.is_none_or(|owed| owed <= target);
                 let stale_dead = !row.live
                     && row.active.is_some()
                     && row.delete_owed.is_none_or(|owed| owed <= target);
-                if row.wrong_index || old_debt || missing_live || stale_dead {
+                // A graph that came or went just now is no damage while its work is on its way.
+                let unsettled = row.stage_target.is_some_and(|owed| owed <= target)
+                    || missing_live
+                    || stale_dead;
+                if row.wrong_index
+                    || lost_debt
+                    || valid && unsettled && !store.search_work_follows(&row.graph, target)?
+                {
                     valid = false;
                 }
                 if let Some(generation) = row.active {
@@ -1735,6 +1755,7 @@ impl SearchIndex {
             hash,
             epoch: digest.epoch,
             valid,
+            owed,
             digest_match: digest.count == count && digest.hash == hash,
         })
     }
@@ -1778,6 +1799,12 @@ impl SearchIndex {
             || current.is_none_or(|coverage| coverage.rebuild.is_some());
         let (count, hash, epoch, generations) = if full_scan {
             let manifest = self.load_manifest(store, target)?;
+            // Work that joined a running stage keeps an early place, so another pass takes it.
+            if manifest.owed {
+                return Err(SearchError::Store(
+                    crate::store::StoreError::InvalidSearchState("search-coverage-debt-remains"),
+                ));
+            }
             if !manifest.valid {
                 return Err(SearchError::Store(
                     crate::store::StoreError::InvalidSearchState(
@@ -1854,7 +1881,7 @@ impl SearchIndex {
         let mut keep: Vec<_> = generations
             .map(|(graph, generation)| generation_key(graph, *generation))
             .collect();
-        for (graph, generation) in store.staged_search_generations(self.index_id)? {
+        for (graph, generation, _) in store.staged_search_graphs(self.index_id)? {
             keep.push(generation_key(graph.as_str(), generation));
         }
         let unaddressed = BooleanQuery::new(vec![
@@ -2066,7 +2093,7 @@ impl SearchIndex {
         store: &GraphStore,
         input: FailureInput<'_>,
     ) -> Result<Option<DrainFailure>> {
-        let Some(state) = store.fts_failure(input.id)? else {
+        let Some(mut state) = store.fts_failure(input.id)? else {
             return Ok(None);
         };
         if state.target != input.target {
@@ -2079,7 +2106,7 @@ impl SearchIndex {
                 graph: state.id.graph.clone(),
             };
             let stage = store.search_stage(&request)?;
-            store.quarantine_search_failure(&StageFailure {
+            state = store.quarantine_search_failure(&StageFailure {
                 index_id: self.index_id,
                 state: state.clone(),
                 job: stage.clone(),
@@ -2117,7 +2144,7 @@ impl SearchIndex {
         let delay = RETRY_BASE_MS
             .saturating_mul(1u64 << shift)
             .min(RETRY_MAX_MS);
-        let state = RetryState {
+        let mut state = RetryState {
             id: failed.input.id.clone(),
             owed_from: failed.input.owed_from,
             target: failed.input.target,
@@ -2136,7 +2163,7 @@ impl SearchIndex {
                 graph: state.id.graph.clone(),
             };
             let stage = store.search_stage(&request)?;
-            store.quarantine_search_failure(&StageFailure {
+            state = store.quarantine_search_failure(&StageFailure {
                 index_id: self.index_id,
                 state: state.clone(),
                 job: stage.clone(),
@@ -2150,7 +2177,7 @@ impl SearchIndex {
         } else {
             store.set_fts_failure(&state)?;
         }
-        if permanent {
+        if state.retry_at_ms == u64::MAX {
             tracing::warn!(
                 graph = %state.id.graph,
                 kind = ?state.id.kind,
@@ -3198,6 +3225,7 @@ impl SearchIndex {
             return Ok(());
         }
 
+        let mut waits = false;
         let mut covered = Vec::with_capacity(page.entries.len());
         let mut jobs = Vec::new();
         let mut stopped = None;
@@ -3221,6 +3249,7 @@ impl SearchIndex {
                     graph: entry.graph.clone(),
                 };
                 if pass.store.search_stage(&request)?.is_none() {
+                    waits = true;
                     pass.progress.remaining = true;
                     continue;
                 }
@@ -3268,6 +3297,12 @@ impl SearchIndex {
                     }
                 }
             }
+        }
+        // The graphs that hold the room may be due only later, such as the end of deleted ones.
+        if waits && covered.is_empty() && !pass.advanced {
+            let held = pass.store.staged_search_graphs(self.index_id)?;
+            let last = held.iter().map(|(_, _, due)| *due).max();
+            pass.cover_until(last.unwrap_or(0));
         }
         self.commit_stages(StagedJobs {
             store: pass.store,
@@ -3454,8 +3489,10 @@ impl SearchIndex {
                     index_id: self.index_id,
                     graph: entry.graph.clone(),
                 };
-                if pass.store.search_stage(&request)?.is_some() {
-                    pass.progress.remaining = true;
+                if let Some(stage) = pass.store.search_stage(&request)? {
+                    // The stage may have begun after the flush, which then covers it too.
+                    let due = pass.store.search_stage_due(&stage)?;
+                    pass.cover_until(due);
                     continue;
                 }
             }
@@ -3815,8 +3852,8 @@ impl SearchIndex {
                 .unwrap_or_else(PoisonError::into_inner);
             sources.get(&job.generation).cloned()
         };
-        let (source, source_bytes) = match source {
-            Some(source) => (source, 0),
+        let source = match source {
+            Some(source) => source,
             None => {
                 let snapshot = work.store.search_snapshot();
                 let mut sources = self
@@ -3869,11 +3906,11 @@ impl SearchIndex {
                     bytes,
                 });
                 sources.insert(job.generation, source.clone());
-                (source, bytes)
+                source
             }
         };
 
-        let page_limit = work_limit.saturating_sub(source_bytes);
+        // The source is staged memory, so each subject has the whole budget as in the queue.
         let (mut subjects, mut indexed) = (0usize, 0usize);
         while subjects < bound.subjects {
             self.check_cancel(work.control)?;
@@ -3881,7 +3918,7 @@ impl SearchIndex {
                 graph: graph_tid,
                 after: job.cursor,
                 row_limit: 1,
-                byte_limit: page_limit / 2,
+                byte_limit: work_limit / 2,
             })?;
             if let Some(oversized) = page.oversized {
                 return Err(SearchError::ItemTooLarge {
@@ -3909,7 +3946,7 @@ impl SearchIndex {
                 subject: quad.subject,
                 generation: job.generation,
                 control: work.control,
-                byte_limit: page_limit.saturating_sub(page.bytes),
+                byte_limit: work_limit,
             })?;
             {
                 let mut writer = self.writer()?;
@@ -4476,7 +4513,6 @@ fn prepare_subject_op(
     let Some(graph_tid) = graph_tid else {
         return Ok(PreparedDocOp::Delete { doc });
     };
-    let cache_before = caches.orphan_bytes;
     let hidden = caches
         .orphaned(OrphanInput {
             store: req.store,
@@ -4489,9 +4525,8 @@ fn prepare_subject_op(
     if hidden {
         return Ok(PreparedDocOp::Delete { doc });
     }
-    let remaining = text_limit.saturating_sub(caches.orphan_bytes.saturating_sub(cache_before));
-    let source_limit = remaining / 2;
-    let text_limit = remaining.saturating_sub(source_limit);
+    let source_limit = text_limit / 2;
+    let text_limit = text_limit.saturating_sub(source_limit);
 
     let mut all_text = String::new();
     let mut after = None;
