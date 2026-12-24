@@ -592,6 +592,9 @@ fn rebuild_limit_equal() {
         passes_end(&rebuilt, &store, store.current_dirty_token());
     }
     assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
+    // The texts that stay out do not hide the others at the next opening.
+    rebuilt.bind_store(&store).unwrap();
+    assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
 }
 
 /// A graph with one text whose rebuild is queued.
@@ -926,6 +929,29 @@ fn reindex_certifies_texts() {
         (coverage.rebuild, coverage.manifest_hash),
         (None, texts.hash)
     );
+}
+
+/// A change that comes after a flush stays above what the flush certified, although the reindex
+/// acknowledges its graph with an earlier token.
+#[test]
+fn reindex_after_flush() {
+    let dir = tempdir().unwrap();
+    let (mut node, graphs) = lost_texts(dir.path());
+    assert!(node.search_worker.shutdown());
+    let (reached, scanned) = mpsc::channel();
+    let (release, go) = mpsc::channel();
+    node.set_reindex_gate(reached, go);
+    std::thread::scope(|scope| {
+        let ended = scope.spawn(|| node.reindex_search());
+        scanned.recv().unwrap();
+        crate::flush_search_queue(&node.store, &node.search).unwrap();
+        for graph in &graphs[..2] {
+            write_text(&node.store, graph, (0, &"word ".repeat(10_000)));
+        }
+        release.send(()).unwrap();
+        ended.join().unwrap().unwrap_err();
+    });
+    assert_eq!(node.search.bind_store(&node.store).unwrap(), None);
 }
 
 /// Graphs that could not be indexed anew hold memory only until the next pass over the queue.

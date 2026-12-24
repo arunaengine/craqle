@@ -10625,10 +10625,12 @@ impl GraphStore {
             // What is left of a deleted graph names the index that it was deleted from, and so does
             // everything of it while its deletion is queued. This index counts none of that.
             let gone = !live && (delete_owed.is_some() || active.is_none() && stage.is_none());
+            // Neither does it count what a graph has from there that is still queued to be indexed.
+            let earlier = gone || live && source_owed.is_some();
             let wrong_index = generation.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || !gone && stored.index_id != scan.index_id
+                stored.format != SEARCH_META_FORMAT || !earlier && stored.index_id != scan.index_id
             }) || stage.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || !gone && stored.index_id != scan.index_id
+                stored.format != SEARCH_META_FORMAT || !earlier && stored.index_id != scan.index_id
             });
             entries.push(ManifestRow {
                 graph: graph_id,
@@ -12195,7 +12197,7 @@ impl GraphStore {
             batch.remove(&self.search_meta, search_failure_key(old_cursor));
         } else {
             let narrowed = DirtyTokens {
-                oldest: entry.covered + 1,
+                oldest: stored.oldest.max(entry.covered + 1),
                 latest: stored.latest,
             };
             batch.insert(
