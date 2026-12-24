@@ -2,6 +2,7 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+mod directory;
 pub(crate) mod queue;
 
 use std::borrow::Cow;
@@ -33,12 +34,14 @@ use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream,
 };
 use tantivy::{
-    Directory, DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, Score, Searcher,
+    Directory, DocAddress, DocId, DocSet, Index, IndexReader, IndexSettings, IndexWriter, Score,
+    Searcher,
 };
 use tantivy::{TantivyDocument, TantivyError, Term};
 
 use crate::core::{EncodedTerm, GraphId};
 use crate::memory::MemoryBudget;
+use crate::search::directory::IndexDirectory;
 #[cfg(test)]
 use crate::search::queue::GraphGeneration;
 use crate::search::queue::{
@@ -1134,7 +1137,11 @@ fn create_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Index> {
     std::fs::create_dir_all(dir).map_err(|e| {
         tantivy::TantivyError::SystemError(format!("failed to create index directory: {e}"))
     })?;
-    Index::create_in_dir(dir, schema.clone())
+    let directory = IndexDirectory::open(dir)?;
+    if Index::exists(&directory)? {
+        return Err(TantivyError::IndexAlreadyExists);
+    }
+    Index::create(directory, schema.clone(), IndexSettings::default())
 }
 
 fn recreate_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Index> {
@@ -1172,7 +1179,7 @@ fn open_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Option<OpenInd
     let index = if created {
         create_index_dir(dir, schema)?
     } else {
-        Index::open_in_dir(dir)?
+        Index::open(IndexDirectory::open(dir)?)?
     };
     if schema_fields(&index.schema()).is_err() {
         return Ok(None);
