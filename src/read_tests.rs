@@ -505,6 +505,86 @@ fn unbound_records_hidden() {
     assert!(matches!(single, Err(CraqleError::SyncInputRejected(_))));
 }
 
+/// Rules that every keyword of `data` breaks, as its value is no number.
+#[cfg(feature = "shacl-core")]
+fn number_rules(shapes: &GraphId, data: &GraphId) -> Vec<MaterializedQuadChange> {
+    let sh = |name: &str| format!("http://www.w3.org/ns/shacl#{name}");
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_owned();
+    let term = |text: &str| EncodedTerm(format!("<{text}>"));
+    let (shape, property) = ("urn:test:shape", "urn:test:property");
+    [
+        (shape, rdf_type.clone(), sh("NodeShape")),
+        (shape, sh("targetNode"), data.as_str().to_owned()),
+        (shape, sh("property"), property.to_owned()),
+        (property, rdf_type, sh("PropertyShape")),
+        (
+            property,
+            sh("path"),
+            "http://schema.org/keywords".to_owned(),
+        ),
+        (
+            property,
+            sh("datatype"),
+            "http://www.w3.org/2001/XMLSchema#integer".to_owned(),
+        ),
+    ]
+    .map(
+        |(subject, predicate, object)| MaterializedQuadChange::Insert {
+            graph: shapes.clone(),
+            subject: term(subject),
+            predicate: term(&predicate),
+            object: term(&object),
+        },
+    )
+    .into()
+}
+
+/// The state of a binding shows values of its graph only to those who may read them.
+#[test]
+#[cfg(feature = "shacl-core")]
+fn states_match_policy() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    // Nobody comes between in the second case, and the state shows the value.
+    for (at, word) in [(1, "secretword"), (9, "openword")] {
+        let data = with_crate(&node, &format!("data-{at}"));
+        let shapes = GraphId::new(&format!("urn:test:rights:shapes-{at}"));
+        node.apply_unchecked(&shapes, number_rules(&shapes, &data))
+            .unwrap();
+        node.set_graph_policy(ALL, &shapes, paths("/writer"))
+            .unwrap();
+        let binding = crate::ShaclBinding {
+            data_graph: data.clone(),
+            shapes_graph: shapes.clone(),
+            policy: crate::ShaclWritePolicy::Advisory,
+            validation_options: crate::ShaclBindingOptions::default(),
+        };
+        node.bind_shacl(ALL, &binding).unwrap();
+        node.apply_changes(ALL, &data, vec![keyword(&data, "openword")])
+            .unwrap();
+        let auth = Interrupted {
+            node: &node,
+            graph: &data,
+            at,
+            checks: AtomicUsize::new(0),
+            change: |node, graph| {
+                node.apply_changes(ALL, graph, vec![keyword(graph, "secretword")])
+                    .unwrap();
+                node.set_graph_policy(ALL, graph, paths("/owner")).unwrap();
+            },
+        };
+        let states = node.shacl_binding_statuses(&auth, &data);
+        let shown = states.map(|states| format!("{states:?}"));
+        match word {
+            "openword" => assert!(shown.unwrap().contains(word)),
+            _ => {
+                let kind = shown.map_err(|error| error.kind());
+                assert_eq!(kind, Err(CraqleErrorKind::Unauthorized));
+            }
+        }
+    }
+}
+
 /// Rules are bound only by those who may read them at the commit.
 #[test]
 #[cfg(feature = "shacl-core")]

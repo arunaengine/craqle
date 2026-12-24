@@ -2089,6 +2089,7 @@ impl CraqleNode {
         auth: &dyn Authorizer,
         data_graph: &GraphId,
     ) -> Result<Vec<ShaclBindingStatus>> {
+        let checked = self.store.stored_policy(data_graph)?;
         self.ensure_graph_action(data_graph, auth, Action::Read)?;
         let mut statuses = {
             let _binding_guard = self.store.binding_guard();
@@ -2133,6 +2134,9 @@ impl CraqleNode {
         }
         self.store
             .record_status_read(statuses.len() as u64, version_checks);
+        if self.store.stored_policy(data_graph)? != checked {
+            return self.shacl_binding_statuses(auth, data_graph);
+        }
         Ok(statuses)
     }
 
