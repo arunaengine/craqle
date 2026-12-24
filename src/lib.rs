@@ -3806,7 +3806,8 @@ impl CraqleNode {
         sparql_update: &str,
         options: &UpdateOptions,
     ) -> Result<Option<Batch>> {
-        let changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
+        let before = self.store.read_snapshot();
+        let mut changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
         if changes.is_empty() {
             return Ok(None);
         }
@@ -3827,6 +3828,14 @@ impl CraqleNode {
             self.ensure_graph_action(graph, auth, Action::Write)?;
         }
         let graph = single?;
+        let id = store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+        if before.graph_version(&self.store, id)? != self.store.graph_version_digest(&graph)? {
+            // The graph changed during the wait, and with it what the update finds there.
+            changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
+            if changes.is_empty() {
+                return Ok(None);
+            }
+        }
         let batch = self.replication.local_apply_changes(&graph, changes)?;
         Ok(Some(self.finish_batch(&graph, batch)?))
     }

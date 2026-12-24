@@ -57,6 +57,8 @@ All notable changes to Craqle are documented here.
   after the forward mapping is gone.
 - Exports, `describe_subject`, search results with properties, plans, validations and previews no
   longer show content that was stored with a stricter policy after the right was checked.
+- A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
+  replaced the same value left both new ones.
 
 ## 0.3.1 - Unreleased
 

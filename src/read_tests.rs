@@ -239,3 +239,43 @@ fn reads_match_policy() {
     }
     assert!(shown.is_empty(), "shown: {shown:?}");
 }
+
+/// An update replaces the value that is there when it gets the graph. It is evaluated a second
+/// time only if the graph changed during its wait.
+#[test]
+fn update_sees_wait() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    let reads = [false, true].map(|changes| {
+        let graph = with_crate(&node, &format!("replaced-{changes}"));
+        let named = graph.clone();
+        *node.before_graph_lock.lock().unwrap() = Some(Box::new(move |node: &CraqleNode| {
+            let other = GraphId::new("urn:test:rights:other");
+            let graph = if changes { named } else { other };
+            let change = vec![keyword(&graph, "two")];
+            node.replication
+                .local_apply_changes(&graph, change)
+                .unwrap();
+        }));
+        let word = format!("<{graph}> <http://schema.org/keywords>");
+        let update = format!(
+            "DELETE {{ GRAPH <{graph}> {{ {word} ?old }} }} \
+             INSERT {{ GRAPH <{graph}> {{ {word} \"three\" }} }} \
+             WHERE {{ OPTIONAL {{ GRAPH <{graph}> {{ {word} ?old }} }} }}"
+        );
+        let checks = AtomicUsize::new(0);
+        // Each evaluation asks equally often for the right to read the graph.
+        let auth = |asked: &GraphId, _: &GraphPolicy, action: Action| -> Decision {
+            let counts = *asked == graph && action == Action::Read;
+            checks.fetch_add(usize::from(counts), Ordering::SeqCst);
+            Ok(())
+        };
+        node.apply_sparql_update(&auth, &update).unwrap();
+        let quads = node.graph_snapshot(&graph).unwrap().quads;
+        let has = |word: &str| quads.iter().any(|quad| quad.object.0.contains(word));
+        assert_eq!(["two", "three"].map(has), [false, true]);
+        checks.into_inner()
+    });
+    assert!(reads[0] > 0);
+    assert_eq!(reads[1], 2 * reads[0], "evaluations");
+}
