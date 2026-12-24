@@ -1837,6 +1837,29 @@ fn earlier_flush_ends() {
     assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
 }
 
+/// A graph that fails and is queued again meanwhile makes no flush wait for the later change.
+#[test]
+fn failed_rebuild_bound() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = first_rebuild(dir.path());
+    Arc::get_mut(&mut index).unwrap().prepared_bytes = 16 * 1_024;
+    let graph = GraphId::new(RAW_GRAPH);
+    write_text(&store, &graph, (1, &"word ".repeat(1_000)));
+    index.drain_queues(&store, whole_queue(&store)).unwrap();
+
+    let request = whole_queue(&store);
+    let target = request.bound.max_token.unwrap();
+    let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let mut batch = store.new_batch();
+    store.enqueue_fts_reindex(&mut batch, term).unwrap();
+    store.commit(batch).unwrap();
+    store.catch_up_index().unwrap();
+
+    let progress = index.drain_queues(&store, request).unwrap();
+    assert!(!progress.failures.is_empty());
+    assert!(progress.recovery.is_none_or(|next| next <= target));
+}
+
 /// Deletes a graph for good and leaves the queue row of the deletion to whoever comes next.
 fn delete_unsettled(store: &GraphStore, graph: &GraphId) {
     let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));

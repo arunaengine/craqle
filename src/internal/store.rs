@@ -10680,7 +10680,7 @@ impl GraphStore {
         let key = graph_reindex_key(graph_id);
         if let Some(value) = self.graphs.get(key)? {
             let tokens = decode_dirty_tokens(value.as_ref(), "graph reindex tokens")?;
-            return Ok((tokens.latest, false));
+            return Ok((tokens.oldest, false));
         }
         let mut batch = self.buffered_batch();
         let token = self.stage_fts_entry(&mut batch, FtsQueueKey::Reindex(graph_id))?;
