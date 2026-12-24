@@ -11,7 +11,8 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 use super::tests::{
-    RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_raw,
+    RAW_GRAPH, RawDoc, crate_request, drain_all, queued_reindex, raw_search, write_needle,
+    write_raw,
 };
 use super::*;
 use crate::core::{GraphId, GraphPolicy};
@@ -739,6 +740,90 @@ fn finish_failure_resumes() {
     index.complete_coverage(&store, target).unwrap();
     assert!(!rebuild_bound(&store));
     assert!(raw_search(&index).unwrap().is_empty());
+}
+
+/// A store with one text whose new index is bound to its first rebuild.
+fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
+    let store = Arc::new(GraphStore::open(root.join("store")).unwrap());
+    let index = Arc::new(SearchIndex::open(root.join("search")).unwrap());
+    assert!(index.bind_store(&store).unwrap().is_some());
+    let graph = GraphId::new(RAW_GRAPH);
+    store.create_graph(&graph).unwrap();
+    write_needle(&store, &graph, 0);
+    (store, index)
+}
+
+/// Work that joins a graph while the first rebuild stages it is drained by the same flush.
+#[test]
+fn joined_work_drained() {
+    for reopened in [false, true] {
+        let dir = tempdir().unwrap();
+        let (mut store, mut index) = first_rebuild(dir.path());
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: GraphId::new(RAW_GRAPH),
+        };
+        while store.search_stage(&request).unwrap().is_none() {
+            let bound = QueueBound {
+                chunk: 500,
+                max_token: Some(store.current_dirty_token()),
+            };
+            let control = DrainControl::default();
+            let request = DrainRequest { bound, control };
+            index.drain_queues(&store, request).unwrap();
+        }
+        let graph = GraphId::new(RAW_GRAPH);
+        write_needle(&store, &graph, 1);
+        let mut batch = store.new_batch();
+        let term = EncodedTerm::from_named_node(&graph.0);
+        let term = store.lookup_term(&term).unwrap().unwrap();
+        store.enqueue_fts_reindex(&mut batch, term).unwrap();
+        store.commit(batch).unwrap();
+        if reopened {
+            store.persist().unwrap();
+            drop((store, index));
+            store = Arc::new(GraphStore::open(dir.path().join("store")).unwrap());
+            index = Arc::new(SearchIndex::open(dir.path().join("search")).unwrap());
+            index.bind_store(&store).unwrap();
+        }
+        let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+        worker.flush().unwrap();
+        assert!(!rebuild_bound(&store));
+        for needle in ["rebuildneedle0", "rebuildneedle1"] {
+            assert_eq!(1, index.search(needle, 8).unwrap().len(), "{needle}");
+        }
+    }
+}
+
+/// Graphs that come or go while the first rebuild ends fail no flush and are settled later.
+#[test]
+fn late_changes_settled() {
+    let late = GraphId::new("urn:test:late");
+    let first = GraphId::new(RAW_GRAPH);
+    let mut failed = Vec::new();
+    for (name, expected) in [("empty", 1), ("created", 2), ("deleted", 0)] {
+        let dir = tempdir().unwrap();
+        let (store, index) = first_rebuild(dir.path());
+        let target = drain_all(&index, &store);
+        match name {
+            "deleted" => store.delete_graph(&first).unwrap(),
+            _ => store.create_graph(&late).unwrap(),
+        }
+        if name == "created" {
+            write_needle(&store, &late, 1);
+        }
+        let ended = index.complete_coverage(&store, target);
+        failed.extend(ended.err().map(|error| (name, error)));
+        // Opening the store again now builds nothing anew.
+        assert_eq!(index.bind_store(&store).unwrap(), None, "{name}");
+        let target = drain_all(&index, &store);
+        let ended = index.complete_coverage(&store, target);
+        failed.extend(ended.err().map(|error| (name, error)));
+        let hits = ["rebuildneedle0", "rebuildneedle1"].map(|needle| index.search(needle, 8));
+        let hits: usize = hits.into_iter().map(|hits| hits.unwrap().len()).sum();
+        assert_eq!(expected, hits, "{name}");
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// Indexes one crate, then adds a matching document with no scope, key, or identity.

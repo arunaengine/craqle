@@ -271,6 +271,8 @@ struct ManifestState {
     hash: [u8; 32],
     epoch: u64,
     valid: bool,
+    /// Whether work up to the target is still queued.
+    owed: bool,
     digest_match: bool,
 }
 
@@ -1273,7 +1275,8 @@ impl SearchIndex {
         let mut generations = GenerationView::default();
         let mut hash = [0u8; 32];
         let mut count = 0u64;
-        let mut valid = snapshot.oldest_owed()?.is_none_or(|owed| owed > target);
+        let owed = snapshot.oldest_owed()?.is_some_and(|owed| owed <= target);
+        let mut valid = !owed;
         let mut after = None;
         let mut retained = 0usize;
         loop {
@@ -1303,7 +1306,9 @@ impl SearchIndex {
                 let stale_dead = !row.live
                     && row.active.is_some()
                     && row.delete_owed.is_none_or(|owed| owed <= target);
-                if row.wrong_index || old_debt || missing_live || stale_dead {
+                // A graph that came or went just now is no damage while its work is queued.
+                let unsettled = old_debt || missing_live || stale_dead;
+                if row.wrong_index || valid && unsettled && !store.search_work_queued(&row.graph)? {
                     valid = false;
                 }
                 if let Some(generation) = row.active {
@@ -1340,6 +1345,7 @@ impl SearchIndex {
             hash,
             epoch: digest.epoch,
             valid,
+            owed,
             digest_match: digest.count == count && digest.hash == hash,
         })
     }
@@ -1382,6 +1388,12 @@ impl SearchIndex {
             || current.is_none_or(|coverage| coverage.rebuild.is_some());
         let (count, hash, epoch, generations) = if full_scan {
             let manifest = self.load_manifest(store, target)?;
+            // Work that joined a running stage keeps an early place, so another pass takes it.
+            if manifest.owed {
+                return Err(SearchError::Store(
+                    crate::store::StoreError::InvalidSearchState("search-coverage-debt-remains"),
+                ));
+            }
             if !manifest.valid {
                 return Err(SearchError::Store(
                     crate::store::StoreError::InvalidSearchState(
@@ -4790,7 +4802,7 @@ mod tests {
         assert_eq!(graph.as_str(), hits[0].graph_id);
     }
 
-    fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
+    pub(super) fn write_needle(store: &GraphStore, graph: &GraphId, index: u64) {
         let actor = crate::ActorId::from_bytes([43; 32]);
         let mut clock = crate::VectorClock::new();
         clock.advance(actor, index + 1);
