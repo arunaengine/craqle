@@ -279,3 +279,78 @@ fn update_sees_wait() {
     assert!(reads[0] > 0);
     assert_eq!(reads[1], 2 * reads[0], "evaluations");
 }
+
+/// Neither an error nor a list names a graph to those who may not read it.
+#[test]
+fn errors_hide_graphs() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, true);
+    let [mine, hidden, deleted] = ["mine", "hidden", "deleted"].map(|name| with_crate(&node, name));
+    for graph in [&mine, &hidden] {
+        let record = RejectedReplicationRecord {
+            topic: node.irokle_topic_id(graph).unwrap().unwrap(),
+            record_id: node.graph_heads(ALL, graph).unwrap()[0],
+            actor: irokle::ActorId::from_bytes([7; 32]),
+            sequence: 1,
+            graph: Some(graph.clone()),
+            payload_digest: [0; 32],
+            error_kind: CraqleErrorKind::Storage,
+            reason: "a failure".to_owned(),
+            seen_count: 0,
+            acknowledged: false,
+        };
+        node.store
+            .record_replication_rejection(record, None)
+            .unwrap();
+    }
+    for graph in [&hidden, &deleted] {
+        node.set_graph_policy(ALL, graph, paths("/owner")).unwrap();
+    }
+    let auth = by_path("/writer");
+    let listed = node.list_rejected_replication_records(&auth).unwrap();
+    let graphs: Vec<_> = listed.into_iter().map(|record| record.graph).collect();
+    assert_eq!(graphs, [Some(mine)]);
+
+    node.delete_graph(ALL, &deleted).unwrap();
+    let error = node.create_crate(&auth, request(&deleted)).unwrap_err();
+    assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+    let error = node.create_crate(ALL, request(&deleted)).unwrap_err();
+    assert_ne!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+}
+
+/// Rules are bound only by those who may read them at the commit.
+#[test]
+#[cfg(feature = "shacl-core")]
+fn unread_rules_refused() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    let data = with_crate(&node, "data");
+    let shapes = GraphId::new("urn:test:rights:shapes");
+    let term = |text: &str| EncodedTerm(format!("<{text}>"));
+    let rule = MaterializedQuadChange::Insert {
+        graph: shapes.clone(),
+        subject: term("urn:test:shape"),
+        predicate: term("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+        object: term("http://www.w3.org/ns/shacl#NodeShape"),
+    };
+    node.apply_unchecked(&shapes, vec![rule]).unwrap();
+    node.set_graph_policy(ALL, &shapes, paths("/writer"))
+        .unwrap();
+    let auth = Interrupted {
+        node: &node,
+        graph: &shapes,
+        // The decision on the compiled rules, before they are validated and bound.
+        at: 2,
+        checks: AtomicUsize::new(0),
+        change: |node, graph| node.set_graph_policy(ALL, graph, paths("/owner")).unwrap(),
+    };
+    let binding = crate::ShaclBinding {
+        data_graph: data.clone(),
+        shapes_graph: shapes.clone(),
+        policy: crate::ShaclWritePolicy::Advisory,
+        validation_options: crate::ShaclBindingOptions::default(),
+    };
+    let error = node.bind_shacl(&auth, &binding).unwrap_err();
+    assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+    assert!(node.shacl_bindings(ALL, &data).unwrap().is_empty());
+}

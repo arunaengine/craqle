@@ -59,6 +59,9 @@ All notable changes to Craqle are documented here.
   longer show content that was stored with a stricter policy after the right was checked.
 - A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
   replaced the same value left both new ones.
+- `list_rejected_replication_records` leaves out graphs that the caller may not read instead of
+  failing with their name. Creating a deleted graph is checked by the last policy of that graph,
+  and `bind_shacl` checks the right to read the rules again right before it binds them.
 
 ## 0.3.1 - Unreleased
 
