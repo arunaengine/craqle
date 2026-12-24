@@ -3829,8 +3829,8 @@ impl SearchIndex {
                 .unwrap_or_else(PoisonError::into_inner);
             sources.get(&job.generation).cloned()
         };
-        let (source, source_bytes) = match source {
-            Some(source) => (source, 0),
+        let source = match source {
+            Some(source) => source,
             None => {
                 let snapshot = work.store.search_snapshot();
                 let mut sources = self
@@ -3883,11 +3883,11 @@ impl SearchIndex {
                     bytes,
                 });
                 sources.insert(job.generation, source.clone());
-                (source, bytes)
+                source
             }
         };
 
-        let page_limit = work_limit.saturating_sub(source_bytes);
+        // The source is staged memory, so each subject has the whole budget as in the queue.
         let (mut subjects, mut indexed) = (0usize, 0usize);
         while subjects < bound.subjects {
             self.check_cancel(work.control)?;
@@ -3895,7 +3895,7 @@ impl SearchIndex {
                 graph: graph_tid,
                 after: job.cursor,
                 row_limit: 1,
-                byte_limit: page_limit / 2,
+                byte_limit: work_limit / 2,
             })?;
             if let Some(oversized) = page.oversized {
                 return Err(SearchError::ItemTooLarge {
@@ -3923,7 +3923,7 @@ impl SearchIndex {
                 subject: quad.subject,
                 generation: job.generation,
                 control: work.control,
-                byte_limit: page_limit.saturating_sub(page.bytes),
+                byte_limit: work_limit,
             })?;
             {
                 let mut writer = self.writer()?;
@@ -4490,7 +4490,6 @@ fn prepare_subject_op(
     let Some(graph_tid) = graph_tid else {
         return Ok(PreparedDocOp::Delete { doc });
     };
-    let cache_before = caches.orphan_bytes;
     let hidden = caches
         .orphaned(OrphanInput {
             store: req.store,
@@ -4503,9 +4502,8 @@ fn prepare_subject_op(
     if hidden {
         return Ok(PreparedDocOp::Delete { doc });
     }
-    let remaining = text_limit.saturating_sub(caches.orphan_bytes.saturating_sub(cache_before));
-    let source_limit = remaining / 2;
-    let text_limit = remaining.saturating_sub(source_limit);
+    let source_limit = text_limit / 2;
+    let text_limit = text_limit.saturating_sub(source_limit);
 
     let mut all_text = String::new();
     let mut after = None;
