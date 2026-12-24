@@ -8290,6 +8290,10 @@ impl GraphStore {
             store.graphs.prefix([SHACL_BINDING_PREFIX]).has_row()?,
             Ordering::Release,
         );
+        store.migrate_search_meta()?;
+        store.restore_receipts(&prefix)?;
+        // Changes that still wait for the index get search numbers behind those given out before.
+        store.restore_dirty_counter()?;
         let had_older = store.retire_old_index(&prefix)?;
         store.recover_query_build(None)?;
         store.initialize_indexes()?;
@@ -8297,9 +8301,6 @@ impl GraphStore {
             tracing::info!("building the query index of an earlier release again");
             store.rebuild_query_indexes()?;
         }
-        store.migrate_search_meta()?;
-        store.restore_receipts(&prefix)?;
-        store.restore_dirty_counter()?;
         store.rebuild_search_order()?;
         store.repair_literal_aliases()?;
         store.repair_diagnostics()?;

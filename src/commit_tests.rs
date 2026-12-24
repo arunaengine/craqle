@@ -600,3 +600,41 @@ pub(crate) mod rules {
         }
     }
 }
+
+// Changes that wait for the index when a store closes get their search numbers at the next opening.
+// Those go on behind the ones given out before, or a wait for the search ends too early.
+#[cfg(feature = "search")]
+#[test]
+fn numbers_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = GraphId::new("urn:test:restart");
+    let write = |node: &CraqleNode, word| {
+        let quad = insert(
+            &graph,
+            [graph.as_str(), "http://schema.org/description", word],
+        );
+        let changed = node.apply_changes(&AllowAllAuthorizer, &graph, vec![quad]);
+        changed.unwrap();
+    };
+    let node = CraqleNode::open(dir.path()).unwrap();
+    for word in ["\"first\"", "\"second\"", "\"third\""] {
+        write(&node, word);
+        node.flush_search_updates().unwrap();
+    }
+    let before = node.store.current_dirty_token();
+    stop_search(&node);
+    node.store.pause_index_worker(true);
+    write(&node, "\"fourth\"");
+    assert_eq!(node.store.waiting_rows(), 1);
+    drop(node);
+
+    let node = CraqleNode::open(dir.path()).unwrap();
+    assert!(node.store.current_dirty_token() > before);
+    node.flush_search_updates().unwrap();
+    let request = crate::SearchRequest {
+        query: "fourth",
+        limit: 10,
+    };
+    let hits = node.search(&AllowAllAuthorizer, request).unwrap();
+    assert_eq!(hits.len(), 1);
+}
