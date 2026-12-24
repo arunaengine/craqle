@@ -47,9 +47,10 @@ All notable changes to Craqle are documented here.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so could be the
   ones behind it. Now it stays queued, the next pass begins with it, and only a document that is too
-  large for the budget of one pass is left out, with a warning in the log. A graph that is left out
-  for such a document is tried again with each later change. What was noted this way is tried again
-  once after the update, and when the store opens with a larger memory budget than before.
+  large for the budget of one pass or has more than 2,048 searchable values is left out, with a
+  warning in the log. A graph that is left out for such a document is tried again with each later
+  change. What was noted this way is tried again once after the update, and when the store opens
+  with a larger memory budget than before.
 - Documents come back into the text search once the unreachable entities of their graph fit the
   memory budget again. Before, each of them stayed out until it changed itself.
 - A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
@@ -60,8 +61,9 @@ All notable changes to Craqle are documented here.
   deleted before or are deleted meanwhile. Flushes could fail with `CorruptDerivedData` there.
 - A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
   graphs hold all the memory that the budget allows for them, also if they are deleted meanwhile.
-- A graph that is deleted while its changes are read for the text search or while it is indexed as
-  a whole no longer fails the flushes that wait at that moment.
+- The deletion of a graph while its changes are read for the text search or while it is indexed as
+  a whole no longer fails the flushes that wait at that moment. They can still end with the error of
+  a too large document if indexing that graph had already failed once for it.
 - Opening a store no longer builds the whole text index again because one graph is empty or still
   waits to be indexed. Until that was done, the text search found nothing.
 - `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
