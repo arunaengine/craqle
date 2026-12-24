@@ -59,6 +59,8 @@ const PROF_DESCRIPTOR_IRI: &str = "http://www.w3.org/ns/dx/prof#ResourceDescript
 const METADATA_ID: &str = "ro-crate-metadata.json";
 const EXPORT_CURSOR_VERSION: u8 = 1;
 const EXPORT_CURSOR_PREFIX: &str = "craqle-rocrate-page:";
+static RDF_TYPE: LazyLock<EncodedTerm> =
+    LazyLock::new(|| EncodedTerm::from_named_node(&vocab::rdf_type()));
 type TripleKey = (EncodedTerm, EncodedTerm, EncodedTerm);
 /// A predicate and an object of one subject.
 type SubjectPair = (EncodedTerm, EncodedTerm);
@@ -1710,12 +1712,6 @@ impl RoCrateManager {
     ) -> Result<String, RoCrateError> {
         let raw_context = self.engine.store().graph_context(&cx.graph)?;
         let export = self.export_ctx(cx, raw_context.as_deref())?;
-        let raw_license = match self.engine.store().graph_license(&cx.graph)? {
-            Some((raw, digest)) if digest == self.graph_digest(cx)? => {
-                Some(serde_json::from_str(&raw)?)
-            }
-            _ => None,
-        };
         let ctx = ContextTermMap::from_raw(raw_context.as_deref());
         let rocrate = self.build_export_view(
             &export,
@@ -1740,12 +1736,17 @@ impl RoCrateManager {
             metadata.remove("conformsTo");
         }
         let license = EncodedTerm::from_named_node(&vocab::schema_license());
-        let license_values = self
+        let mut license_values = self
             .export_triples(&export, cx.root_id())?
             .iter()
             .filter(|(predicate, _)| *predicate == license)
             .map(|(_, object)| serde_json::to_value(value_from_term(object)))
             .collect::<Result<Vec<_>, _>>()?;
+        let license = match license_values.len() {
+            0 | 1 => license_values.pop(),
+            _ => Some(serde_json::Value::Array(license_values)),
+        };
+        let license = self.imported_license(cx, license)?;
         if let Some(root) = document
             .get_mut("@graph")
             .and_then(serde_json::Value::as_array_mut)
@@ -1756,23 +1757,9 @@ impl RoCrateManager {
             })
             .and_then(serde_json::Value::as_object_mut)
         {
-            if let Some(raw_license) = raw_license {
-                root.insert("license".to_string(), raw_license);
-            } else {
-                match license_values.len() {
-                    0 => {
-                        root.remove("license");
-                    }
-                    1 => {
-                        root.insert("license".to_string(), license_values[0].clone());
-                    }
-                    _ => {
-                        root.insert(
-                            "license".to_string(),
-                            serde_json::Value::Array(license_values),
-                        );
-                    }
-                }
+            match license {
+                Some(license) => drop(root.insert("license".to_string(), license)),
+                None => drop(root.remove("license")),
             }
         }
         match raw_context {
@@ -1780,6 +1767,24 @@ impl RoCrateManager {
             None => Ok(serde_json::to_string(&document)?),
             Some(raw) => splice_context_json(document, &raw, render.pretty),
         }
+    }
+
+    /// The license as the document had it that a graph was imported from, or `rendered` if the
+    /// graph has none or changed since.
+    fn imported_license(
+        &self,
+        cx: &CrateCtx,
+        rendered: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, RoCrateError> {
+        let Some((raw, digest)) = self.engine.store().graph_license(&cx.graph)? else {
+            return Ok(rendered);
+        };
+        let imported = Some(serde_json::from_str(&raw)?);
+        // Most licenses look the same either way, which spares reading the whole graph.
+        if imported == rendered || digest != self.graph_digest(cx)? {
+            return Ok(rendered);
+        }
+        Ok(imported)
     }
 
     fn plan_rocrate_replacement(
@@ -3867,7 +3872,7 @@ fn type_from_terms(terms: Vec<String>, default: &str) -> DataType {
 
 fn describes_context_entity(triples: &[(EncodedTerm, EncodedTerm)]) -> bool {
     !triples.iter().any(|(predicate, object)| {
-        predicate == &EncodedTerm::from_named_node(&vocab::rdf_type())
+        *predicate == *RDF_TYPE
             && object_node_value(object)
                 .is_some_and(|term| matches!(term.as_str(), "Dataset" | "MediaObject" | "File"))
     })
@@ -3875,8 +3880,7 @@ fn describes_context_entity(triples: &[(EncodedTerm, EncodedTerm)]) -> bool {
 
 fn triples_have_type(triples: &[(EncodedTerm, EncodedTerm)], expected: &str) -> bool {
     triples.iter().any(|(predicate, object)| {
-        predicate == &EncodedTerm::from_named_node(&vocab::rdf_type())
-            && object_node_value(object).as_deref() == Some(expected)
+        *predicate == *RDF_TYPE && object_node_value(object).as_deref() == Some(expected)
     })
 }
 
