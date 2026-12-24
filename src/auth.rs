@@ -57,8 +57,8 @@ pub enum AuthorizationError {
 
 /// Authorization hook implemented directly, by a closure, or through [`GrantAuthorizer`].
 /// Application authorization policy remains independent of the built-in adapter.
-/// It is asked while locks of the node are held, so it must not call the node again.
 pub trait Authorizer: Send + Sync {
+    /// Asked while locks of the node are held, so it must not call the node again.
     fn authorize(
         &self,
         graph: &GraphId,
