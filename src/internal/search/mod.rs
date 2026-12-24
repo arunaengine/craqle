@@ -2924,7 +2924,7 @@ impl SearchIndex {
     pub(crate) fn drain_queues(
         &self,
         store: &GraphStore,
-        request: DrainRequest,
+        mut request: DrainRequest,
     ) -> Result<DrainProgress> {
         let _work = self
             .work_lock
@@ -2935,6 +2935,10 @@ impl SearchIndex {
             hook();
         }
         let coverage = store.search_coverage()?;
+        if coverage.is_some_and(|coverage| coverage.rebuild.is_some()) {
+            // A rebuild ends sooner when no pass takes in what came after its beginning.
+            request.control.overlap = None;
+        }
         if !self.pin_view().bound
             || coverage.is_none_or(|coverage| coverage.index_id != self.index_id)
         {

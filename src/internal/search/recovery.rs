@@ -2565,6 +2565,28 @@ fn wait_until(done: impl Fn() -> bool, what: &str) {
     }
 }
 
+/// While a rebuild is pending, no pass goes on to work that came after its beginning.
+#[test]
+fn rebuild_pass_bounded() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    drain_all(&index, &store);
+    assert!(rebuild_bound(&store));
+    write_needles(&store, 0..20);
+    let later = store.clone();
+    let mut first = true;
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            write_needles(&later, 20..50);
+        }
+    }));
+    let mut request = whole_queue(&store);
+    let target = request.bound.max_token;
+    request.control.overlap = Some(Duration::ZERO);
+    let progress = index.drain_queues(&store, request).unwrap();
+    assert_eq!((progress.covered, progress.recovery), (20, target));
+}
+
 /// A graph that is queued as a whole for earlier work takes the place of that work, also when it
 /// waits already at a later one, and then keeps it.
 #[test]
