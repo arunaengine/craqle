@@ -48,9 +48,9 @@ rocraters = { package = "ro-crate-rs", git = "https://github.com/arunaengine/ro-
     "rdf",
 ] }
 regex = { version = "1.13.2", optional = true }
-shacl = { version = "=0.3.49", default-features = false, optional = true }
-rudof_rdf = { version = "=0.3.49", default-features = false, optional = true }
-rudof_iri = { version = "=0.3.49", default-features = false, optional = true }
+shacl = { version = "=0.3.50", default-features = false, optional = true }
+rudof_rdf = { version = "=0.3.50", default-features = false, optional = true }
+rudof_iri = { version = "=0.3.50", default-features = false, optional = true }
 serde_json = "1.0.157"
 spargebra = { version = "0.4.9", features = ["sparql-12"] }
 spareval = { version = "0.2.10", features = ["sep-0006", "sparql-12"] }
