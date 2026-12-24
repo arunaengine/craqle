@@ -1537,6 +1537,20 @@ fn late_changes_settled() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A graph without content that is there before the first rebuild begins fails no flush.
+#[test]
+fn empty_graph_rebuilt() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    let empty = GraphId::new("urn:test:empty");
+    store.create_graph(&empty).unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert!(!rebuild_bound(&store));
+    write_needle(&store, &empty, 1);
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(1, index.search("rebuildneedle1", 8).unwrap().len());
+}
+
 /// Indexes one crate, then adds a matching document with no scope, key, or identity.
 fn unaddressed_node(dir: &Path) -> (crate::CraqleNode, Vec<(String, String)>) {
     let graph = GraphId::new("urn:test:unaddressed");
