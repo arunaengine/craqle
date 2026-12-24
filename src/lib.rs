@@ -1761,7 +1761,10 @@ impl CraqleNode {
         options: &ShaclCompileOptions,
     ) -> Result<CompiledShaclSchema> {
         self.authorize_shape_graphs(auth, shapes_graph)?;
-        let schema = self.shacl.compile(shapes_graph, options)?;
+        let schema = self.shacl.compile(shapes_graph, options);
+        // Before the errors too, since they can name what the rules hold.
+        self.authorize_shape_graphs(auth, shapes_graph)?;
+        let schema = schema?;
         self.authorize_shape_versions(auth, schema.shape_versions())?;
         Ok(schema)
     }
@@ -2006,7 +2009,9 @@ impl CraqleNode {
                 let schema = self.shacl.compile(
                     &binding.shapes_graph,
                     &binding.validation_options.compile_options(),
-                )?;
+                );
+                self.authorize_shape_graphs(auth, &binding.shapes_graph)?;
+                let schema = schema?;
                 self.authorize_shape_versions(auth, schema.shape_versions())?;
                 let report = self.shacl.validate(
                     &binding.data_graph,
@@ -2095,6 +2100,9 @@ impl CraqleNode {
             let _binding_guard = self.store.binding_guard();
             self.store.shacl_binding_statuses(data_graph)?
         };
+        if self.store.stored_policy(data_graph)? != checked {
+            return self.shacl_binding_statuses(auth, data_graph);
+        }
         let mut version_checks = 0u64;
         for status in &mut statuses {
             self.ensure_graph_action(&status.binding.shapes_graph, auth, Action::Read)?;
@@ -2134,9 +2142,6 @@ impl CraqleNode {
         }
         self.store
             .record_status_read(statuses.len() as u64, version_checks);
-        if self.store.stored_policy(data_graph)? != checked {
-            return self.shacl_binding_statuses(auth, data_graph);
-        }
         Ok(statuses)
     }
 
@@ -2337,7 +2342,6 @@ impl CraqleNode {
         const OWL_IMPORTS: &str = "<http://www.w3.org/2002/07/owl#imports>";
 
         let view = StoreReadView::new(&self.store);
-        let context = ReadContext::for_validation(QueryCancellation::new(), shapes_graph);
         let imports_id = hash_term(&EncodedTerm(OWL_IMPORTS.to_owned()));
         let mut pending = vec![shapes_graph.clone()];
         let mut visited = HashSet::new();
@@ -2345,10 +2349,11 @@ impl CraqleNode {
             if !visited.insert(graph.to_string()) {
                 continue;
             }
-            self.ensure_graph_action(&graph, auth, Action::Read)?;
+            self.authorize_view_action(&view, auth, &graph, Action::Read)?;
             if !view.contains_graph(&graph)? {
                 continue;
             }
+            let context = ReadContext::for_validation(QueryCancellation::new(), &graph);
             let graph_id = hash_term(&EncodedTerm::from_named_node(&graph.0));
             for quad in view.scan(
                 &context,

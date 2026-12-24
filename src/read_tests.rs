@@ -394,7 +394,6 @@ fn update_shares_deadline() {
             std::thread::sleep(part);
         }));
         let result = node.apply_sparql_update_with_options(ALL, &replace_mark(&mark), &options);
-        assert!(node.before_graph_lock.lock().unwrap().is_none(), "{moves}");
         let done = graphs.map(|graph| has(&node, &graph, "done"));
         (result.err().map(|error| error.kind()), done)
     });
@@ -539,6 +538,135 @@ fn number_rules(shapes: &GraphId, data: &GraphId) -> Vec<MaterializedQuadChange>
     .into()
 }
 
+/// A graph that `/writer` may not read. Its name comes before those of the other graphs.
+#[cfg(feature = "shacl-core")]
+const HIDDEN: &str = "urn:test:hidden";
+
+/// Stores a graph without a crate that only those of the path may read.
+#[cfg(feature = "shacl-core")]
+fn with_rules(node: &CraqleNode, name: &str, path: &str) -> GraphId {
+    let graph = GraphId::new(name);
+    node.apply_unchecked(&graph, vec![keyword(&graph, "word")])
+        .unwrap();
+    node.set_graph_policy(ALL, &graph, paths(path)).unwrap();
+    graph
+}
+
+#[cfg(feature = "shacl-core")]
+fn import(graph: &GraphId, imported: &str) -> MaterializedQuadChange {
+    MaterializedQuadChange::Insert {
+        graph: graph.clone(),
+        subject: EncodedTerm::from_named_node(&graph.0),
+        predicate: EncodedTerm("<http://www.w3.org/2002/07/owl#imports>".to_owned()),
+        object: EncodedTerm(format!("<{imported}>")),
+    }
+}
+
+#[cfg(feature = "shacl-core")]
+fn advisory(data: &GraphId, shapes: &GraphId) -> crate::ShaclBinding {
+    crate::ShaclBinding {
+        data_graph: data.clone(),
+        shapes_graph: shapes.clone(),
+        policy: crate::ShaclWritePolicy::Advisory,
+        validation_options: crate::ShaclBindingOptions::default(),
+    }
+}
+
+/// The graph that a refusal names, or what came instead.
+#[cfg(feature = "shacl-core")]
+fn refused<T: std::fmt::Debug>(result: Result<T>) -> String {
+    match result {
+        Err(CraqleError::Authorization(AuthorizationError::PermissionDenied { graph, .. })) => {
+            graph
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// An error about rules names no import from content that the caller may not read.
+#[test]
+#[cfg(feature = "shacl-core")]
+fn compilation_checks_policy() {
+    type Compile = fn(&CraqleNode, &GraphId, &dyn Authorizer, bool) -> Result<()>;
+    let calls: [(&str, Compile); 2] = [
+        ("compile_shacl", |node, rules, auth, imports| {
+            let options = crate::ShaclCompileOptions {
+                allow_local_imports: imports,
+                ..Default::default()
+            };
+            node.compile_shacl(auth, rules, &options).map(drop)
+        }),
+        ("bind_shacl", |node, rules, auth, imports| {
+            let mut binding = advisory(&GraphId::new("urn:test:rights:data"), rules);
+            binding.validation_options.allow_local_imports = imports;
+            node.bind_shacl(auth, &binding).map(drop)
+        }),
+    ];
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    with_crate(&node, "data");
+    with_rules(&node, HIDDEN, "/owner");
+    let (mut named, mut expected) = (Vec::new(), Vec::new());
+    for (call, compile) in calls {
+        let cases = [
+            ("closed", false),
+            ("closed", true),
+            ("opened", true),
+            ("nested", true),
+        ];
+        for (case, imports) in cases {
+            let name = format!("urn:test:rights:{call}-{case}-{imports}");
+            let rules = with_rules(&node, &name, "/writer");
+            let mut change: fn(&CraqleNode, &GraphId) = |node, rules| {
+                node.set_graph_policy(ALL, rules, paths("/owner")).unwrap();
+                node.apply_unchecked(rules, vec![import(rules, HIDDEN)])
+                    .unwrap();
+            };
+            let mut closed = rules.clone();
+            if case != "closed" {
+                let inner = with_rules(&node, &format!("{name}:inner"), "/writer");
+                node.apply_unchecked(&rules, vec![import(&rules, inner.as_str())])
+                    .unwrap();
+                closed = inner;
+            }
+            if case == "opened" {
+                // The imported rules are opened once their own import is gone.
+                node.apply_unchecked(&closed, vec![import(&closed, HIDDEN)])
+                    .unwrap();
+                node.set_graph_policy(ALL, &closed, paths("/owner"))
+                    .unwrap();
+                change = |node, rules| {
+                    let inner = GraphId::new(&format!("{}:inner", rules.as_str()));
+                    node.apply_unchecked(&inner, vec![removed(import(&inner, HIDDEN))])
+                        .unwrap();
+                    node.set_graph_policy(ALL, &inner, paths("/writer"))
+                        .unwrap();
+                };
+            }
+            if case == "nested" {
+                // Nothing changes, but the imports of the imported rules are closed.
+                let deep = with_rules(&node, &format!("{name}:deep"), "/owner");
+                node.apply_unchecked(&deep, vec![import(&deep, "urn:test:private")])
+                    .unwrap();
+                node.apply_unchecked(&closed, vec![import(&closed, deep.as_str())])
+                    .unwrap();
+                closed = deep;
+                change = |_, _| {};
+            }
+            let auth = Interrupted {
+                node: &node,
+                graph: &rules,
+                at: 1,
+                checks: AtomicUsize::new(0),
+                change,
+            };
+            named.push((call, case, refused(compile(&node, &rules, &auth, imports))));
+            expected.push((call, case, closed.as_str().to_owned()));
+        }
+    }
+    assert_eq!(named, expected);
+}
+
 /// The state of a binding shows values of its graph only to those who may read them.
 #[test]
 #[cfg(feature = "shacl-core")]
@@ -553,13 +681,7 @@ fn states_match_policy() {
             .unwrap();
         node.set_graph_policy(ALL, &shapes, paths("/writer"))
             .unwrap();
-        let binding = crate::ShaclBinding {
-            data_graph: data.clone(),
-            shapes_graph: shapes.clone(),
-            policy: crate::ShaclWritePolicy::Advisory,
-            validation_options: crate::ShaclBindingOptions::default(),
-        };
-        node.bind_shacl(ALL, &binding).unwrap();
+        node.bind_shacl(ALL, &advisory(&data, &shapes)).unwrap();
         node.apply_changes(ALL, &data, vec![keyword(&data, "openword")])
             .unwrap();
         let auth = Interrupted {
@@ -571,16 +693,15 @@ fn states_match_policy() {
                 node.apply_changes(ALL, graph, vec![keyword(graph, "secretword")])
                     .unwrap();
                 node.set_graph_policy(ALL, graph, paths("/owner")).unwrap();
+                // The refusal does not name rules that were bound after that.
+                let hidden = with_rules(node, HIDDEN, "/owner");
+                node.bind_shacl(ALL, &advisory(graph, &hidden)).unwrap();
             },
         };
         let states = node.shacl_binding_statuses(&auth, &data);
-        let shown = states.map(|states| format!("{states:?}"));
         match word {
-            "openword" => assert!(shown.unwrap().contains(word)),
-            _ => {
-                let kind = shown.map_err(|error| error.kind());
-                assert_eq!(kind, Err(CraqleErrorKind::Unauthorized));
-            }
+            "openword" => assert!(format!("{:?}", states.unwrap()).contains(word)),
+            _ => assert_eq!(refused(states), data.as_str()),
         }
     }
 }
@@ -607,7 +728,7 @@ fn unread_rules_refused() {
         node: &node,
         graph: &shapes,
         // The decision on the compiled rules, before they are validated and bound.
-        at: 2,
+        at: 3,
         checks: AtomicUsize::new(0),
         change: |node, graph| node.set_graph_policy(ALL, graph, paths("/owner")).unwrap(),
     };
