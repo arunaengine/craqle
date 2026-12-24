@@ -819,9 +819,11 @@ impl Default for CommitRest {
 }
 
 impl CommitRest {
-    /// Short on a fast disk, so changes show soon. The limit bounds how stale results get.
+    /// Short on a fast disk, so changes show soon. The limit bounds pass and rest together, since
+    /// a long pass already shares its commit among many writes.
     fn after(self, pass: Duration) -> Duration {
-        pass.saturating_mul(self.factor).min(self.limit)
+        let rest = self.limit.saturating_sub(pass);
+        pass.saturating_mul(self.factor).min(rest)
     }
 }
 
@@ -1243,12 +1245,13 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
             .enumerate()
             .min_by_key(|(_, request)| request.target)
             .map(|(index, _)| index);
-        let target = selected
-            .map_or_else(
-                || ctx.store.current_dirty_token(),
-                |index| pending[index].target,
-            )
-            .max(certified.unwrap_or(0));
+        let target = match selected {
+            Some(index) => pending[index].target,
+            // Work that is queued already need not wait until the query index catches up.
+            None if active => ctx.store.queued_token(),
+            None => ctx.store.current_dirty_token(),
+        };
+        let target = target.max(certified.unwrap_or(0));
         // One caller abandoning its wait must not cancel shared indexing work.
         let control = search::queue::DrainControl::with_stop(ctx.stopping.clone());
         let started = Instant::now();
@@ -7435,8 +7438,9 @@ mod tests {
         let millis = Duration::from_millis;
         assert_eq!(Duration::ZERO, rest.after(Duration::ZERO));
         assert_eq!(millis(90), rest.after(millis(10)));
-        assert_eq!(millis(1_000), rest.after(millis(200)));
-        assert_eq!(millis(1_000), rest.after(Duration::MAX));
+        assert_eq!(millis(800), rest.after(millis(200)));
+        assert_eq!(Duration::ZERO, rest.after(millis(1_000)));
+        assert_eq!(Duration::ZERO, rest.after(Duration::MAX));
     }
 
     /// Restarts the worker with a rest of `limit` after any commit, and returns once it covered

@@ -350,6 +350,11 @@ impl GraphStore {
         }
     }
 
+    /// The highest token of the search queue. Work of commits that wait for the index has none.
+    pub(crate) fn queued_token(&self) -> u64 {
+        self.locked_dirty_token()
+    }
+
     /// The last commit up to which the index is complete, as its rows state it.
     pub(crate) fn index_position(&self) -> Result<u64> {
         let newest = self.read_snapshot();
