@@ -478,6 +478,45 @@ fn staged_graphs_wait() {
     assert_eq!(found(&mut index, "rebuildneedle"), 100);
 }
 
+/// Runs passes up to the target until none is left to do, or says that they never end.
+fn passes_end(index: &SearchIndex, store: &GraphStore, target: u64) -> bool {
+    (0..60).any(|_| {
+        let bound = QueueBound {
+            chunk: 500,
+            max_token: Some(target),
+        };
+        let control = DrainControl::default();
+        let progress = index.drain_queues(store, DrainRequest { bound, control });
+        !progress.unwrap().remaining
+    })
+}
+
+/// A rebuild takes the same texts as the queue of subjects, also when each is the first one.
+#[test]
+fn rebuild_limit_equal() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    for number in 0..20 {
+        let graph = GraphId::new(&format!("urn:test:sizes:{number:02}"));
+        store.create_graph(&graph).unwrap();
+        let text = format!("sizeneedle {}", "word ".repeat(340 + 4 * number));
+        write_text(&store, &graph, (number as u64, &text));
+    }
+    let target = store.current_dirty_token();
+    index.prepared_bytes = 16 * 1_024;
+    assert!(passes_end(&index, &store, target));
+    let queued = found(&mut index, "sizeneedle");
+    assert!((1..20).contains(&queued), "{queued}");
+
+    let mut rebuilt = SearchIndex::open_in_memory().unwrap();
+    rebuilt.prepared_bytes = 16 * 1_024;
+    rebuilt.bind_store(&store).unwrap();
+    for _ in 0..4 {
+        passes_end(&rebuilt, &store, store.current_dirty_token());
+    }
+    assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
+}
+
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
 fn unaddressed(dir: &Path) -> (GraphStore, SearchIndex) {
     let (store, index) = settled(dir);
