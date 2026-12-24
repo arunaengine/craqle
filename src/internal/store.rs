@@ -2707,8 +2707,15 @@ impl SearchSnapshot {
         };
         let value = self
             .snapshot
-            .get(&self.graphs, graph_diagnostics_key(graph))?
-            .ok_or(StoreError::InvalidSearchState("search-diagnostics-missing"))?;
+            .get(&self.graphs, graph_diagnostics_key(graph))?;
+        let Some(value) = value else {
+            // A graph can have a policy before it has content, and diagnostics come with that.
+            let mut quads = self.snapshot.prefix(&self.quads, graph.to_be_bytes());
+            return match quads.next() {
+                None => Ok(HashSet::new()),
+                Some(_) => Err(StoreError::InvalidSearchState("search-diagnostics-missing")),
+            };
+        };
         if value.len() > byte_limit {
             return Err(StoreError::LimitExceeded {
                 resource: "search diagnostics bytes",
