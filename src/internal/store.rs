@@ -76,6 +76,8 @@ mod small_graphs;
 mod turns;
 
 use blocks::{KEEPS_PLACE, Shape};
+#[cfg(test)]
+pub(crate) use changes::COMMITS_LEFT;
 #[cfg(feature = "shacl-core")]
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};

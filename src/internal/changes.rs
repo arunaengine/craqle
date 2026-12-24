@@ -25,6 +25,12 @@ use crate::core::GraphId;
 #[cfg(feature = "shacl-core")]
 use crate::sync::MutationId;
 
+#[cfg(test)]
+thread_local! {
+    /// Commits of this thread that still succeed. A test stops the opening of a store with it.
+    pub(crate) static COMMITS_LEFT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
 /// How often a change that the store commits itself is decided again after a conflict.
 const CONFLICT_TRIES: usize = 32;
 
@@ -467,6 +473,11 @@ impl StoreCore {
     /// Commits rows in the form that they are stored in. The caller has the turns of the graphs or
     /// owns the index, so a conflict only tells that others wrote at the same time.
     fn write_rows(&self, rows: Vec<RowWrite>, durability: Durability) -> commonstorage::Result<()> {
+        #[cfg(test)]
+        match COMMITS_LEFT.get() {
+            0 => return Err(injected_failure()),
+            left => COMMITS_LEFT.set(left - 1),
+        }
         if rows.iter().all(|(space, key, _)| space.writes_plain(key)) {
             let mut writes = self.db.batch().durability(durability);
             for (space, key, value) in rows {
