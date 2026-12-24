@@ -1419,11 +1419,14 @@ fn materialize_shapes(
     options: &ShaclCompileOptions,
 ) -> Result<MaterializedShapes> {
     let mut graphs = BTreeMap::new();
+    let mut order = Vec::new();
     let mut stack = Vec::new();
-    visit_shape_graph(store, root, options, &mut graphs, &mut stack)?;
+    visit_shape_graph(store, root, options, &mut graphs, &mut order, &mut stack)?;
 
+    // A graph comes after the one that imports it, so a refusal names no import of closed rules.
     let mut graph_versions = Vec::with_capacity(graphs.len());
-    for snapshot in graphs.values() {
+    for graph in &order {
+        let snapshot = &graphs[graph];
         let clock = postcard::to_allocvec(&snapshot.clock).map_err(StoreError::from)?;
         graph_versions.push((snapshot.graph.clone(), *blake3::hash(&clock).as_bytes()));
     }
@@ -1592,6 +1595,7 @@ fn visit_shape_graph(
     graph: &GraphId,
     options: &ShaclCompileOptions,
     graphs: &mut BTreeMap<String, GraphReplicaSnapshot>,
+    order: &mut Vec<String>,
     stack: &mut Vec<String>,
 ) -> Result<()> {
     if let Some(cycle_start) = stack
@@ -1612,6 +1616,7 @@ fn visit_shape_graph(
         .into());
     }
 
+    order.push(graph.to_string());
     stack.push(graph.to_string());
     let snapshot = store.graph_snapshot(graph)?;
     reject_unsupported_raw(&snapshot)?;
@@ -1632,7 +1637,7 @@ fn visit_shape_graph(
             }
             .into());
         }
-        visit_shape_graph(store, &imported, options, graphs, stack)?;
+        visit_shape_graph(store, &imported, options, graphs, order, stack)?;
     }
     stack.pop();
     graphs.insert(graph.to_string(), snapshot);

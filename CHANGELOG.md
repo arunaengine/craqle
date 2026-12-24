@@ -117,17 +117,25 @@ All notable changes to Craqle are documented here.
   deleted and replaced again and again without a pause.
 - Opening a store no longer builds the whole text index again because one graph is empty or still
   waits to be indexed. Until that was done, the text search found nothing.
-- A right that is withdrawn while a call waits for a graph no longer counts. This concerns
-  `delete_graph`, `set_policy_with`, `reconcile_graph`, the calls for rejected records, the repair
-  of a topic cursor and the rules of `bind_shacl`. They now decide when they have the graph.
+- `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
+  right that was withdrawn while they waited for it no longer counts.
+- `reconcile_graph`, the calls that retry, acknowledge or delete a rejected record and the repair of
+  a topic cursor also check the right when they have the graph.
+- Two policies that are set at the same time get different tags, so all replicas keep the same one.
 - Exports, `describe_subject`, search results with properties, plans, validations and previews no
   longer show content that was stored with a stricter policy after the right was checked.
-- Two policies that are set at the same time get different tags, so all replicas keep the same one.
-- A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
-  replaced the same value left both new ones.
+- `shacl_bindings` and `shacl_binding_statuses` check the right again if the policy of the data
+  graph changed while they read.
+- `compile_shacl`, `compile_rocrate_policy` and `bind_shacl` check the right to the rules and to
+  everything they import before they answer, also when they answer with an error. Before, only the
+  rules and their direct imports were checked ahead of an error.
+- `prepare_rocrate_document` answers `StalePreparedState` if the policy of the graph changed after
+  the right was checked, so a prepared document holds nothing the caller may not read.
+- A SPARQL update finds its changes again if its graph changed while it waited, within the deadline
+  of the call. Two updates that replaced the same value left both new ones.
 - `list_rejected_replication_records` leaves out records without a graph and graphs that the caller
   may not read, instead of failing. Creating a deleted graph is checked by the last policy of that
-  graph.
+  graph, and `bind_shacl` checks the right to read the rules again right before it binds them.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so were the ones
   behind it. Now it stays queued, the next pass begins with it, and only a document that is too

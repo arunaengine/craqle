@@ -73,6 +73,8 @@ mod validation_delta;
 
 mod auth;
 mod history;
+#[cfg(test)]
+mod read_tests;
 #[cfg(feature = "shacl-core")]
 pub mod shacl;
 mod staged;
@@ -1898,7 +1900,10 @@ impl CraqleNode {
         options: &ShaclCompileOptions,
     ) -> Result<CompiledShaclSchema> {
         self.authorize_shape_graphs(auth, shapes_graph)?;
-        let schema = self.shacl.compile(shapes_graph, options)?;
+        let schema = self.shacl.compile(shapes_graph, options);
+        // Before the errors too, since they can name what the rules hold.
+        self.authorize_shape_graphs(auth, shapes_graph)?;
+        let schema = schema?;
         self.authorize_shape_versions(auth, schema.shape_versions())?;
         Ok(schema)
     }
@@ -1944,8 +1949,16 @@ impl CraqleNode {
         jsonld: &str,
         options: &PrepareRoCrateOptions,
     ) -> Result<PreparedRoCrateDocument> {
+        let checked = self.store.stored_policy(graph)?;
         self.ensure_policy_action(graph, &options.new_graph_policy, auth, Action::Write)?;
-        Ok(self.manager().prepare_jsonld(graph, jsonld, options)?)
+        let prepared = self.manager().prepare_jsonld(graph, jsonld, options);
+        if self.store.stored_policy(graph)? != checked {
+            return Err(RoCrateError::StalePreparedState {
+                fence: "graph policy".to_owned(),
+            }
+            .into());
+        }
+        Ok(prepared?)
     }
 
     /// Evaluate one prepared candidate against structural RO-Crate rules and SHACL.
@@ -2135,7 +2148,9 @@ impl CraqleNode {
                 let schema = self.shacl.compile(
                     &binding.shapes_graph,
                     &binding.validation_options.compile_options(),
-                )?;
+                );
+                self.authorize_shape_graphs(auth, &binding.shapes_graph)?;
+                let schema = schema?;
                 self.authorize_shape_versions(auth, schema.shape_versions())?;
                 let report = self.shacl.validate(
                     &binding.data_graph,
@@ -2218,14 +2233,18 @@ impl CraqleNode {
         auth: &dyn Authorizer,
         data_graph: &GraphId,
     ) -> Result<Vec<ShaclBindingStatus>> {
+        let checked = self.store.stored_policy(data_graph)?;
         self.ensure_graph_action(data_graph, auth, Action::Read)?;
         let mut statuses = {
             let _binding_guard = self.store.binding_read()?;
             self.store.shacl_binding_statuses(data_graph)?
         };
+        if self.store.stored_policy(data_graph)? != checked {
+            return self.shacl_binding_statuses(auth, data_graph);
+        }
         let mut version_checks = 0u64;
         for status in &mut statuses {
-            self.ensure_graph_action(&status.binding.shapes_graph, auth, Action::Read)?;
+            self.authorize_shape_graphs(auth, &status.binding.shapes_graph)?;
             for (graph, _) in &status.shape_versions {
                 if graph != &status.binding.shapes_graph {
                     self.ensure_graph_action(graph, auth, Action::Read)?;
@@ -2462,7 +2481,6 @@ impl CraqleNode {
         const OWL_IMPORTS: &str = "<http://www.w3.org/2002/07/owl#imports>";
 
         let view = StoreReadView::new(&self.store);
-        let context = ReadContext::for_validation(QueryCancellation::new(), shapes_graph);
         let imports_id = hash_term(&EncodedTerm(OWL_IMPORTS.to_owned()));
         let mut pending = vec![shapes_graph.clone()];
         let mut visited = HashSet::new();
@@ -2470,10 +2488,11 @@ impl CraqleNode {
             if !visited.insert(graph.to_string()) {
                 continue;
             }
-            self.ensure_graph_action(&graph, auth, Action::Read)?;
+            self.authorize_view_action(&view, auth, &graph, Action::Read)?;
             if !view.contains_graph(&graph)? {
                 continue;
             }
+            let context = ReadContext::for_validation(QueryCancellation::new(), &graph);
             let graph_id = hash_term(&EncodedTerm::from_named_node(&graph.0));
             for quad in view.scan(
                 &context,
@@ -3952,6 +3971,7 @@ impl CraqleNode {
         sparql_update: &str,
         options: &UpdateOptions,
     ) -> Result<Option<Batch>> {
+        let started = Instant::now();
         let before = self.store.read_snapshot();
         let mut changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
         if changes.is_empty() {
@@ -3978,14 +3998,21 @@ impl CraqleNode {
         let graph = single?;
         let id = store::hash_term(&EncodedTerm::from_named_node(&graph.0));
         if before.graph_version(&self.store, id)? != self.store.graph_version_digest(&graph)? {
-            // The graph changed during the wait, and with it what the update finds there.
-            changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
+            // The graph changed during the wait, and with it what the update finds there. The next
+            // evaluation has only what is left of the deadline.
+            let left = || {
+                let mut left = *options;
+                let deadline = &mut left.limits.deadline;
+                *deadline = deadline.map(|deadline| deadline.saturating_sub(started.elapsed()));
+                left
+            };
+            changes = self.sparql.evaluate_update(auth, sparql_update, &left())?;
             if changes.is_empty() {
                 return Ok(None);
             }
             if single_change_graph(&changes)? != graph {
                 drop(_write);
-                return self.apply_sparql_update_with_options(auth, sparql_update, options);
+                return self.apply_sparql_update_with_options(auth, sparql_update, &left());
             }
         }
         let batch = self.replication.local_apply_changes(&graph, changes)?;
@@ -4805,6 +4832,8 @@ impl CraqleNode {
         }
     }
 
+    /// Checks a graph that may not exist yet by the policy it is going to have. A deleted graph
+    /// keeps its last one, so that others learn nothing about it.
     fn ensure_policy_action(
         &self,
         graph: &GraphId,

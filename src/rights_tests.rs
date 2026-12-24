@@ -21,16 +21,16 @@ use crate::{
     Result, RoCrateWrite, SearchStorage,
 };
 
-const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
+pub(crate) const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
 const WAL: CraqleRequestDurability = CraqleRequestDurability::WalAlreadyDurable;
 /// Ends a test that hangs. Nothing is decided by it.
 const PATIENCE: Duration = Duration::from_secs(180);
 
-type Decision = std::result::Result<(), AuthorizationError>;
+pub(crate) type Decision = std::result::Result<(), AuthorizationError>;
 type Call = fn(&CraqleNode, &GraphId, &dyn Authorizer) -> Result<()>;
 type Read = fn(&CraqleNode, &GraphId, &dyn Authorizer) -> Result<String>;
 
-fn paths(path: &str) -> GraphPolicy {
+pub(crate) fn paths(path: &str) -> GraphPolicy {
     GraphPolicy {
         public: false,
         permission_paths: vec![path.to_owned()],
@@ -38,7 +38,9 @@ fn paths(path: &str) -> GraphPolicy {
 }
 
 /// Lets those in whose path the policy names.
-fn by_path(path: &str) -> impl Fn(&GraphId, &GraphPolicy, Action) -> Decision + Send + Sync {
+pub(crate) fn by_path(
+    path: &str,
+) -> impl Fn(&GraphId, &GraphPolicy, Action) -> Decision + Send + Sync {
     move |graph, policy, action| match policy.permission_paths.iter().any(|known| known == path) {
         true => Ok(()),
         false => Err(AuthorizationError::PermissionDenied {
@@ -48,7 +50,7 @@ fn by_path(path: &str) -> impl Fn(&GraphId, &GraphPolicy, Action) -> Decision + 
     }
 }
 
-fn open(folder: &Path, kind: DatabaseKind, synced: bool) -> CraqleNode {
+pub(crate) fn open(folder: &Path, kind: DatabaseKind, synced: bool) -> CraqleNode {
     let mut options = CraqleOptions::new()
         .with_database(kind)
         .with_search_storage(SearchStorage::Memory);
@@ -59,7 +61,7 @@ fn open(folder: &Path, kind: DatabaseKind, synced: bool) -> CraqleNode {
     CraqleNode::open_with_options(folder.join(format!("synced-{synced}")), options).unwrap()
 }
 
-fn keyword(graph: &GraphId, word: &str) -> MaterializedQuadChange {
+pub(crate) fn keyword(graph: &GraphId, word: &str) -> MaterializedQuadChange {
     MaterializedQuadChange::Insert {
         graph: graph.clone(),
         subject: EncodedTerm::from_named_node(&graph.0),
@@ -68,7 +70,7 @@ fn keyword(graph: &GraphId, word: &str) -> MaterializedQuadChange {
     }
 }
 
-fn removed(change: MaterializedQuadChange) -> MaterializedQuadChange {
+pub(crate) fn removed(change: MaterializedQuadChange) -> MaterializedQuadChange {
     match change {
         MaterializedQuadChange::Insert {
             graph,
@@ -113,7 +115,7 @@ fn patch(graph: &GraphId) -> PatchEntityRequest {
 }
 
 /// A crate with one file that `/writer` may change.
-fn with_crate(node: &CraqleNode, name: &str) -> GraphId {
+pub(crate) fn with_crate(node: &CraqleNode, name: &str) -> GraphId {
     let graph = GraphId::new(&format!("urn:test:rights:{name}"));
     node.create_crate(ALL, request(&graph)).unwrap();
     node.add_data_entity_with(ALL, entity(&graph, "a.csv"))
@@ -380,7 +382,7 @@ fn update_needs_graph() {
     });
 }
 
-fn has(node: &CraqleNode, graph: &GraphId, word: &str) -> bool {
+pub(crate) fn has(node: &CraqleNode, graph: &GraphId, word: &str) -> bool {
     let quads = node.graph_snapshot(graph).unwrap().quads;
     quads.iter().any(|quad| quad.object.0.contains(word))
 }
@@ -483,15 +485,15 @@ fn update_finds_graph() {
 #[test]
 fn policies_converge() {
     each_database(|folder, kind| {
-        let node = open(folder, kind, false);
-        for round in 0..10 {
-            let graph = with_crate(&node, &format!("tags-{round}"));
+        let nodes = [false, true].map(|synced| open(folder, kind, synced));
+        for (round, node) in (0..10).flat_map(|round| nodes.iter().map(move |node| (round, node))) {
+            let graph = with_crate(node, &format!("tags-{round}"));
             let before = node.store.graph_tagged_policy(&graph).unwrap().tag.counter;
             let held = node.begin_change([graph.clone()]).unwrap();
             let (signal, started) = mpsc::channel();
             std::thread::scope(|scope| {
                 for path in ["/first", "/second"] {
-                    let (node, graph, signal) = (&node, &graph, signal.clone());
+                    let (graph, signal) = (&graph, signal.clone());
                     scope.spawn(move || {
                         signal.send(()).unwrap();
                         node.set_graph_policy(ALL, graph, paths(path)).unwrap();
@@ -511,12 +513,12 @@ fn policies_converge() {
 }
 
 /// Changes the graph right after its `at`th positive decision, before the call goes on.
-struct Interrupted<'a> {
-    node: &'a CraqleNode,
-    graph: &'a GraphId,
-    at: usize,
-    checks: AtomicUsize,
-    change: fn(&CraqleNode, &GraphId),
+pub(crate) struct Interrupted<'a> {
+    pub(crate) node: &'a CraqleNode,
+    pub(crate) graph: &'a GraphId,
+    pub(crate) at: usize,
+    pub(crate) checks: AtomicUsize,
+    pub(crate) change: fn(&CraqleNode, &GraphId),
 }
 
 impl Authorizer for Interrupted<'_> {
@@ -530,7 +532,7 @@ impl Authorizer for Interrupted<'_> {
 }
 
 /// Stores a text for others only, in one commit with their policy.
-fn hide_secret(node: &CraqleNode, graph: &GraphId) {
+pub(crate) fn hide_secret(node: &CraqleNode, graph: &GraphId) {
     let mut jsonld: serde_json::Value =
         serde_json::from_str(&document(graph, "secretword")).unwrap();
     let entities = jsonld["@graph"].as_array_mut().unwrap();
@@ -754,7 +756,7 @@ fn unread_rules_refused() {
             node: &node,
             graph: &shapes,
             // The decision on the compiled rules, before they are validated and bound.
-            at: 2,
+            at: 3,
             checks: AtomicUsize::new(0),
             change: withdraw,
         };
