@@ -3007,10 +3007,17 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 continue;
             }
-            let switched = pass.store.ensure_search_generation(&GenerationRequest {
-                index_id: self.index_id,
-                graph: entry.graph.clone(),
-            })?;
+            let switched = match pass.store.ensure_search_generation(&request) {
+                // The deletion of the graph removes its texts, so this entry owes nothing more.
+                Err(crate::store::StoreError::GraphNotFound(_))
+                    if pass.store.graph_tombstoned(&entry.graph)? =>
+                {
+                    let settled = std::slice::from_ref(entry);
+                    pass.store.acknowledge_fts_queue(settled)?;
+                    continue;
+                }
+                switched => switched?,
+            };
             self.apply_switch(&switched);
             let Some(generation) = switched.active else {
                 pass.progress.remaining = true;

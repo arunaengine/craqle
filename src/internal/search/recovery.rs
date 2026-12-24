@@ -783,6 +783,51 @@ fn flush_stays_bounded() {
     assert_eq!(index.search("rebuildneedle1", 8).unwrap().len(), 1);
 }
 
+/// A graph that is deleted after a pass read its entries fails neither the pass nor other graphs.
+#[test]
+fn deletion_meanwhile_passed() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let [gone, kept] = ["urn:test:gone", "urn:test:kept"].map(GraphId::new);
+    for graph in [&gone, &kept] {
+        store.create_graph(graph).unwrap();
+        write_needle(&store, graph, 0);
+    }
+    let guard = index.lock_graph(gone.as_str());
+    let passed = std::thread::scope(|scope| {
+        let pass = scope.spawn(|| {
+            let mut request = whole_queue(&store);
+            request.bound.chunk = 5;
+            index.drain_queues(&store, request)
+        });
+        // A pass notes where the next page begins once it read one, and then waits for the graph.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while index.scan_cursors.lock().unwrap().subjects.is_none() {
+            assert!(std::time::Instant::now() < deadline, "no page was read");
+            std::thread::yield_now();
+        }
+        store.delete_graph(&gone).unwrap();
+        store.set_graph_tombstone(&gone).unwrap();
+        drop(guard);
+        pass.join().unwrap()
+    });
+    assert!(passed.unwrap().remaining);
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
+
+    // A change that ends after the deletion may still queue a text, which is settled as well.
+    let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
+    let late = crate::store::FtsSubject {
+        graph_id: term(EncodedTerm::from_named_node(&gone.0)),
+        subject: term(EncodedTerm::from_subject_id("urn:test:rebuild-writes#s0")),
+    };
+    let mut batch = store.new_batch();
+    store.enqueue_fts(&mut batch, late).unwrap();
+    store.commit(batch).unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert!(store.drain_fts_queue(1).unwrap().is_empty());
+}
+
 /// A flush ends although its graph is staged for work that came after the flush.
 #[test]
 fn earlier_flush_ends() {
