@@ -6,8 +6,7 @@ mod directory;
 pub(crate) mod queue;
 
 use std::borrow::Cow;
-use std::collections::BinaryHeap;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::Path;
 #[cfg(test)]
@@ -60,6 +59,11 @@ const SOURCE_PAGE_ROWS: usize = 2_048;
 const STAGE_SOURCE_BYTES: usize = 256;
 /// Subjects one graph may stage before its cursor is stored and other graphs get a turn.
 const STAGE_PAGE_SUBJECTS: usize = 1_000;
+/// Pages of queued subjects in one pass, after which other queues get their turn.
+const SUBJECT_PAGES: usize = 4;
+/// Threads that prepare the texts of one page, and the entries that each of them is worth.
+const PREPARE_THREADS: usize = 4;
+const PART_ENTRIES: usize = 256;
 /// Rebuild-lock shards. Comfortably above the indexer's concurrency while
 /// staying a fixed, tiny allocation.
 const REBUILD_SHARDS: usize = 64;
@@ -825,6 +829,10 @@ struct TestHooks {
     /// Time spent loading stored identities for final hits.
     hydrate_ns: AtomicU64,
     scope_decodes: AtomicU64,
+    /// Parts of the next passes, whatever the number of their entries.
+    parts: std::sync::atomic::AtomicUsize,
+    /// Runs before a part takes the snapshot that it reads.
+    snapshot: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 #[cfg(test)]
@@ -1046,6 +1054,58 @@ struct PrepareSubject<'a> {
     byte_limit: usize,
     generation: GenerationId,
     control: &'a DrainControl,
+}
+
+/// Prepared updates of queued subjects, whose graphs nobody else indexes until they are applied.
+#[derive(Default)]
+struct SubjectPage<'a> {
+    updates: Vec<(ReadyUpdate, DirtySubject)>,
+    /// Whether the store holds failures of earlier passes.
+    failed: bool,
+    more: bool,
+    _guards: Vec<MutexGuard<'a, ()>>,
+}
+
+/// A queued subject and the generation of its graph that gets the text.
+type ReadyEntry<'a> = (&'a DirtySubject, GenerationId);
+
+/// What one thread prepares of a pass.
+#[derive(Default)]
+struct PreparePart<'a> {
+    waiting: VecDeque<(usize, ReadyEntry<'a>)>,
+    caches: Option<StoreSyncCaches>,
+    /// Bytes of the prepared texts.
+    held: usize,
+    /// Outcomes by the place of their entry in the pass.
+    outcomes: Vec<(usize, Result<ReadyUpdate>)>,
+}
+
+/// A prepared update as the index takes it.
+struct ReadyUpdate {
+    /// The key of the earlier document that it replaces, with its generation.
+    key: (Option<GenerationId>, Vec<u8>),
+    document: Option<TantivyDocument>,
+    /// Bytes charged against the pass byte budget.
+    held: usize,
+}
+
+impl PreparePart<'_> {
+    /// Bytes held for prepared texts, nothing while there are none.
+    fn used(&self) -> usize {
+        let orphans = self.caches.as_ref().map_or(0, |caches| caches.orphan_bytes);
+        match self.held {
+            0 => 0,
+            held => held.saturating_add(orphans),
+        }
+    }
+}
+
+/// How many bytes a part may hold.
+#[derive(Clone, Copy)]
+enum PartLimit {
+    /// The whole budget of the pass, until the first text is prepared.
+    Oldest,
+    Share(usize),
 }
 
 struct OrphanInput<'a> {
@@ -2827,7 +2887,14 @@ impl SearchIndex {
         pass.bound.chunk = quotas[2];
         self.drain_rebuilt_graphs(&mut pass)?;
         pass.byte_limit = self.work_bytes();
-        pass.bound.chunk = quotas[3];
+        // Subjects come in numbers and get the share of the graphs above when none of those waits.
+        let idle = pass.progress.covered == 0 && pass.progress.failures.is_empty();
+        let spare = if idle && !pass.advanced {
+            quotas[1] + quotas[2]
+        } else {
+            0
+        };
+        pass.bound.chunk = quotas[3] + spare;
         self.drain_dirty_subjects(&mut pass)?;
         pass.byte_limit = self.work_bytes();
         pass.bound.chunk = quotas[4];
@@ -3248,8 +3315,48 @@ impl SearchIndex {
         self.stage_page(&work, bound)
     }
 
-    /// Apply the queued per-subject updates.
+    /// Apply the queued per-subject updates. While one page is committed and taken off the queue,
+    /// the next one is prepared.
     fn drain_dirty_subjects(&self, pass: &mut DrainPass<'_>) -> Result<()> {
+        let mut covered = Vec::new();
+        for _ in 0..SUBJECT_PAGES {
+            let settled = covered;
+            let store = pass.store;
+            let (outcome, page) = std::thread::scope(|scope| {
+                let settling = (!settled.is_empty())
+                    .then(|| scope.spawn(|| self.settle_subjects(store, &settled)));
+                let page = self.prepare_page(pass);
+                let outcome = settling.map(|settling| {
+                    let outcome = settling.join();
+                    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                });
+                (outcome.unwrap_or(Ok(())), page)
+            });
+            outcome?;
+            pass.progress.covered += settled.len();
+            let page = page?;
+            let more = page.more;
+            covered = self.apply_page(pass, page)?;
+            if !more {
+                break;
+            }
+        }
+        self.settle_subjects(pass.store, &covered)?;
+        pass.progress.covered += covered.len();
+        Ok(())
+    }
+
+    /// Commits the index and only then takes the entries off the queue.
+    fn settle_subjects(&self, store: &GraphStore, covered: &[DirtySubject]) -> Result<()> {
+        if covered.is_empty() {
+            return Ok(());
+        }
+        self.commit()?;
+        Ok(store.acknowledge_fts_queue(covered)?)
+    }
+
+    /// Reads the next page of queued subjects and prepares their updates.
+    fn prepare_page<'a>(&'a self, pass: &mut DrainPass<'_>) -> Result<SubjectPage<'a>> {
         let scan = self.queue_scan(QueueInput {
             kind: QueueKind::Subject,
             bound: &pass.bound,
@@ -3271,7 +3378,7 @@ impl SearchIndex {
                 .push(self.record_oversized(pass.store, id)?);
         }
         if page.entries.is_empty() {
-            return Ok(());
+            return Ok(SubjectPage::default());
         }
 
         // Hold graph shards across read and apply so rebuild cannot straddle them.
@@ -3281,10 +3388,6 @@ impl SearchIndex {
         // Phase 1: read every update from the store with NO writer lock held,
         // stopping once the prepared text reaches the pass budget.
         let mut seen = HashSet::with_capacity(page.entries.len());
-        let mut caches = StoreSyncCaches::new(pass.store);
-        let mut prepared: Vec<(PreparedDocOp, DirtySubject)> = Vec::new();
-        let mut prepared_bytes = 0usize;
-        let prepare_limit = pass.byte_limit.saturating_sub(page.bytes);
         let rebuild_pending = pass.store.search_coverage()?.is_none_or(|coverage| {
             coverage.index_id != self.index_id || coverage.rebuild.is_some()
         });
@@ -3294,27 +3397,30 @@ impl SearchIndex {
         let mut ready = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
-            if !seen.insert((entry.graph.clone(), entry.subject)) {
+            if !seen.insert((&entry.graph, entry.subject)) {
                 pass.progress.remaining = true;
                 continue;
             }
-            let id = subject_queue_id(&entry.graph, entry.subject);
-            let input = FailureInput {
-                id: &id,
-                owed_from: entry.tokens.oldest,
-                target: entry.tokens.latest,
-            };
-            if failed && let Some(failure) = self.retry_failure(pass.store, input)? {
-                pass.progress.failures.push(failure);
-                continue;
+            if failed {
+                let input = FailureInput {
+                    id: &subject_queue_id(&entry.graph, entry.subject),
+                    owed_from: entry.tokens.oldest,
+                    target: entry.tokens.latest,
+                };
+                if let Some(failure) = self.retry_failure(pass.store, input)? {
+                    pass.progress.failures.push(failure);
+                    continue;
+                }
             }
-            let request = GenerationRequest {
-                index_id: self.index_id,
-                graph: entry.graph.clone(),
-            };
-            if staged && pass.store.search_stage(&request)?.is_some() {
-                pass.progress.remaining = true;
-                continue;
+            if staged {
+                let request = GenerationRequest {
+                    index_id: self.index_id,
+                    graph: entry.graph.clone(),
+                };
+                if pass.store.search_stage(&request)?.is_some() {
+                    pass.progress.remaining = true;
+                    continue;
+                }
             }
             if rebuild_pending && self.active_generation(entry.graph.as_str()).is_none() {
                 let (recovery, queued) = pass.store.ensure_reindex(&entry.graph)?;
@@ -3327,9 +3433,9 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 continue;
             }
-            ready.push((entry, id));
+            ready.push(entry);
         }
-        let graphs: HashSet<&GraphId> = ready.iter().map(|(entry, _)| &entry.graph).collect();
+        let graphs: HashSet<&GraphId> = ready.iter().map(|entry| &entry.graph).collect();
         let graphs: Vec<GraphId> = graphs.into_iter().cloned().collect();
         let switches = (pass.store).ensure_search_generations(self.index_id, &graphs)?;
         let changes = switches.iter();
@@ -3338,113 +3444,214 @@ impl SearchIndex {
         let generations: HashMap<_, _> = generations
             .map(|switched| (switched.graph, switched.active))
             .collect();
-        for (entry, id) in ready {
-            self.check_cancel(&pass.control)?;
-            // The first document has the whole budget, so only its own size makes it too large.
-            let used = match prepared.is_empty() {
-                true => 0,
-                false => prepared_bytes.saturating_add(caches.orphan_bytes),
-            };
-            if used >= prepare_limit && used > 0 {
-                // The rest stays queued: acknowledging entries this pass never
-                // prepared would drop their updates permanently.
-                self.leave_from(entry);
-                pass.progress.remaining = true;
-                break;
+        let mut wanted = Vec::with_capacity(ready.len());
+        for entry in ready {
+            match generations.get(&entry.graph).copied().flatten() {
+                Some(generation) => wanted.push((entry, generation)),
+                None => pass.progress.remaining = true,
             }
-            let Some(generation) = generations.get(&entry.graph).copied().flatten() else {
-                pass.progress.remaining = true;
-                continue;
-            };
-            let byte_limit = match used {
-                0 => pass.byte_limit,
-                _ => prepare_limit.saturating_sub(used),
-            };
-            match self.prepare_queued_entry(
-                &mut caches,
-                PrepareSubject {
-                    store: pass.store,
-                    graph: &entry.graph,
-                    subject: entry.subject,
-                    byte_limit,
-                    generation,
-                    control: &pass.control,
-                },
-            ) {
-                Ok(op) => {
-                    prepared_bytes = prepared_bytes.saturating_add(op.held_bytes());
-                    prepared.push((op, entry.clone()));
-                }
-                Err(SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. })
-                    if used > 0 =>
-                {
+        }
+        let limit = pass.byte_limit.saturating_sub(page.bytes);
+        let outcomes = self.prepare_entries(pass, (&wanted, limit))?;
+        let mut updates = Vec::with_capacity(wanted.len());
+        let mut left = false;
+        for ((entry, _), outcome) in wanted.into_iter().zip(outcomes) {
+            match outcome {
+                Some(Ok(update)) => updates.push((update, entry.clone())),
+                Some(Err(error)) => self.fail_subject(pass, (entry, error))?,
+                // What this pass had no room for stays queued. Acknowledging it would drop its
+                // update permanently.
+                None if !left => {
                     self.leave_from(entry);
                     pass.progress.remaining = true;
-                    break;
+                    left = true;
                 }
-                Err(error) if matches!(error, SearchError::Cancelled) => return Err(error),
-                Err(error) => {
-                    let input = FailureInput {
-                        id: &id,
-                        owed_from: entry.tokens.oldest,
-                        target: entry.tokens.latest,
-                    };
-                    pass.progress
-                        .failures
-                        .push(self.record_failure(pass.store, FailedItem { input, error })?);
-                }
+                None => {}
             }
         }
 
-        // Phase 2: apply the prepared ops in queue order under the writer lock.
-        let mut applied = Vec::with_capacity(prepared.len());
+        Ok(SubjectPage {
+            updates,
+            failed,
+            // Entries that found no room lie among those that the next page would read again.
+            more: page.remaining && !left,
+            _guards: rebuild_guards,
+        })
+    }
+
+    /// Phase 2: hands the updates of a page to the index in queue order and returns their entries,
+    /// which stay queued until a commit holds them.
+    fn apply_page(
+        &self,
+        pass: &mut DrainPass<'_>,
+        mut page: SubjectPage<'_>,
+    ) -> Result<Vec<DirtySubject>> {
+        let mut covered = Vec::with_capacity(page.updates.len());
         let mut apply_error = None;
-        {
+        self.check_cancel(&pass.control)?;
+        if !page.updates.is_empty() {
             // Guards the Tantivy writer; no store reads happen inside.
-            let mut writer = self.writer()?;
-            for (op, entry) in &prepared {
-                self.check_cancel(&pass.control)?;
-                match self.apply_prepared_op(&mut writer, op) {
-                    Ok(()) => applied.push(entry.clone()),
-                    Err(error) => {
-                        apply_error = Some((entry.clone(), error));
-                        break;
-                    }
+            let writer = self.writer()?;
+            // Nothing stops the pass between the removal of the earlier texts and the new ones.
+            let earlier = page.updates.iter_mut();
+            let earlier = earlier.map(|(update, _)| std::mem::take(&mut update.key));
+            writer.delete_query(KeyedDocs::of_subjects(self.f_doc_key, earlier.collect()))?;
+            self.write_epoch.fetch_add(1, Ordering::SeqCst);
+            for (update, entry) in page.updates {
+                if let Some(document) = update.document
+                    && let Err(error) = writer.add_document(document)
+                {
+                    apply_error = Some((entry, error.into()));
+                    break;
                 }
+                self.write_epoch.fetch_add(1, Ordering::SeqCst);
+                covered.push(entry);
             }
         }
         if let Some((entry, error)) = apply_error {
-            let id = subject_queue_id(&entry.graph, entry.subject);
-            pass.progress.failures.push(self.record_failure(
-                pass.store,
-                FailedItem {
-                    input: FailureInput {
-                        id: &id,
-                        owed_from: entry.tokens.oldest,
-                        target: entry.tokens.latest,
-                    },
-                    error,
-                },
-            )?);
+            self.fail_subject(pass, (&entry, error))?;
         }
-        let mut covered = Vec::with_capacity(applied.len());
-        for entry in applied {
-            if failed {
+        if page.failed {
+            for entry in &covered {
                 let id = subject_queue_id(&entry.graph, entry.subject);
                 self.clear_failure(pass.store, &id)?;
             }
-            covered.push(entry);
         }
-        drop(rebuild_guards);
+        Ok(covered)
+    }
 
-        if covered.is_empty() {
-            return Ok(());
-        }
-
-        self.commit()?;
-        pass.store.acknowledge_fts_queue(&covered)?;
-        pass.progress.covered += covered.len();
+    /// Records why the update of a queued subject failed.
+    fn fail_subject(
+        &self,
+        pass: &mut DrainPass<'_>,
+        (entry, error): (&DirtySubject, SearchError),
+    ) -> Result<()> {
+        let id = subject_queue_id(&entry.graph, entry.subject);
+        let input = FailureInput {
+            id: &id,
+            owed_from: entry.tokens.oldest,
+            target: entry.tokens.latest,
+        };
+        let failure = self.record_failure(pass.store, FailedItem { input, error })?;
+        pass.progress.failures.push(failure);
         Ok(())
+    }
+
+    /// Reads the entries of a pass from the store, in several parts side by side when there are
+    /// many. The outcomes have the order of the entries. One that found no room has none.
+    fn prepare_entries(
+        &self,
+        pass: &DrainPass<'_>,
+        (entries, limit): (&[ReadyEntry<'_>], usize),
+    ) -> Result<Vec<Option<Result<ReadyUpdate>>>> {
+        let mut outcomes: Vec<_> = entries.iter().map(|_| None).collect();
+        let Some(oldest) = entries.first() else {
+            return Ok(outcomes);
+        };
+        let count = self.part_count(entries.len());
+        // All entries of a graph are in one part, whose snapshot decides over texts and policy.
+        let part_of = |entry: &DirtySubject| GenerationView::part_of(entry.graph.as_str()) % count;
+        let mut parts: Vec<PreparePart> = Vec::new();
+        parts.resize_with(count, PreparePart::default);
+        for (place, entry) in entries.iter().enumerate() {
+            parts[part_of(entry.0)].waiting.push_back((place, *entry));
+        }
+        parts.swap(0, part_of(oldest.0));
+        let (own, others) = parts.split_at_mut(1);
+        let own = &mut own[0];
+        // The oldest text has the whole budget, so only its own size makes it too large.
+        self.prepare_part(pass, (&mut *own, PartLimit::Oldest))?;
+        let used = own.used();
+        let share = limit.saturating_sub(used) / count;
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (others.iter_mut())
+                .map(|part| {
+                    scope.spawn(move || self.prepare_part(pass, (part, PartLimit::Share(share))))
+                })
+                .collect();
+            let mut result = self.prepare_part(pass, (own, PartLimit::Share(used + share)));
+            for other in others {
+                let other = other.join();
+                result = result.and(other.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            result
+        })?;
+        for (place, outcome) in parts.into_iter().flat_map(|part| part.outcomes) {
+            outcomes[place] = Some(outcome);
+        }
+        Ok(outcomes)
+    }
+
+    /// How many threads prepare this many entries. Few entries are not worth a thread.
+    fn part_count(&self, entries: usize) -> usize {
+        #[cfg(test)]
+        if let count @ 1.. = self.hooks.parts.load(Ordering::SeqCst) {
+            return count;
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get() / 2);
+        threads
+            .min(entries / PART_ENTRIES)
+            .clamp(1, PREPARE_THREADS)
+    }
+
+    /// Prepares the next entries of a part within its limit. The rest stays in the part.
+    fn prepare_part(
+        &self,
+        pass: &DrainPass<'_>,
+        (part, limit): (&mut PreparePart<'_>, PartLimit),
+    ) -> Result<()> {
+        while let Some((place, (entry, generation))) = part.waiting.front().copied() {
+            self.check_cancel(&pass.control)?;
+            let byte_limit = match limit {
+                PartLimit::Oldest if part.held > 0 => return Ok(()),
+                PartLimit::Oldest => pass.byte_limit,
+                PartLimit::Share(share) => share.saturating_sub(part.used()),
+            };
+            if byte_limit == 0 {
+                return Ok(());
+            }
+            let caches = part.caches.get_or_insert_with(|| {
+                #[cfg(test)]
+                if let Some(hook) = self.hooks.snapshot.lock().unwrap().as_mut() {
+                    hook();
+                }
+                StoreSyncCaches::new(pass.store)
+            });
+            let request = PrepareSubject {
+                store: pass.store,
+                graph: &entry.graph,
+                subject: entry.subject,
+                byte_limit,
+                generation,
+                control: &pass.control,
+            };
+            let outcome = match (self.prepare_queued_entry(caches, request), limit) {
+                (Err(SearchError::Cancelled), _) => return Err(SearchError::Cancelled),
+                (
+                    Err(SearchError::ItemTooLarge { .. } | SearchError::SourceTooLarge { .. }),
+                    PartLimit::Share(_),
+                ) => return Ok(()),
+                (outcome, _) => outcome,
+            };
+            let outcome = outcome.map(|op| self.ready_update(&op));
+            part.held += outcome.as_ref().map_or(0, |update| update.held);
+            part.outcomes.push((place, outcome));
+            part.waiting.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Makes the document of an update, which costs more than to hand it over.
+    fn ready_update(&self, op: &PreparedDocOp) -> ReadyUpdate {
+        let doc = op.identity();
+        let document = op.resource().map(|doc| self.document(&doc));
+        // A document holds its names once more, as stored values beside the text.
+        let names = doc.graph_iri.len().saturating_add(doc.subject_iri.len());
+        ReadyUpdate {
+            key: (Some(doc.generation), doc.key()),
+            document,
+            held: op.held_bytes().saturating_add(names),
+        }
     }
 
     /// Read one queued subject, with the per-entry failure hook applied first.
