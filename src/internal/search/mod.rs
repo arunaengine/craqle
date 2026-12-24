@@ -713,6 +713,26 @@ struct StageSource {
     bytes: usize,
 }
 
+/// The sources of all staged graphs and the sum of their bytes, which each further graph asks for.
+#[derive(Default)]
+struct StageSources {
+    by_generation: HashMap<GenerationId, Arc<StageSource>>,
+    bytes: usize,
+}
+
+impl StageSources {
+    fn insert(&mut self, generation: GenerationId, source: Arc<StageSource>) {
+        self.remove(&generation);
+        self.bytes = self.bytes.saturating_add(source.bytes);
+        self.by_generation.insert(generation, source);
+    }
+
+    fn remove(&mut self, generation: &GenerationId) {
+        let source = self.by_generation.remove(generation);
+        self.bytes -= source.map_or(0, |source| source.bytes);
+    }
+}
+
 enum StageOutcome {
     Pending(usize),
     Covered(u64),
@@ -793,7 +813,7 @@ pub struct SearchIndex {
     fair_cursor: AtomicU64,
     prepared_bytes: usize,
     work_lock: Mutex<()>,
-    stage_sources: Mutex<HashMap<GenerationId, Arc<StageSource>>>,
+    stage_sources: Mutex<StageSources>,
     damaged: Mutex<RepairIntents>,
     session: [u8; 16],
     #[cfg(test)]
@@ -1441,7 +1461,7 @@ impl SearchIndex {
             fair_cursor: AtomicU64::new(0),
             prepared_bytes,
             work_lock: Mutex::new(()),
-            stage_sources: Mutex::new(HashMap::new()),
+            stage_sources: Mutex::default(),
             damaged: Mutex::new(RepairIntents::default()),
             session: *uuid::Uuid::new_v4().as_bytes(),
             #[cfg(test)]
@@ -1512,7 +1532,7 @@ impl SearchIndex {
             fair_cursor: AtomicU64::new(0),
             prepared_bytes,
             work_lock: Mutex::new(()),
-            stage_sources: Mutex::new(HashMap::new()),
+            stage_sources: Mutex::default(),
             damaged: Mutex::new(RepairIntents::default()),
             session: *uuid::Uuid::new_v4().as_bytes(),
             #[cfg(test)]
@@ -1615,8 +1635,7 @@ impl SearchIndex {
         self.stage_sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .fold(0usize, |bytes, source| bytes.saturating_add(source.bytes))
+            .bytes
     }
 
     /// What one pass may hold, whatever graphs are staged beside it.
@@ -3888,7 +3907,7 @@ impl SearchIndex {
         let resumed = prior.as_ref().filter(|job| {
             let sources = self.stage_sources.lock();
             let sources = sources.unwrap_or_else(PoisonError::into_inner);
-            job.complete || sources.contains_key(&job.generation)
+            job.complete || sources.by_generation.contains_key(&job.generation)
         });
         let stage_target = resumed.map_or(target, |job| job.target);
         let mut job = work.store.begin_search_stage(&StageRequest {
@@ -3917,7 +3936,7 @@ impl SearchIndex {
                 .stage_sources
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            sources.get(&job.generation).cloned()
+            sources.by_generation.get(&job.generation).cloned()
         };
         let source = match source {
             Some(source) => source,

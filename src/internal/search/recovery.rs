@@ -955,6 +955,57 @@ fn staged_graphs_wait() {
     assert_eq!(found(&mut index, "rebuildneedle"), 100);
 }
 
+/// The sum of what staged graphs hold is right after each step that adds or removes one, and starts
+/// anew when the index opens again.
+#[test]
+fn staged_bytes_counted() {
+    let held = |index: &SearchIndex| {
+        let sources = index.stage_sources.lock().unwrap();
+        let bytes = sources.by_generation.values().map(|source| source.bytes);
+        assert_eq!(sources.bytes, bytes.sum::<usize>());
+        sources.by_generation.len()
+    };
+    let dir = tempdir().unwrap();
+    let (mut store, mut index) = first_rebuild(dir.path());
+    Arc::get_mut(&mut index).unwrap().prepared_bytes = 16 * 1_024;
+    let graphs = [0, 1, 2, 3].map(|number| queue_graph(&store, number, number as u64));
+    write_text(&store, &graphs[0], (0, &"word ".repeat(1_000)));
+    let pass = |store: &GraphStore, index: &SearchIndex| {
+        index.drain_queues(store, whole_queue(store)).unwrap();
+        held(index)
+    };
+    // The graph with the too large text is given up, and others are staged together.
+    let staged = (0..4).map(|_| pass(&store, &index)).max();
+    assert!(staged >= Some(2), "{staged:?}");
+    for reopened in [false, true] {
+        let again = GraphId::new("urn:test:held:again");
+        store.create_graph(&again).unwrap();
+        write_needle(&store, &again, 4);
+        store.ensure_reindex(&again).unwrap();
+        while held(&index) == 0 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        {
+            let mut sources = index.stage_sources.lock().unwrap();
+            let (generation, source) = sources.by_generation.iter().next().unwrap();
+            let (generation, source) = (*generation, source.clone());
+            sources.insert(generation, source);
+        }
+        held(&index);
+        if reopened {
+            store.persist().unwrap();
+            drop((store, index));
+            store = Arc::new(GraphStore::open(dir.path().join("store")).unwrap());
+            index = Arc::new(SearchIndex::open(dir.path().join("search")).unwrap());
+            index.bind_store(&store).unwrap();
+            assert_eq!(held(&index), 0);
+        } else {
+            store.delete_graph(&again).unwrap();
+        }
+        assert_eq!((0..8).map(|_| pass(&store, &index)).last(), Some(0));
+    }
+}
+
 /// Runs passes as a flush does it, or says that they never end. A pass may raise the target.
 fn passes_end(index: &SearchIndex, store: &GraphStore, mut target: u64) -> bool {
     (0..60).any(|_| {
