@@ -51,6 +51,11 @@ All notable changes to Craqle are documented here.
   warning in the log. A graph that is left out for such a document is tried again with each later
   change. What was noted this way is tried again once after the update, and when the store opens
   with a larger memory budget than before.
+- The text search finds everything right after a store opens again, also while a too large text is
+  left out. If a graph had been created, deleted or indexed as a whole since then, it found nothing
+  until the index was built anew. The other documents of the graph with that text stayed out until
+  the text was corrected or the store opened once more. The main branch has had this fault since
+  2026-09-23, no release has it.
 - Documents come back into the text search once the unreachable entities of their graph fit the
   memory budget again. Before, each of them stayed out until it changed itself.
 - A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
