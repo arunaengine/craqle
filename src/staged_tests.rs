@@ -365,6 +365,15 @@ fn old_documents_built() {
         )
         .unwrap_err();
     };
+    let (graph, jsonld) = changed("later", &|text| {
+        text["@context"] = "https://w3id.org/ro/crate/9.9/context".into();
+    });
+    let unknown = build(&graph, &jsonld, CraqleRequestDurability::Durable).unwrap_err();
+    assert!(matches!(
+        unknown,
+        CraqleError::RoCrate(crate::RoCrateError::UnknownVersion(_))
+    ));
+    build(&graph, &jsonld, WAL).unwrap();
     for (graph, jsonld) in &old {
         refused(graph, jsonld);
         assert!(!node.contains_graph(graph).unwrap());

@@ -1190,11 +1190,14 @@ impl RoCrateManager {
         let parse_time = parse_started.elapsed();
 
         let encode_started = Instant::now();
-        let context_version = detect_document_version(&value);
+        let known = |version: Result<_, _>| match version {
+            Err(_) if accepted => Ok(None),
+            version => version,
+        };
+        let context_version = known(detect_document_version(&value))?;
         let target = jsonld_triples_limited(graph_id, &value, &options.limits)?;
-        let detected_version = context_version
-            .and_then(|version| validate_crate_version(graph_id, &target, version))
-            .or_else(|error| accepted.then(RoCrateVersion::default).ok_or(error))?;
+        let detected_version =
+            known(validate_crate_version(graph_id, &target, context_version).map(Some))?;
         let document_digest = prepared_triple_digest(&target);
         let encoded_triples = target.len() as u64;
         let license = extract_raw_license(&value);
@@ -1234,7 +1237,7 @@ impl RoCrateManager {
         Ok(PreparedRoCrateDocument {
             graph: graph_id.clone(),
             base,
-            detected_version,
+            detected_version: detected_version.unwrap_or_default(),
             document_digest,
             statistics: PreparedRoCrateStatistics {
                 parse_count: 1,
