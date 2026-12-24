@@ -3046,13 +3046,15 @@ impl CraqleNode {
         self.replication_rejections.load(Ordering::Relaxed)
     }
 
-    /// The rejected records of all graphs that the caller may read.
+    /// The rejected records of all graphs that the caller may read. One without a graph is left
+    /// out, because nobody's right to it can be checked.
     pub fn list_rejected_replication_records(
         &self,
         auth: &dyn Authorizer,
     ) -> Result<Vec<RejectedReplicationRecord>> {
         let mut readable = Vec::new();
-        for record in self.store.replication_rejections()? {
+        let records = self.store.replication_rejections()?;
+        for record in records.into_iter().filter(|record| record.graph.is_some()) {
             match self.authorize_rejection_record(auth, &record, Action::Read) {
                 Ok(()) => readable.push(record),
                 Err(CraqleError::Authorization(AuthorizationError::PermissionDenied {

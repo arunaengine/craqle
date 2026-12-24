@@ -103,8 +103,9 @@ All notable changes to Craqle are documented here.
 - Two policies that are set at the same time get different tags, so all replicas keep the same one.
 - A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
   replaced the same value left both new ones.
-- `list_rejected_replication_records` leaves out graphs that the caller may not read instead of
-  failing with their name. Creating a deleted graph is checked by the last policy of that graph.
+- `list_rejected_replication_records` leaves out records without a graph and graphs that the caller
+  may not read, instead of failing. Creating a deleted graph is checked by the last policy of that
+  graph.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so were the ones
   behind it. Now it stays queued, the next pass begins with it, and only a document that is too

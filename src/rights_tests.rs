@@ -134,6 +134,14 @@ fn write<'a>(graph: &GraphId, jsonld: &'a str, policy: GraphPolicy) -> RoCrateWr
 
 /// Notes the newest record of a graph as rejected, though it can be applied.
 fn reject(node: &CraqleNode, graph: &GraphId) -> (irokle::TopicId, irokle::OpId) {
+    reject_as(node, graph, Some(graph.clone()))
+}
+
+fn reject_as(
+    node: &CraqleNode,
+    graph: &GraphId,
+    noted: Option<GraphId>,
+) -> (irokle::TopicId, irokle::OpId) {
     let topic = node.irokle_topic_id(graph).unwrap().unwrap();
     let record_id = node.graph_heads(ALL, graph).unwrap()[0];
     let record = RejectedReplicationRecord {
@@ -141,7 +149,7 @@ fn reject(node: &CraqleNode, graph: &GraphId) -> (irokle::TopicId, irokle::OpId)
         record_id,
         actor: irokle::ActorId::from_bytes([7; 32]),
         sequence: 1,
-        graph: Some(graph.clone()),
+        graph: noted,
         payload_digest: [0; 32],
         error_kind: CraqleErrorKind::Storage,
         reason: "a failure that is over".to_owned(),
@@ -706,6 +714,22 @@ fn broken_grants_fail() {
                 AuthorizationError::InvalidPattern { .. }
             ))
         ));
+    });
+}
+
+/// A record without a graph keeps nobody from seeing the others.
+#[test]
+fn unbound_records_hidden() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, true);
+        let [bound, unbound] = ["bound", "unbound"].map(|name| with_crate(&node, name));
+        reject(&node, &bound);
+        let (topic, record) = reject_as(&node, &unbound, None);
+        let listed = node.list_rejected_replication_records(ALL).unwrap();
+        let graphs: Vec<_> = listed.into_iter().map(|record| record.graph).collect();
+        assert_eq!(graphs, [Some(bound)]);
+        let single = node.inspect_rejected_replication_record(ALL, topic, record);
+        assert!(matches!(single, Err(CraqleError::SyncInputRejected(_))));
     });
 }
 
