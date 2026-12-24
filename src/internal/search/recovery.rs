@@ -689,6 +689,29 @@ fn pages_follow_on() {
     assert_eq!(index.pin_view().searcher.num_docs(), 200);
 }
 
+/// A pass that takes long goes on with what was queued since, which is read once.
+#[test]
+fn long_pass_continues() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let store = Arc::new(store);
+    write_needles(&store, 0..20);
+    let later = store.clone();
+    let mut first = true;
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            write_needles(&later, 20..50);
+        }
+    }));
+    let mut request = whole_queue(&store);
+    request.control.overlap = Some(Duration::ZERO);
+    let progress = index.drain_queues(&store, request).unwrap();
+    assert_eq!((progress.covered, progress.remaining), (50, false));
+    assert_eq!(found(&mut index, "fullneedle"), 50);
+    assert_eq!(index.pin_view().searcher.num_docs(), 50);
+    assert!(store.drain_fts_queue(100).unwrap().is_empty());
+}
+
 /// Texts and policy of a graph come from one state, also when they change while a pass in several
 /// parts prepares it. So nobody finds an old text by the new policy.
 #[test]

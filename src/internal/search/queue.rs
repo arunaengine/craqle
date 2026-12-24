@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[cfg(feature = "search")]
 use crate::core::EncodedTerm;
@@ -312,9 +313,16 @@ pub(crate) struct QueueBound {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    not(feature = "search"),
+    allow(dead_code, reason = "the search stub drains nothing")
+)]
 pub(crate) struct DrainControl {
     cancelled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// A pass that takes longer than this goes on with work that was queued since, and prepares it
+    /// while the last page is committed. Without it a pass ends with its target.
+    pub(crate) overlap: Option<Duration>,
 }
 
 impl DrainControl {
@@ -322,6 +330,7 @@ impl DrainControl {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             stop,
+            overlap: None,
         }
     }
 

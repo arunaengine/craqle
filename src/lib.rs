@@ -1253,7 +1253,9 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
         };
         let target = target.max(certified.unwrap_or(0));
         // One caller abandoning its wait must not cancel shared indexing work.
-        let control = search::queue::DrainControl::with_stop(ctx.stopping.clone());
+        let mut control = search::queue::DrainControl::with_stop(ctx.stopping.clone());
+        // Whoever flushes waits for the end of a pass.
+        control.overlap = selected.is_none().then_some(ctx.rest.limit);
         let started = Instant::now();
         let progress = drain_search_slice(
             &ctx,

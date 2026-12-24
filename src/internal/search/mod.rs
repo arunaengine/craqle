@@ -11,7 +11,8 @@ use std::path::Path;
 #[cfg(test)]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
+use std::time::Instant;
 
 use tantivy::SegmentReader;
 use tantivy::TERMINATED;
@@ -180,6 +181,8 @@ struct DrainPass<'a> {
     progress: DrainProgress,
     byte_limit: usize,
     advanced: bool,
+    /// Whether the first page of subjects began at the front of the queue.
+    from_front: Option<bool>,
 }
 
 struct GraphWork<'a> {
@@ -1061,8 +1064,20 @@ struct SubjectPage<'a> {
     updates: Vec<(ReadyUpdate, DirtySubject)>,
     /// Whether the store holds failures of earlier passes.
     failed: bool,
-    more: bool,
+    end: PageEnd,
     _guards: Vec<MutexGuard<'a, ()>>,
+}
+
+/// Where a page of queued subjects ends.
+#[derive(Clone, Copy, Default)]
+enum PageEnd {
+    /// The queue goes on behind it.
+    More,
+    /// Entries that found no room lie in it, among those that are still taken off the queue.
+    #[default]
+    Left,
+    /// It holds the last entry, if there is one.
+    Last(Option<QueueCursor>),
 }
 
 /// A queued subject and the generation of its graph that gets the text.
@@ -2869,6 +2884,7 @@ impl SearchIndex {
             },
             byte_limit: self.work_bytes(),
             advanced: false,
+            from_front: None,
         };
 
         pass.byte_limit = self.work_bytes();
@@ -3306,35 +3322,62 @@ impl SearchIndex {
         self.stage_page(&work, bound)
     }
 
-    /// Apply the queued per-subject updates. While one page is committed and taken off the queue,
-    /// the next one is prepared.
+    /// Apply the queued per-subject updates, page by page. The next page may begin while the last
+    /// one is committed and taken off the queue.
     fn drain_dirty_subjects(&self, pass: &mut DrainPass<'_>) -> Result<()> {
-        let mut covered = Vec::new();
-        for _ in 0..SUBJECT_PAGES {
-            let settled = covered;
-            let store = pass.store;
-            let (outcome, page) = std::thread::scope(|scope| {
-                let settling = (!settled.is_empty())
-                    .then(|| scope.spawn(|| self.settle_subjects(store, &settled)));
-                let page = self.prepare_page(pass);
-                let outcome = settling.map(|settling| {
-                    let outcome = settling.join();
-                    outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        let store = pass.store;
+        let mut begun = Instant::now();
+        let mut page = self.prepare_page(pass)?;
+        for number in 1..=SUBJECT_PAGES {
+            let end = page.end;
+            let covered = self.apply_page(pass, page)?;
+            let next = std::thread::scope(|scope| {
+                let (settled, running) = mpsc::channel::<()>();
+                let settling = scope.spawn(|| {
+                    let _settled = settled;
+                    self.settle_subjects(store, &covered)
                 });
-                (outcome.unwrap_or(Ok(())), page)
-            });
-            outcome?;
-            pass.progress.covered += settled.len();
-            let page = page?;
-            let more = page.more;
-            covered = self.apply_page(pass, page)?;
-            if !more {
-                break;
+                let follows =
+                    number < SUBJECT_PAGES && self.page_follows(pass, (end, begun, running));
+                begun = Instant::now();
+                let next = follows.then(|| self.prepare_page(pass));
+                let outcome = settling.join();
+                outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                next.transpose()
+            })?;
+            pass.progress.covered += covered.len();
+            match next {
+                Some(next) => page = next,
+                None => break,
             }
         }
-        self.settle_subjects(pass.store, &covered)?;
-        pass.progress.covered += covered.len();
         Ok(())
+    }
+
+    /// Whether the next page begins while the last one, which ended at `end`, is settled.
+    fn page_follows(
+        &self,
+        pass: &mut DrainPass<'_>,
+        (end, begun, running): (PageEnd, Instant, mpsc::Receiver<()>),
+    ) -> bool {
+        let last = match end {
+            PageEnd::More => return true,
+            PageEnd::Left => return false,
+            PageEnd::Last(last) => last,
+        };
+        let Some(limit) = pass.control.overlap else {
+            return false;
+        };
+        let wait = limit.saturating_sub(begun.elapsed());
+        if running.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return false;
+        }
+        // The page takes so long that what came since begins behind its last entry.
+        let queued = pass.store.queued_token();
+        pass.bound.max_token = pass.bound.max_token.map(|token| token.max(queued));
+        let cursors = self.scan_cursors.lock();
+        cursors.unwrap_or_else(PoisonError::into_inner).subjects = last;
+        true
     }
 
     /// Commits the index and only then takes the entries off the queue.
@@ -3355,11 +3398,14 @@ impl SearchIndex {
         });
         let started = scan.after.is_some();
         let page = pass.store.scan_fts_subjects(&scan)?;
-        pass.progress.remaining |= self.save_scan(ScanSave {
+        let wrapped = self.save_scan(ScanSave {
             kind: QueueKind::Subject,
             page: &page,
             started,
         });
+        // Pages that go on from the front of the queue leave nothing behind them.
+        let from_front = *pass.from_front.get_or_insert(!started);
+        pass.progress.remaining |= wrapped && !from_front;
         pass.progress.rows_read = pass.progress.rows_read.saturating_add(page.rows);
         pass.progress.queue_bytes = pass.progress.queue_bytes.saturating_add(page.bytes);
         pass.progress.remaining |= page.remaining;
@@ -3464,8 +3510,11 @@ impl SearchIndex {
         Ok(SubjectPage {
             updates,
             failed,
-            // Entries that found no room lie among those that the next page would read again.
-            more: page.remaining && !left,
+            end: match (left, page.remaining) {
+                (true, _) => PageEnd::Left,
+                (false, true) => PageEnd::More,
+                (false, false) => PageEnd::Last(page.next),
+            },
             _guards: rebuild_guards,
         })
     }
