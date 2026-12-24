@@ -859,6 +859,55 @@ fn unlisted_graphs_passed() {
     }
 }
 
+/// A graph that fails in each pass keeps no other out whose text was queued at the same time.
+#[test]
+fn tied_subjects_progress() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    index.hooks.parts.store(2, Ordering::SeqCst);
+
+    let first = GraphId::new(RAW_GRAPH);
+    let part = |g: &GraphId| GenerationView::part_of(g.as_str()) % 2;
+    let second = (0..)
+        .map(|n| GraphId::new(&format!("urn:test:other:{n}")))
+        .find(|g| part(g) != part(&first))
+        .unwrap();
+    store.create_graph(&second).unwrap();
+
+    write_needle(&store, &first, 0);
+    store.catch_up_index().unwrap();
+    let old = store.drain_fts_queue(1).unwrap();
+    let text = format!("healthyneedle {}", "word ".repeat(260));
+    write_text(&store, &second, (1, &text));
+    write_text(&store, &first, (0, &text));
+    store.catch_up_index().unwrap();
+    store.acknowledge_fts_queue(&old).unwrap();
+
+    let page = store
+        .scan_fts_subjects(&QueueScan {
+            after: None,
+            max_token: None,
+            row_limit: 2,
+            byte_limit: 2_048,
+        })
+        .unwrap();
+    let rows = page.entries;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].tokens.oldest, rows[1].tokens.oldest);
+
+    let names = (0..3).map(|n| format!("urn:test:orphan:{n}")).collect();
+    let diagnostics = crate::GraphDiagnostics::from_orphaned_entities(names);
+    store
+        .set_graph_diagnostics(&rows[0].graph, &diagnostics)
+        .unwrap();
+
+    for _ in 0..4 {
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+    }
+    assert_eq!(found(&mut index, "healthyneedle"), 1);
+}
+
 /// The unreachable entities of a graph have the same room whichever document asks for them first, so
 /// one with a long name keeps no other out.
 #[test]

@@ -3678,10 +3678,17 @@ impl SearchIndex {
             parts[part_of(entry.0)].waiting.push_back((place, *entry));
         }
         parts.swap(0, part_of(oldest.0));
+        // The oldest text has the whole budget, so only its own size makes it too large. When all
+        // texts of its part fail, the next part has it.
+        for next in 0..count {
+            parts.swap(0, next);
+            self.prepare_part(pass, (&mut parts[0], PartLimit::Oldest))?;
+            if parts[0].held > 0 {
+                break;
+            }
+        }
         let (own, others) = parts.split_at_mut(1);
         let own = &mut own[0];
-        // The oldest text has the whole budget, so only its own size makes it too large.
-        self.prepare_part(pass, (&mut *own, PartLimit::Oldest))?;
         let used = own.used();
         let share = limit.saturating_sub(used) / count;
         std::thread::scope(|scope| {
