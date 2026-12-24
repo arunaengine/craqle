@@ -244,8 +244,12 @@ fn reads_match_policy() {
                     change: hide_secret,
                 };
                 let answer = read(&node, &graph, &auth);
+                if let Err(error) = &answer {
+                    assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{name}");
+                }
                 if auth.checks.into_inner() < at {
-                    assert!(at > 1 || !exists, "{name} asked for no right");
+                    // Nothing came between, so whoever has the right gets an answer.
+                    assert!((at > 1 && answer.is_ok()) || !exists, "{name}: {answer:?}");
                     break;
                 }
                 if answer.is_ok_and(|text| text.contains("secretword")) {
