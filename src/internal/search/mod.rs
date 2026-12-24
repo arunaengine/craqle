@@ -1669,7 +1669,7 @@ impl SearchIndex {
         store: &GraphStore,
         input: FailureInput<'_>,
     ) -> Result<Option<DrainFailure>> {
-        let Some(state) = store.fts_failure(input.id)? else {
+        let Some(mut state) = store.fts_failure(input.id)? else {
             return Ok(None);
         };
         if state.target != input.target {
@@ -1682,7 +1682,7 @@ impl SearchIndex {
                 graph: state.id.graph.clone(),
             };
             let stage = store.search_stage(&request)?;
-            store.quarantine_search_failure(&StageFailure {
+            state = store.quarantine_search_failure(&StageFailure {
                 index_id: self.index_id,
                 state: state.clone(),
                 job: stage.clone(),
@@ -1720,7 +1720,7 @@ impl SearchIndex {
         let delay = RETRY_BASE_MS
             .saturating_mul(1u64 << shift)
             .min(RETRY_MAX_MS);
-        let state = RetryState {
+        let mut state = RetryState {
             id: failed.input.id.clone(),
             owed_from: failed.input.owed_from,
             target: failed.input.target,
@@ -1739,7 +1739,7 @@ impl SearchIndex {
                 graph: state.id.graph.clone(),
             };
             let stage = store.search_stage(&request)?;
-            store.quarantine_search_failure(&StageFailure {
+            state = store.quarantine_search_failure(&StageFailure {
                 index_id: self.index_id,
                 state: state.clone(),
                 job: stage.clone(),
@@ -1753,7 +1753,7 @@ impl SearchIndex {
         } else {
             store.set_fts_failure(&state)?;
         }
-        if permanent {
+        if state.retry_at_ms == u64::MAX {
             tracing::warn!(
                 graph = %state.id.graph,
                 kind = ?state.id.kind,
