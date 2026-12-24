@@ -631,6 +631,34 @@ fn corrected_graph_indexed() {
     }
 }
 
+/// A text that was too large is indexed once the store opens with a budget that has room for it.
+#[test]
+fn larger_budget_retries() {
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new(RAW_GRAPH);
+    let open = |kibibytes: u64| {
+        let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(kibibytes << 10);
+        let folder = dir.path().join("store");
+        let store =
+            GraphStore::open_with_budget(folder, fjall::PersistMode::Buffer, memory).unwrap();
+        let index = SearchIndex::open_with_budget(dir.path().join("search"), memory).unwrap();
+        index.bind_store(&store).unwrap();
+        (store, index)
+    };
+    let (store, index) = open(16);
+    store.create_graph(&graph).unwrap();
+    write_needle(&store, &graph, 0);
+    crate::flush_search_queue(&store, &index).unwrap();
+    write_text(&store, &graph, (1, &"word ".repeat(1_000)));
+    crate::flush_search_queue(&store, &index).unwrap_err();
+    store.persist().unwrap();
+    drop((store, index));
+
+    let (store, index) = open(256);
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(index.search("word", 8).unwrap().len(), 1);
+}
+
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
 fn unaddressed(dir: &Path) -> (GraphStore, SearchIndex) {
     let (store, index) = settled(dir);
