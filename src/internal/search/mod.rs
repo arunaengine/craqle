@@ -402,19 +402,37 @@ struct SortedDocs {
 #[derive(Clone, Debug)]
 struct KeyedDocs {
     field: Field,
-    prefixes: Arc<Vec<Vec<u8>>>,
+    /// Each with the generation that all its documents have, if that is known.
+    prefixes: Arc<Vec<(Option<GenerationId>, Vec<u8>)>>,
 }
 
 impl KeyedDocs {
     fn new(field: Field, prefixes: Vec<Vec<u8>>) -> Box<Self> {
-        let prefixes = Arc::new(prefixes);
+        let prefixes = prefixes.into_iter().map(|prefix| (None, prefix));
+        let prefixes = Arc::new(prefixes.collect());
+        Box::new(Self { field, prefixes })
+    }
+
+    /// The documents of subjects, given by their keys.
+    fn of_subjects(field: Field, keys: Vec<(Option<GenerationId>, Vec<u8>)>) -> Box<Self> {
+        let prefixes = Arc::new(keys);
         Box::new(Self { field, prefixes })
     }
 
     fn docs(&self, reader: &SegmentReader) -> tantivy::Result<Vec<DocId>> {
+        // Graphs that are new have higher generations than all segments before them. This spares
+        // looking for each of their subjects in each segment.
+        let generations = reader.fast_fields().column_opt::<u64>(GENERATION_FIELD)?;
+        let generations = generations
+            .filter(|column| column.get_cardinality().is_full())
+            .map(|column| column.min_value()..=column.max_value());
+        let wanted = self.prefixes.iter().filter(|(generation, _)| {
+            let known = generations.as_ref().zip(*generation);
+            known.is_none_or(|(held, generation)| held.contains(&generation.0))
+        });
         let index = reader.inverted_index(self.field)?;
         let mut docs = Vec::new();
-        for prefix in self.prefixes.iter() {
+        for (_, prefix) in wanted {
             let mut keys = index.terms().range().ge(prefix).into_stream()?;
             while keys.advance() && keys.key().starts_with(prefix) {
                 let kind = IndexRecordOption::Basic;
@@ -969,6 +987,32 @@ enum PreparedDocOp {
 }
 
 impl PreparedDocOp {
+    fn identity(&self) -> &DocIdentity {
+        match self {
+            Self::Delete { doc } | Self::Upsert { doc, .. } => doc,
+        }
+    }
+
+    /// The document to add once earlier ones with its key are removed.
+    fn resource(&self) -> Option<ResourceDoc<'_>> {
+        let Self::Upsert {
+            doc,
+            all_text,
+            policy,
+        } = self
+        else {
+            return None;
+        };
+        Some(ResourceDoc {
+            graph_id: &doc.graph_iri,
+            subject_iri: &doc.subject_iri,
+            generation: doc.generation,
+            all_text: all_text.as_deref(),
+            policy,
+            delete_existing: false,
+        })
+    }
+
     /// Retained identity and text charged against the pass byte budget.
     fn held_bytes(&self) -> usize {
         match self {
@@ -986,6 +1030,12 @@ struct DocIdentity {
     graph_iri: String,
     subject_iri: String,
     generation: GenerationId,
+}
+
+impl DocIdentity {
+    fn key(&self) -> Vec<u8> {
+        doc_key(&self.graph_iri, self.generation, &self.subject_iri)
+    }
 }
 
 /// Store reads needed to prepare one subject's index update.
@@ -2140,11 +2190,18 @@ impl SearchIndex {
     /// Add `doc` to the index, optionally replacing the document with the same
     /// `(graph, subject)` key first.
     fn add_document(&self, writer: &mut IndexWriter, doc: ResourceDoc<'_>) -> Result<()> {
-        let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
         if doc.delete_existing {
+            let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
             writer.delete_term(Term::from_field_bytes(self.f_doc_key, &key));
         }
+        writer.add_document(self.document(&doc))?;
+        self.write_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 
+    /// The indexed form of `doc`.
+    fn document(&self, doc: &ResourceDoc<'_>) -> TantivyDocument {
+        let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
         let mut all_text_parts: Vec<&str> = vec![doc.graph_id, doc.subject_iri];
         if let Some(extra) = doc.all_text {
             all_text_parts.push(extra);
@@ -2164,10 +2221,7 @@ impl SearchIndex {
         let stable = stable_hit_key(doc.graph_id, doc.subject_iri);
         document.add_bytes(self.f_stable_key, &stable);
         document.add_text(self.f_all_text, &all_text);
-
-        writer.add_document(document)?;
-        self.write_epoch.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        document
     }
 
     /// Full-text search across all graphs.
@@ -3405,26 +3459,10 @@ impl SearchIndex {
     }
 
     fn apply_prepared_op(&self, writer: &mut IndexWriter, op: &PreparedDocOp) -> Result<()> {
-        match op {
-            PreparedDocOp::Delete { doc } => {
-                self.delete_doc(writer, doc);
-                Ok(())
-            }
-            PreparedDocOp::Upsert {
-                doc,
-                all_text,
-                policy,
-            } => self.add_document(
-                writer,
-                ResourceDoc {
-                    graph_id: &doc.graph_iri,
-                    subject_iri: &doc.subject_iri,
-                    generation: doc.generation,
-                    all_text: all_text.as_deref(),
-                    policy,
-                    delete_existing: true,
-                },
-            ),
+        self.delete_doc(writer, op.identity());
+        match op.resource() {
+            Some(doc) => self.add_document(writer, doc),
+            None => Ok(()),
         }
     }
 
@@ -4139,10 +4177,7 @@ impl SearchIndex {
     }
 
     fn delete_doc(&self, writer: &mut IndexWriter, doc: &DocIdentity) {
-        writer.delete_term(Term::from_field_bytes(
-            self.f_doc_key,
-            &doc_key(&doc.graph_iri, doc.generation, &doc.subject_iri),
-        ));
+        writer.delete_term(Term::from_field_bytes(self.f_doc_key, &doc.key()));
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
