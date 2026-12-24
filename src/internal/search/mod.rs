@@ -1701,7 +1701,11 @@ impl SearchIndex {
                 let stale_dead = !row.live
                     && row.active.is_some()
                     && row.delete_owed.is_none_or(|owed| owed <= target);
-                if row.wrong_index || old_debt || missing_live || stale_dead {
+                // A graph that came or went just now is no damage while its work is on its way.
+                let unsettled = old_debt || missing_live || stale_dead;
+                if row.wrong_index
+                    || valid && unsettled && !store.search_work_follows(&row.graph)?
+                {
                     valid = false;
                 }
                 if let Some(generation) = row.active {

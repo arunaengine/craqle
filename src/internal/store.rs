@@ -11107,6 +11107,24 @@ impl GraphStore {
         Ok(stored)
     }
 
+    /// Whether the search work of a graph is queued or will be, or the graph is empty.
+    #[cfg(feature = "search")]
+    pub(crate) fn search_work_follows(&self, graph: &GraphId) -> Result<bool> {
+        let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        // Work that waits for the index gets its place in the queue only then.
+        let view = self.graph_view(graph);
+        if self.view_waits(&view)? {
+            return Ok(true);
+        }
+        let holds = |key: [u8; 17]| view.snapshot.contains_key(&self.graphs, key);
+        let subjects = view.snapshot.prefix(&self.graphs, graph_dirty_scope(graph));
+        let quads = view.snapshot.prefix(&self.quads, graph.to_be_bytes());
+        Ok(holds(graph_reindex_key(graph))?
+            || holds(graph_delete_key(graph))?
+            || subjects.has_row()?
+            || holds(graph_meta_key(graph))? && !quads.has_row()?)
+    }
+
     #[cfg(feature = "search")]
     pub(crate) fn scan_search_manifest(
         &self,

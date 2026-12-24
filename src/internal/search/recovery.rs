@@ -1308,6 +1308,47 @@ fn joined_work_drained() {
     }
 }
 
+/// Graphs that come or go while the first rebuild ends fail no flush and are settled later,
+/// whether or not the index worker gave their work a place in the queue yet.
+#[test]
+fn late_changes_settled() {
+    let late = GraphId::new("urn:test:late");
+    let first = GraphId::new(RAW_GRAPH);
+    let mut failed = Vec::new();
+    for (name, waits, expected) in [
+        ("empty", false, 1),
+        ("created", false, 2),
+        ("created", true, 2),
+        ("deleted", false, 0),
+        ("deleted", true, 0),
+    ] {
+        let dir = tempdir().unwrap();
+        let (store, index) = first_rebuild(dir.path());
+        let target = drain_all(&index, &store);
+        store.pause_index_worker(true);
+        let worker = waits.then(|| crate::store::IndexWorker::start(store.clone()));
+        match name {
+            "deleted" => store.delete_graph(&first).unwrap(),
+            _ => store.create_graph(&late).unwrap(),
+        }
+        if name == "created" {
+            write_needle(&store, &late, 1);
+        }
+        let ended = index.complete_coverage(&store, target);
+        failed.extend(ended.err().map(|error| (name, waits, error)));
+        // Opening the store again now builds nothing anew.
+        assert_eq!(index.bind_store(&store).unwrap(), None, "{name}");
+        let target = drain_all(&index, &store);
+        let ended = index.complete_coverage(&store, target);
+        failed.extend(ended.err().map(|error| (name, waits, error)));
+        let hits = ["rebuildneedle0", "rebuildneedle1"].map(|needle| index.search(needle, 8));
+        let hits: usize = hits.into_iter().map(|hits| hits.unwrap().len()).sum();
+        assert_eq!(expected, hits, "{name}");
+        drop(worker);
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
 /// Indexes one crate, then adds a matching document with no scope, key, or identity.
 fn unaddressed_node(dir: &Path) -> (crate::CraqleNode, Vec<(String, String)>) {
     let graph = GraphId::new("urn:test:unaddressed");
