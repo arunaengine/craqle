@@ -3715,6 +3715,7 @@ impl SearchIndex {
             if parts[0].held > 0 {
                 break;
             }
+            parts[0].caches = None;
         }
         let (own, others) = parts.split_at_mut(1);
         let own = &mut own[0];

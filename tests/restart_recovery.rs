@@ -262,7 +262,8 @@ fn older_index_replaced() {
     };
     let expected = ["first", "second", "third"].map(|name| format!("urn:fixture:{name}"));
     let node = open();
-    node.flush_search_updates().unwrap_err();
+    let left_out = node.flush_search_updates().unwrap_err();
+    assert_eq!(left_out.kind(), craqle::CraqleErrorKind::QueryLimit);
     assert_eq!(quokka_hits(&node, &writer_auth()), expected);
     drop(node);
 
