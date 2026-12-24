@@ -46,6 +46,9 @@ All notable changes to Craqle are documented here.
   longer show content that was stored with a stricter policy after the right was checked.
 - `shacl_bindings` and `shacl_binding_statuses` check the right again if the policy of the data
   graph changed while they read.
+- `compile_shacl`, `compile_rocrate_policy` and `bind_shacl` check the right to the rules and to
+  everything they import before they answer, also when they answer with an error. Before, only the
+  rules and their direct imports were checked ahead of an error.
 - `prepare_rocrate_document` answers `StalePreparedState` if the policy of the graph changed after
   the right was checked, so a prepared document holds nothing the caller may not read.
 - A SPARQL update finds its changes again if its graph changed while it waited, within the deadline
