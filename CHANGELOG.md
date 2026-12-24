@@ -37,6 +37,9 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
+  right that was withdrawn while they waited for it no longer counts.
+- Two policies that are set at the same time get different tags, so all replicas keep the same one.
 - Reconciliation no longer fails with an expired cursor after a local topic reset that keeps
   the genesis, once the topic again holds every own record the cursor consumed. It resets the
   cursor to the start of the new epoch and replays the topic; records the graph already holds

@@ -2663,12 +2663,13 @@ impl CraqleNode {
     /// authorization after it through the commit.
     fn lock_graph(&self, graph: &GraphId) -> store::GraphWriteGuard<'_> {
         #[cfg(test)]
-        if let Some(hook) = self
+        let hook = self
             .before_graph_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
             hook(self);
         }
         self.store.graph_write_guard(graph)
@@ -3493,6 +3494,7 @@ impl CraqleNode {
         if write.durability.publishes_irokle() {
             self.reconcile_pending(write.graph);
         }
+        let _write = self.lock_graph(write.graph);
         self.ensure_policy_action(write.graph, &policy, auth, Action::Write)?;
         if !write.durability.persists_fjall() {
             self.persist_policy(PolicyWrite { policy, ..write })?;
@@ -4445,6 +4447,7 @@ impl CraqleNode {
 
     pub fn delete_graph(&self, auth: &dyn Authorizer, graph: &GraphId) -> Result<()> {
         self.reconcile_pending(graph);
+        let _write = self.lock_graph(graph);
         self.ensure_graph_action(graph, auth, Action::Write)?;
         self.delete_authorized(graph)
     }
