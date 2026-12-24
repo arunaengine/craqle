@@ -68,6 +68,8 @@ All notable changes to Craqle are documented here.
 - `create_crate` for a graph that somebody created or filled meanwhile fails with
   `StalePreparedState` instead of adding to that content.
 - A search rebuild commits the index once per pass instead of once per subject.
+- A rebuild of the text index ends also while others write without a pause. What is written during
+  the rebuild is found once it has ended, or once it waits for a graph that cannot be indexed.
 - The text index finds documents by short hashes of their graph and subject instead of four long
   names, and the search worker reads its queue in sorted pages. A small document costs more than
   a third less processor time there.
