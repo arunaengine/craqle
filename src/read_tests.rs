@@ -410,6 +410,21 @@ fn broken_grants_fail() {
     ));
 }
 
+/// A record without a graph keeps nobody from seeing the others.
+#[test]
+fn unbound_records_hidden() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, true);
+    let [bound, unbound] = ["bound", "unbound"].map(|name| with_crate(&node, name));
+    reject(&node, &bound, true);
+    let (topic, record) = reject(&node, &unbound, false);
+    let listed = node.list_rejected_replication_records(ALL).unwrap();
+    let graphs: Vec<_> = listed.into_iter().map(|record| record.graph).collect();
+    assert_eq!(graphs, [Some(bound)]);
+    let single = node.inspect_rejected_replication_record(ALL, topic, record);
+    assert!(matches!(single, Err(CraqleError::SyncInputRejected(_))));
+}
+
 /// Rules are bound only by those who may read them at the commit.
 #[test]
 #[cfg(feature = "shacl-core")]
