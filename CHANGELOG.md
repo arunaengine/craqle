@@ -70,6 +70,8 @@ All notable changes to Craqle are documented here.
   deleted before or are deleted meanwhile. Flushes could fail with `CorruptDerivedData` there.
 - A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
   graphs hold all the memory that the budget allows for them, also if they are deleted meanwhile.
+- While a text index is first built, a flush no longer waits for each later change of a graph that
+  cannot be indexed. It ends with the error of that graph.
 - When a graph that is indexed as a whole fails, for example at a too large text, and changes at that
   moment, the search no longer finds texts that were removed from it. What the failed try had
   indexed was published with the next one. The main branch has had this fault since 2026-12-24, no

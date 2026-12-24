@@ -1408,6 +1408,34 @@ fn earlier_flush_ends() {
     assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
 }
 
+/// A graph that fails and is queued again meanwhile makes no flush wait for the later change.
+#[test]
+fn failed_rebuild_bound() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = first_rebuild(dir.path());
+    Arc::get_mut(&mut index).unwrap().prepared_bytes = 16 * 1_024;
+    let graph = GraphId::new(RAW_GRAPH);
+    write_text(&store, &graph, (1, &"word ".repeat(1_000)));
+    index.drain_queues(&store, whole_queue(&store)).unwrap();
+
+    let target = store.current_dirty_token();
+    let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let mut batch = store.new_batch();
+    store.enqueue_fts_reindex(&mut batch, term).unwrap();
+    store.commit(batch).unwrap();
+
+    // A pass takes one text of the graph, so the one that is too large fails in a later pass.
+    let progress = (0..8)
+        .map(|_| {
+            let mut request = whole_queue(&store);
+            request.bound.max_token = Some(target);
+            index.drain_queues(&store, request).unwrap()
+        })
+        .find(|progress| !progress.failures.is_empty())
+        .unwrap();
+    assert!(progress.recovery.is_none_or(|next| next <= target));
+}
+
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
 fn unaddressed(dir: &Path) -> (GraphStore, SearchIndex) {
     let (store, index) = settled(dir);
