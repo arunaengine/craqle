@@ -2976,15 +2976,13 @@ impl SearchIndex {
                 pass.progress.failures.push(failure);
                 continue;
             }
-            if pass
-                .store
-                .search_stage(&GenerationRequest {
-                    index_id: self.index_id,
-                    graph: entry.graph.clone(),
-                })?
-                .is_some()
-            {
-                pass.progress.remaining = true;
+            let request = GenerationRequest {
+                index_id: self.index_id,
+                graph: entry.graph.clone(),
+            };
+            if let Some(stage) = pass.store.search_stage(&request)? {
+                // The stage may have begun after the flush, which then covers it too.
+                pass.cover_until(stage.target);
                 continue;
             }
             if rebuild_pending && self.active_generation(entry.graph.as_str()).is_none() {

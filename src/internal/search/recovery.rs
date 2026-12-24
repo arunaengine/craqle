@@ -688,6 +688,20 @@ fn larger_budget_retries() {
     assert_eq!(index.search("word", 8).unwrap().len(), 1);
 }
 
+/// A flush ends although its graph is staged for work that came after the flush.
+#[test]
+fn earlier_flush_ends() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let graph = GraphId::new(RAW_GRAPH);
+    write_needle(&store, &graph, 0);
+    let target = store.current_dirty_token();
+    store.ensure_reindex(&graph).unwrap();
+    index.drain_queues(&store, whole_queue(&store)).unwrap();
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+    assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
+}
+
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
 fn unaddressed(dir: &Path) -> (GraphStore, SearchIndex) {
     let (store, index) = settled(dir);
