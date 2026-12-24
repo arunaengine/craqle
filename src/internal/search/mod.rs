@@ -3512,6 +3512,11 @@ impl SearchIndex {
         let graphs: HashSet<&GraphId> = ready.iter().map(|entry| &entry.graph).collect();
         let graphs: Vec<GraphId> = graphs.into_iter().cloned().collect();
         let switches = (pass.store).ensure_search_generations(self.index_id, &graphs)?;
+        if switches.len() < graphs.len() {
+            // Settling the deletion takes the entries of its graph off the queue. If that fails, the
+            // pass fails too instead of being repeated at once.
+            pass.store.catch_up_index()?;
+        }
         let changes = switches.iter();
         self.set_generations(changes.map(|switch| (switch.graph.as_str(), switch.active)));
         let generations = switches.into_iter();

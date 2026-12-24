@@ -11443,7 +11443,7 @@ impl GraphStore {
     }
 
     #[cfg(feature = "search")]
-    /// The active generation of each graph. Those without one get it in one commit for all.
+    /// The active generation of each graph that exists. Those without one get it in one commit.
     pub(crate) fn ensure_search_generations(
         &self,
         index_id: [u8; 16],
@@ -11455,7 +11455,7 @@ impl GraphStore {
         let mut replaced = Vec::with_capacity(graphs.len());
         for graph in graphs {
             if !self.contains_graph(graph)? || self.graph_tombstoned(graph)? {
-                return Err(StoreError::GraphNotFound(graph.to_string()));
+                continue;
             }
             let stored = self.stored_generation(graph)?;
             let listed = stored.as_ref().filter(|stored| stored.index_id == index_id);

@@ -1076,6 +1076,57 @@ fn earlier_flush_ends() {
     assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
 }
 
+/// Deletes a graph and leaves the queue row of the deletion to whoever comes next.
+fn delete_unsettled(store: &GraphStore, graph: &GraphId) {
+    let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let mut change = store.begin_change([term].into()).unwrap();
+    let mut tx = store.database().transaction().unwrap();
+    let deleted = change.lend((store, &mut tx), |view| view.delete_graph(graph));
+    deleted.unwrap();
+    tx.commit().unwrap();
+    let _ = change.publish();
+}
+
+/// A deletion that the queue does not show yet holds up neither other graphs nor a flush for
+/// work before it. If it cannot be queued, a pass fails instead of asking for the next at once.
+#[test]
+fn unsettled_deletion_passes() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let graphs = ["kept", "first", "second"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+    for (number, graph) in graphs.iter().enumerate() {
+        store.create_graph(graph).unwrap();
+        write_needle(&store, graph, number as u64);
+    }
+    let hits = |number: usize| {
+        let query = format!("rebuildneedle{number}");
+        index.search(&query, 8).unwrap().len()
+    };
+    let [_, first, second] = &graphs;
+    let target = store.current_dirty_token();
+    let one_pass = |target: u64| {
+        let bound = QueueBound {
+            chunk: 500,
+            max_token: Some(target),
+        };
+        let control = DrainControl::default();
+        index.drain_queues(&store, DrainRequest { bound, control })
+    };
+    delete_unsettled(&store, first);
+    one_pass(target).unwrap();
+    assert_eq!([0, 1, 2].map(hits), [1, 0, 1]);
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+
+    write_needle(&store, second, 3);
+    let target = store.current_dirty_token();
+    delete_unsettled(&store, second);
+    store.arm_index_failure(0);
+    assert!(one_pass(target).is_err());
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+    drain_all(&index, &store);
+    assert_eq!([0, 1, 2, 3].map(hits), [1, 0, 0, 0]);
+}
+
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
 fn unaddressed(dir: &Path) -> (GraphStore, SearchIndex) {
     let (store, index) = settled(dir);
