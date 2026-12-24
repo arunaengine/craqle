@@ -39,6 +39,8 @@ All notable changes to Craqle are documented here.
 
 - `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
   right that was withdrawn while they waited for it no longer counts.
+- `reconcile_graph`, the calls that retry, acknowledge or delete a rejected record and the repair of
+  a topic cursor also check the right when they have the graph.
 - Two policies that are set at the same time get different tags, so all replicas keep the same one.
 - Exports, `describe_subject`, search results with properties, plans, validations and previews no
   longer show content that was stored with a stricter policy after the right was checked.

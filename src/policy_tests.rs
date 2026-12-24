@@ -5,10 +5,12 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use crate::read_tests::reject;
 use crate::{
     Action, AllowAllAuthorizer, AuthorizationError, CraqleErrorKind, CraqleIrokleOptions,
-    CraqleNode, CraqleOptions, EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange,
-    QueryOptions, QueryRequest, QueryResults, Result, SearchStorage, vocab,
+    CraqleNode, CraqleOptions, EncodedTerm, GraphId, GraphPolicy, GraphReplicaSnapshot,
+    MaterializedQuadChange, MutationId, QueryOptions, QueryRequest, QueryResults, ReconcileRequest,
+    ReconcileSource, RepairMode, Result, SearchStorage, vocab,
 };
 
 const ALLOWED: &str = "urn:test:policy:allowed";
@@ -251,20 +253,77 @@ fn each_node(check: impl Fn(&CraqleNode, &GraphId)) {
     }
 }
 
-/// A right that ends while a deletion or a new policy waits for the graph does not count.
+/// Asks to replace a graph by an empty one.
+fn repair(node: &CraqleNode, graph: &GraphId, mode: RepairMode) -> ReconcileRequest {
+    let empty = node.graph_snapshot(&GraphId::new("urn:test:policy:absent"));
+    let snapshot = GraphReplicaSnapshot {
+        graph: graph.clone(),
+        ..empty.unwrap()
+    };
+    ReconcileRequest {
+        id: MutationId::new(),
+        graph: graph.clone(),
+        mode,
+        source: ReconcileSource::HealthySnapshot {
+            source: "peer".to_owned(),
+            digest: *blake3::hash(&postcard::to_allocvec(&snapshot).unwrap()).as_bytes(),
+            snapshot,
+        },
+    }
+}
+
+type Call = fn(&CraqleNode, &GraphId, &dyn crate::Authorizer) -> Result<()>;
+
+/// Calls that wait for a graph, and whether they need Irokle.
+const CALLS: &[(&str, bool, Call)] = &[
+    ("delete_graph", false, |node, graph, auth| {
+        node.delete_graph(auth, graph)
+    }),
+    ("set_graph_policy", false, |node, graph, auth| {
+        node.set_graph_policy(auth, graph, policy("/mine"))
+    }),
+    ("reconcile_graph", false, |node, graph, auth| {
+        node.reconcile_graph(auth, repair(node, graph, RepairMode::Apply))
+            .map(drop)
+    }),
+    ("dry reconcile_graph", false, |node, graph, auth| {
+        node.reconcile_graph(auth, repair(node, graph, RepairMode::DryRun))
+            .map(drop)
+    }),
+    ("retry_rejected", true, |node, graph, auth| {
+        let (topic, record) = reject(node, graph, true);
+        node.retry_rejected_replication_record(auth, topic, record)
+            .map(drop)
+    }),
+    ("acknowledge_rejected", true, |node, graph, auth| {
+        let (topic, record) = reject(node, graph, true);
+        node.acknowledge_rejected_replication_record(auth, topic, record)
+            .map(drop)
+    }),
+    ("delete_rejected", true, |node, graph, auth| {
+        let (topic, record) = reject(node, graph, true);
+        node.delete_rejected_replication_record(auth, topic, record)
+            .map(drop)
+    }),
+    ("repair_cursor", true, |node, graph, auth| {
+        let topic = node.irokle_topic_id(graph)?.unwrap();
+        let digest = node
+            .applied_cursor_digest(&AllowAllAuthorizer, topic)?
+            .unwrap();
+        node.repair_irokle_topic_cursor(auth, topic, digest, irokle::ActorClock::default())
+            .map(drop)
+    }),
+];
+
+/// A right that ends while a call waits for the graph does not count.
 #[test]
 fn waiting_calls_refused() {
-    type Call = fn(&CraqleNode, &GraphId, &dyn crate::Authorizer) -> Result<()>;
-    let calls: [(&str, Call); 2] = [
-        ("delete_graph", |node, graph, auth| {
-            node.delete_graph(auth, graph)
-        }),
-        ("set_graph_policy", |node, graph, auth| {
-            node.set_graph_policy(auth, graph, policy("/mine"))
-        }),
-    ];
-    for (name, call) in calls {
+    let accepted = std::cell::RefCell::new(Vec::new());
+    for (name, needs_irokle, call) in CALLS {
         each_node(|node, graph| {
+            if *needs_irokle && node.sync.is_none() {
+                return;
+            }
             let (signal, reached) = mpsc::channel();
             let waits = signal.clone();
             let auth = |graph: &GraphId, policy: &GraphPolicy, action: Action| {
@@ -290,16 +349,18 @@ fn waiting_calls_refused() {
                 drop(held);
                 call.join().unwrap()
             });
-            assert!(node.contains_graph(graph).unwrap(), "{name}: {result:?}");
-            assert_eq!(
-                node.graph_policy(graph).unwrap(),
-                policy("/owner"),
-                "{name}"
-            );
-            let kind = result.expect_err(name).kind();
-            assert_eq!(kind, CraqleErrorKind::Unauthorized, "{name}");
+            match result {
+                Ok(()) => accepted.borrow_mut().push((*name, node.sync.is_some())),
+                Err(error) => {
+                    assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{name}");
+                    assert!(node.contains_graph(graph).unwrap(), "{name}");
+                    assert_eq!(node.graph_policy(graph).unwrap(), policy("/owner"));
+                }
+            }
         });
     }
+    let accepted = accepted.into_inner();
+    assert!(accepted.is_empty(), "accepted: {accepted:?}");
 }
 
 /// Policies that are set at the same time get tags of their own. With equal ones, replicas keep

@@ -353,7 +353,11 @@ fn update_finds_graph() {
 }
 
 /// Notes the newest record of a graph as rejected, with or without the name of the graph.
-fn reject(node: &CraqleNode, graph: &GraphId, named: bool) -> (irokle::TopicId, irokle::OpId) {
+pub(crate) fn reject(
+    node: &CraqleNode,
+    graph: &GraphId,
+    named: bool,
+) -> (irokle::TopicId, irokle::OpId) {
     let topic = node.irokle_topic_id(graph).unwrap().unwrap();
     let record_id = node.graph_heads(ALL, graph).unwrap()[0];
     let record = RejectedReplicationRecord {

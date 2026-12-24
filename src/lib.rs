@@ -2515,6 +2515,7 @@ impl CraqleNode {
             RepairMode::DryRun => Action::Read,
             RepairMode::Apply => Action::Write,
         };
+        let _write = self.lock_graph(&request.graph);
         if self.store.graph_tombstoned(&request.graph)? {
             let policy = self
                 .store
@@ -2961,6 +2962,7 @@ impl CraqleNode {
         let Some(rejected) = self.store.replication_rejection(&topic, &record_id)? else {
             return Ok(false);
         };
+        let _write = self.lock_rejection(&rejected);
         self.authorize_rejection_record(auth, &rejected, Action::Write)?;
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let topic_record = sync.topic_record(topic, record_id)?.ok_or_else(|| {
@@ -3028,6 +3030,7 @@ impl CraqleNode {
         let Some(record) = self.store.replication_rejection(&topic, &record_id)? else {
             return Ok(false);
         };
+        let _write = self.lock_rejection(&record);
         self.authorize_rejection_record(auth, &record, Action::Write)?;
         let changed = self
             .store
@@ -3051,6 +3054,7 @@ impl CraqleNode {
         let Some(record) = self.store.replication_rejection(&topic, &record_id)? else {
             return Ok(false);
         };
+        let _write = self.lock_rejection(&record);
         self.authorize_rejection_record(auth, &record, Action::Write)?;
         let changed = self
             .store
@@ -3102,6 +3106,7 @@ impl CraqleNode {
                     "irokle topic {topic} is not bound to a graph"
                 ))
             })?;
+        let _write = self.lock_graph(&graph);
         self.ensure_graph_action(&graph, auth, Action::Write)?;
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let replacement = sync.topic_cursor_at(topic, &replacement_position)?;
@@ -3119,6 +3124,14 @@ impl CraqleNode {
             "repaired authoritative replication cursor",
         );
         Ok(audit)
+    }
+
+    fn lock_rejection(
+        &self,
+        record: &RejectedReplicationRecord,
+    ) -> Option<store::GraphWriteGuard<'_>> {
+        let graph = record.graph.as_ref();
+        graph.map(|graph| self.lock_graph(graph))
     }
 
     fn authorize_rejection_record(
