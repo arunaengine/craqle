@@ -1002,7 +1002,10 @@ fn staged_bytes_counted() {
         } else {
             store.delete_graph(&again).unwrap();
         }
-        assert_eq!((0..8).map(|_| pass(&store, &index)).last(), Some(0));
+        for _ in 0..8 {
+            pass(&store, &index);
+        }
+        assert_eq!(held(&index), 0);
     }
 }
 
