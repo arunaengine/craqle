@@ -43,6 +43,11 @@ All notable changes to Craqle are documented here.
   large for the whole budget is left out, with one warning in the log. A graph that is left out for
   such a document is tried again with each later change. What earlier versions noted this way is
   tried again once after the update.
+- A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
+  joins a graph that is being indexed, or when a graph is created or deleted just then. With an
+  empty graph every later flush failed too, and after a restart the text search found nothing.
+- Opening a store no longer builds the whole text index again because one graph is empty or still
+  waits to be indexed. Until that was done, the text search found nothing.
 - Reconciliation no longer fails with an expired cursor after a local topic reset that keeps
   the genesis, once the topic again holds every own record the cursor consumed. It resets the
   cursor to the start of the new epoch and replays the topic; records the graph already holds

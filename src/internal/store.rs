@@ -10443,6 +10443,22 @@ impl GraphStore {
         Ok(stored)
     }
 
+    /// Whether the search work of a graph is queued, or the graph is empty.
+    #[cfg(feature = "search")]
+    pub(crate) fn search_work_queued(&self, graph: &GraphId) -> Result<bool> {
+        let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
+        let snapshot = self.db.snapshot();
+        let holds = |key: [u8; 17]| snapshot.contains_key(&self.graphs, key);
+        let subjects = snapshot
+            .prefix(&self.graphs, graph_dirty_scope(graph))
+            .next();
+        let quads = snapshot.prefix(&self.quads, graph.to_be_bytes()).next();
+        Ok(holds(graph_reindex_key(graph))?
+            || holds(graph_delete_key(graph))?
+            || subjects.is_some()
+            || holds(graph_meta_key(graph))? && quads.is_none())
+    }
+
     #[cfg(feature = "search")]
     pub(crate) fn scan_search_manifest(
         &self,
