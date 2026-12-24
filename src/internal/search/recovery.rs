@@ -2098,6 +2098,53 @@ fn rebuild_shares_commits() {
     assert_eq!(shared_commits(2, 1), shared_commits(50, 3));
 }
 
+/// The cursors of all graphs that a pass staged are stored in one commit.
+#[test]
+fn cursors_share_commit() {
+    let commits = |graphs: u64| {
+        let dir = tempdir().unwrap();
+        let (store, graphs) = needle_store(dir.path(), graphs, 1);
+        let index = SearchIndex::open_in_memory().unwrap();
+        index.bind_store(&store).unwrap();
+        let control = DrainControl::default();
+        let staged = graphs.iter().map(|graph| {
+            let (target, _) = store.ensure_reindex(graph).unwrap();
+            let work = GraphWork {
+                store: &store,
+                graph,
+                control: &control,
+                byte_limit: index.work_bytes(),
+            };
+            let bound = StageBound {
+                target,
+                subjects: 10,
+            };
+            match index.stage_page(&work, bound).unwrap() {
+                StagePage::Applied { job, .. } => job,
+                StagePage::Covered(_) => unreachable!(),
+            }
+        });
+        let jobs: Vec<_> = staged.collect();
+        let before = store.database().sequence().unwrap();
+        let staged = StagedJobs {
+            store: &store,
+            control: &control,
+            jobs: &jobs,
+        };
+        index.commit_stages(staged).unwrap();
+        for (graph, job) in graphs.iter().zip(&jobs) {
+            let request = GenerationRequest {
+                index_id: index.index_id,
+                graph: graph.clone(),
+            };
+            let stored = store.search_stage(&request).unwrap();
+            assert_eq!(stored.as_ref(), Some(job));
+        }
+        store.database().sequence().unwrap() - before
+    };
+    assert_eq!((commits(2), commits(50)), (1, 1));
+}
+
 /// Drains until a pass fails, then reports which graphs have a stored stage cursor.
 fn failed_stages(index: &SearchIndex, store: &GraphStore, graphs: &[GraphId]) -> Vec<bool> {
     index.bind_store(store).unwrap();

@@ -11615,34 +11615,36 @@ impl GraphStore {
     }
 
     #[cfg(feature = "search")]
-    pub(crate) fn advance_search_stage(&self, job: &StageJob) -> Result<()> {
+    pub(crate) fn advance_search_stages(&self, jobs: &[StageJob]) -> Result<()> {
         let _queue = self.fts_queue_guard();
-        let mut stored = self
-            .stored_search_stage(&job.graph)?
-            .ok_or(StoreError::InvalidSearchState("search-stage-missing"))?;
-        if stored.job.generation != job.generation
-            || stored.job.session != job.session
-            || stored.job.target != job.target
-            || stored.job.complete
-            || job.rows < stored.job.rows
-            || job.bytes < stored.job.bytes
-            || stored
-                .job
-                .cursor
-                .zip(job.cursor)
-                .is_some_and(|(current, next)| next < current)
-        {
-            return Err(StoreError::InvalidSearchState(
-                "search-stage-compare-failed",
-            ));
-        }
-        stored.job = job.clone();
         let mut batch = self.buffered_batch();
-        batch.insert(
-            &self.search_meta,
-            search_stage_key(&job.graph),
-            encode_search_stage(&stored)?,
-        );
+        for job in jobs {
+            let mut stored = self
+                .stored_search_stage(&job.graph)?
+                .ok_or(StoreError::InvalidSearchState("search-stage-missing"))?;
+            if stored.job.generation != job.generation
+                || stored.job.session != job.session
+                || stored.job.target != job.target
+                || stored.job.complete
+                || job.rows < stored.job.rows
+                || job.bytes < stored.job.bytes
+                || stored
+                    .job
+                    .cursor
+                    .zip(job.cursor)
+                    .is_some_and(|(current, next)| next < current)
+            {
+                return Err(StoreError::InvalidSearchState(
+                    "search-stage-compare-failed",
+                ));
+            }
+            stored.job = job.clone();
+            batch.insert(
+                &self.search_meta,
+                search_stage_key(&job.graph),
+                encode_search_stage(&stored)?,
+            );
+        }
         self.commit_fjall_batch(batch)
     }
 

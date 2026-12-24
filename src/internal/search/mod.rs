@@ -3872,10 +3872,7 @@ impl SearchIndex {
         #[cfg(test)]
         self.hooks.page.run();
         self.check_cancel(staged.control)?;
-        for job in staged.jobs {
-            staged.store.advance_search_stage(job)?;
-        }
-        Ok(())
+        Ok(staged.store.advance_search_stages(staged.jobs)?)
     }
 
     /// Applies the next subjects of a graph to its staged generation without a commit. A stage
