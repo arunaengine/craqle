@@ -3884,7 +3884,13 @@ impl SearchIndex {
             self.delete_documents_locked(work.graph.as_str())?;
             return Ok(StagePage::Covered(target));
         };
-        let stage_target = prior.as_ref().map_or(target, |job| job.target);
+        // A stage whose source is gone was given up, and what it applied must not be published.
+        let resumed = prior.as_ref().filter(|job| {
+            let sources = self.stage_sources.lock();
+            let sources = sources.unwrap_or_else(PoisonError::into_inner);
+            job.complete || sources.contains_key(&job.generation)
+        });
+        let stage_target = resumed.map_or(target, |job| job.target);
         let mut job = work.store.begin_search_stage(&StageRequest {
             index_id: self.index_id,
             graph: work.graph.clone(),

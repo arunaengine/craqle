@@ -1746,6 +1746,83 @@ fn requeued_failure_passed() {
     );
 }
 
+/// What a stage applied before it was given up stays hidden, also when its graph is queued again.
+#[test]
+fn requeued_stage_isolated() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    let graph = GraphId::new(RAW_GRAPH);
+    let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let last = (0_u64..2)
+        .max_by_key(|n| {
+            let name = format!("urn:test:rebuild-writes#s{n}");
+            crate::store::hash_term(&EncodedTerm::from_subject_id(&name))
+        })
+        .unwrap();
+    for n in 0..2 {
+        if n == last {
+            write_text(&store, &graph, (n, &"word ".repeat(1_000)));
+        } else {
+            write_text(&store, &graph, (n, "abandonedneedle"));
+        }
+    }
+    store.catch_up_index().unwrap();
+    let (target, _) = store.ensure_reindex(&graph).unwrap();
+    let control = DrainControl::default();
+    let work = GraphWork {
+        store: &store,
+        graph: &graph,
+        control: &control,
+        byte_limit: index.work_bytes(),
+    };
+    let bound = StageBound {
+        target,
+        subjects: 2,
+    };
+    let error = index.stage_page(&work, bound).err().unwrap();
+    assert!(matches!(error, SearchError::ItemTooLarge { .. }));
+
+    let clock = store.get_vector_clock(&graph).unwrap();
+    let mut batch = store.new_batch();
+    for quad in store
+        .quads_for_pattern(Some(term), None, None, None)
+        .unwrap()
+    {
+        let removal = crate::store::QuadRemove {
+            quad,
+            witnessed: &clock,
+        };
+        assert!(store.remove_quad(&mut batch, removal).unwrap());
+    }
+    store.enqueue_fts_reindex(&mut batch, term).unwrap();
+    store.commit(batch).unwrap();
+    store.catch_up_index().unwrap();
+
+    let id = graph_queue_id(QueueKind::Reindex, &graph);
+    let input = FailureInput {
+        id: &id,
+        owed_from: target,
+        target,
+    };
+    let failure = index
+        .record_failure(&store, FailedItem { input, error })
+        .unwrap();
+    assert_eq!(failure.retry_at_ms, 0);
+    index
+        .commit_stages(StagedJobs {
+            store: &store,
+            control: &control,
+            jobs: &[],
+        })
+        .unwrap();
+
+    let mut request = whole_queue(&store);
+    request.bound.max_token = Some(target);
+    index.drain_queues(&store, request).unwrap();
+    assert_eq!(found(&mut index, "abandonedneedle"), 0);
+}
+
 /// A flush ends although its graph is staged for work that came after the flush.
 #[test]
 fn earlier_flush_ends() {
