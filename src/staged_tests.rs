@@ -285,6 +285,114 @@ fn old_creates_built() {
     });
 }
 
+/// A raw document that was accepted before is built from the log of its caller, whatever the rules
+/// for its form are by now. A new one is refused, and so is one that cannot be read at all.
+#[test]
+fn old_documents_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(dir.path()).unwrap();
+    let context = "https://w3id.org/ro/crate/1.2/context";
+    let changed = |name: &str, change: &dyn Fn(&mut serde_json::Value)| {
+        let graph = GraphId::new(&format!("https://example.org/{name}/"));
+        let mut text = serde_json::from_str(&document(&graph, "Old document")).unwrap();
+        change(&mut text);
+        (graph, text.to_string())
+    };
+    let unlisted = serde_json::json!({"@id": "a.txt", "@type": "File", "name": "A"});
+    let old = [
+        changed("date", &|text| {
+            text["@graph"][1]["datePublished"] = "2024".into()
+        }),
+        changed("number", &|text| {
+            text["@graph"][1]["datePublished"] = 2024.into()
+        }),
+        changed("unlisted", &|text| {
+            text["@graph"]
+                .as_array_mut()
+                .unwrap()
+                .push(unlisted.clone());
+        }),
+        changed("versions", &|text| {
+            text["@context"] = "https://w3id.org/ro/crate/1.1/context".into();
+        }),
+        changed("unknown", &|text| {
+            text["@graph"][0]["conformsTo"]["@id"] = "https://w3id.org/ro/crate/9.9".into();
+        }),
+        changed("missing", &|text| {
+            text.as_object_mut().unwrap().remove("@context");
+        }),
+        changed("foreign", &|text| {
+            text["@context"] = "https://schema.org/".into()
+        }),
+        changed("both", &|text| {
+            text["@context"] = serde_json::json!(["https://schema.org/", {"own": "urn:own:"}]);
+            text["@graph"][1]["own:word"] = "kept".into();
+        }),
+    ];
+    let unreadable = [
+        changed("list", &|text| *text = serde_json::json!([])),
+        changed("graph", &|text| {
+            text.as_object_mut().unwrap().remove("@graph");
+        }),
+        changed("name", &|text| {
+            text["@graph"][1].as_object_mut().unwrap().remove("@id");
+        }),
+        changed("prefix", &|text| {
+            text["@context"] = context.into();
+            text["@graph"][1]["@id"] = serde_json::json!({"no": "name"});
+        }),
+    ];
+    let build = |graph: &GraphId, jsonld: &str, durability| {
+        let write = RoCrateWrite {
+            graph: graph.clone(),
+            jsonld,
+            policy: policy("/old"),
+            durability,
+            actor: None,
+            commit: None,
+        };
+        node.apply_rocrate_with(&AllowAllAuthorizer, write)
+    };
+    let refused = |graph: &GraphId, jsonld: &str| {
+        build(graph, jsonld, CraqleRequestDurability::Durable).unwrap_err();
+        node.apply_rocrate_document(&AllowAllAuthorizer, graph.clone(), jsonld)
+            .unwrap_err();
+        node.validate_rocrate_document_checked_with_policy(
+            &AllowAllAuthorizer,
+            graph.clone(),
+            jsonld,
+            policy("/old"),
+        )
+        .unwrap_err();
+    };
+    for (graph, jsonld) in &old {
+        refused(graph, jsonld);
+        assert!(!node.contains_graph(graph).unwrap());
+        assert!(
+            !build(graph, jsonld, WAL).unwrap().ops.is_empty(),
+            "{graph}"
+        );
+        assert!(build(graph, jsonld, WAL).unwrap().ops.is_empty(), "{graph}");
+        refused(graph, jsonld);
+        // Its descriptor names a version that is not known here, or another one than its context.
+        let exported = node.export_rocrate(&AllowAllAuthorizer, graph);
+        let unclear = ["unknown/", "both/"]
+            .iter()
+            .any(|name| graph.as_str().ends_with(name));
+        assert_eq!(exported.is_err(), unclear, "{graph}");
+        // A file that is not listed stays hidden, as in each document that lost its link to it.
+        assert!(!exported.unwrap_or_default().contains("a.txt"), "{graph}");
+        let stored = format!("{:?}", node.graph_snapshot(graph).unwrap());
+        assert!(stored.contains("Old document"), "{graph}");
+        assert_eq!(stored.contains("kept"), graph.as_str().ends_with("both/"));
+    }
+    for (graph, jsonld) in &unreadable {
+        refused(graph, jsonld);
+        build(graph, jsonld, WAL).unwrap_err();
+        assert!(!node.contains_graph(graph).unwrap(), "{graph}");
+    }
+}
+
 /// A change reads its own documents as the node does after the commit, so that a row made from
 /// them can be part of that commit. A refused one leaves nothing of them.
 #[test]

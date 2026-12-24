@@ -473,6 +473,9 @@ pub(crate) struct RoCrateManager {
     commit: Option<crate::CommitInfo>,
     /// What a new or replaced document settles together with its content.
     settings: crate::replication::CommitSettings,
+    /// Whether a crate comes from the log of the caller. It was accepted before, maybe by older
+    /// rules, so its form is not checked again.
+    replays_log: bool,
 }
 
 impl RoCrateManager {
@@ -480,12 +483,17 @@ impl RoCrateManager {
         Self {
             engine,
             commit: None,
+            replays_log: false,
             settings: crate::replication::CommitSettings::default(),
         }
     }
 
     pub(crate) fn with_settings(self, settings: crate::replication::CommitSettings) -> Self {
-        Self { settings, ..self }
+        Self {
+            replays_log: !settings.persist,
+            settings,
+            ..self
+        }
     }
 
     pub(crate) fn with_commit(self, commit: Option<crate::CommitInfo>) -> Self {
@@ -562,7 +570,7 @@ impl RoCrateManager {
                     None,
                     version,
                 ));
-                if !self.replays_log() {
+                if !self.replays_log {
                     validate_import_triples(&graph_id, &target, None)?;
                 }
                 diff_triples(&graph_id, &self.replacement_base(&cx, &target)?, &target)?
@@ -573,12 +581,6 @@ impl RoCrateManager {
             .apply_changes_hints(&graph_id, changes, self.plain_extras())?)
     }
 
-    /// Whether a create comes from the log of the caller. It was accepted before, maybe by older
-    /// rules, so it is built without checking the crate again.
-    fn replays_log(&self) -> bool {
-        !self.settings.persist
-    }
-
     /// Checks and commits a crate for a graph that had no content when `base` was read.
     fn commit_scaffold(
         &self,
@@ -586,7 +588,7 @@ impl RoCrateManager {
         (base, changes): (PreparedGraphBase, Vec<MaterializedQuadChange>),
     ) -> Result<Batch, RoCrateError> {
         // The changes are the whole crate, so checking it covers the rules for changes.
-        if !self.replays_log() {
+        if !self.replays_log {
             validate_import_triples(graph, &triples_from_changes(&changes), None)?;
         }
         let write = crate::replication::PreparedWrite {
@@ -1103,8 +1105,9 @@ impl RoCrateManager {
         graph_id: GraphId,
         jsonld: &str,
     ) -> Result<Batch, RoCrateError> {
-        let document = self.prepare_jsonld(&graph_id, jsonld, &PrepareRoCrateOptions::default())?;
-        if !document.structural_findings.is_empty() {
+        let source = (jsonld, self.replays_log);
+        let document = self.prepare_source(&graph_id, source, &PrepareRoCrateOptions::default())?;
+        if !self.replays_log && !document.structural_findings.is_empty() {
             return Err(RoCrateError::Update(
                 crate::replication::UpdateError::ValidationFailed(
                     document.structural_findings.clone(),
@@ -1156,6 +1159,17 @@ impl RoCrateManager {
         jsonld: &str,
         options: &PrepareRoCrateOptions,
     ) -> Result<PreparedRoCrateDocument, RoCrateError> {
+        self.prepare_source(graph_id, (jsonld, false), options)
+    }
+
+    /// Prepares a new document, or one that was `accepted` before, maybe by older rules. Of that
+    /// one only what cannot be read or stored is refused.
+    fn prepare_source(
+        &self,
+        graph_id: &GraphId,
+        (jsonld, accepted): (&str, bool),
+        options: &PrepareRoCrateOptions,
+    ) -> Result<PreparedRoCrateDocument, RoCrateError> {
         enforce_import_limit(
             "max_input_bytes",
             jsonld.len(),
@@ -1163,15 +1177,24 @@ impl RoCrateManager {
         )?;
 
         let parse_started = Instant::now();
-        let value: serde_json::Value = serde_json::from_str(jsonld)?;
+        let mut value: serde_json::Value = serde_json::from_str(jsonld)?;
         validate_import_limits(&value, &options.limits)?;
+        if accepted && let Some(document) = value.as_object_mut() {
+            supply_context(
+                document
+                    .entry("@context")
+                    .or_insert(serde_json::Value::Null),
+            );
+        }
         validate_jsonld_import(&value)?;
         let parse_time = parse_started.elapsed();
 
         let encode_started = Instant::now();
-        let context_version = detect_document_version(&value)?;
+        let context_version = detect_document_version(&value);
         let target = jsonld_triples_limited(graph_id, &value, &options.limits)?;
-        let detected_version = validate_crate_version(graph_id, &target, context_version)?;
+        let detected_version = context_version
+            .and_then(|version| validate_crate_version(graph_id, &target, version))
+            .or_else(|error| accepted.then(RoCrateVersion::default).ok_or(error))?;
         let document_digest = prepared_triple_digest(&target);
         let encoded_triples = target.len() as u64;
         let license = extract_raw_license(&value);
@@ -2835,6 +2858,18 @@ fn parse_two_digits(bytes: &[u8]) -> Option<u8> {
         return None;
     }
     Some((bytes[0] - b'0') * 10 + (bytes[1] - b'0'))
+}
+
+/// Puts the context of RO-Crate 1.1 where a document has none or one that is not known here.
+fn supply_context(context: &mut serde_json::Value) {
+    match context {
+        serde_json::Value::Null => *context = ROCRATE_CONTEXT_11.into(),
+        serde_json::Value::String(url) if load_context(url).is_err() => {
+            *context = ROCRATE_CONTEXT_11.into();
+        }
+        serde_json::Value::Array(entries) => entries.iter_mut().for_each(supply_context),
+        _ => {}
+    }
 }
 
 fn validate_jsonld_import(value: &serde_json::Value) -> Result<(), RoCrateError> {

@@ -419,8 +419,8 @@ pub enum CraqleRequestDurability {
     /// [`StagedChange`] the commit of its owner has to do that.
     #[default]
     Durable,
-    /// Apply locally but let the caller's already-durable WAL drive recovery. A create in that log
-    /// counts as accepted, so its fields are not checked again.
+    /// Apply locally but let the caller's already-durable WAL drive recovery. A document in that log
+    /// counts as accepted, so the rules for its form are not checked again.
     WalAlreadyDurable,
 }
 
