@@ -15,7 +15,7 @@ use super::tests::{
     write_raw, write_text,
 };
 use super::*;
-use crate::core::{GraphId, GraphPolicy};
+use crate::core::{ActorId, EventId, GraphId, GraphPolicy, GraphTombstone, VectorClock};
 use crate::search::queue::{CleanupScan, GenerationRequest};
 use crate::store::GraphStore;
 use crate::{AllowAllAuthorizer, CraqleNode, CreateCrateRequest, SearchRequest};
@@ -1076,19 +1076,28 @@ fn earlier_flush_ends() {
     assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
 }
 
-/// Deletes a graph and leaves the queue row of the deletion to whoever comes next.
+/// Deletes a graph for good and leaves the queue row of the deletion to whoever comes next.
 fn delete_unsettled(store: &GraphStore, graph: &GraphId) {
     let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let (actor, clock) = (ActorId::from_bytes([43; 32]), VectorClock::new());
+    let tombstone = GraphTombstone {
+        graph: graph.clone(),
+        delete_event: EventId::graph_delete(graph, actor, &clock),
+        delete_actor: actor,
+        delete_clock: clock,
+    };
     let mut change = store.begin_change([term].into()).unwrap();
     let mut tx = store.database().transaction().unwrap();
-    let deleted = change.lend((store, &mut tx), |view| view.delete_graph(graph));
+    let deleted = change.lend((store, &mut tx), |view| {
+        view.delete_graph_tombstoned(&tombstone)
+    });
     deleted.unwrap();
     tx.commit().unwrap();
     let _ = change.publish();
 }
 
 /// A deletion that the queue does not show yet holds up neither other graphs nor a flush for
-/// work before it. If it cannot be queued, a pass fails instead of asking for the next at once.
+/// work before it. If the entry cannot be removed, a pass fails and is not repeated at once.
 #[test]
 fn unsettled_deletion_passes() {
     let dir = tempdir().unwrap();
@@ -1120,11 +1129,36 @@ fn unsettled_deletion_passes() {
     write_needle(&store, second, 3);
     let target = store.current_dirty_token();
     delete_unsettled(&store, second);
-    store.arm_index_failure(0);
+    store.arm_commit_failure();
     assert!(one_pass(target).is_err());
     assert!(passes_end(&index, &store, target), "the flush never ends");
     drain_all(&index, &store);
     assert_eq!([0, 1, 2, 3].map(hits), [1, 0, 0, 0]);
+}
+
+/// A text that an earlier release queued after the deletion of its graph comes off the queue. No
+/// deletion is left that would take it along.
+#[test]
+fn late_text_dropped() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let graph = GraphId::new("urn:test:gone");
+    store.create_graph(&graph).unwrap();
+    write_needle(&store, &graph, 0);
+    delete_unsettled(&store, &graph);
+    drain_all(&index, &store);
+    let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
+    let late = crate::store::FtsSubject {
+        graph_id: term(EncodedTerm::from_named_node(&graph.0)),
+        subject: term(EncodedTerm::from_subject_id("urn:test:rebuild-writes#s0")),
+    };
+    let mut batch = store.new_batch();
+    store.enqueue_fts(&mut batch, late).unwrap();
+    store.commit(batch).unwrap();
+    let target = store.current_dirty_token();
+    assert_eq!(store.drain_fts_queue(8).unwrap().len(), 1);
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+    assert!(store.drain_fts_queue(8).unwrap().is_empty());
 }
 
 /// A settled fixture plus one matching document with neither a scope nor a generation key.

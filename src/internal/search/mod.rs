@@ -3512,11 +3512,6 @@ impl SearchIndex {
         let graphs: HashSet<&GraphId> = ready.iter().map(|entry| &entry.graph).collect();
         let graphs: Vec<GraphId> = graphs.into_iter().cloned().collect();
         let switches = (pass.store).ensure_search_generations(self.index_id, &graphs)?;
-        if switches.len() < graphs.len() {
-            // Settling the deletion takes the entries of its graph off the queue. If that fails, the
-            // pass fails too instead of being repeated at once.
-            pass.store.catch_up_index()?;
-        }
         let changes = switches.iter();
         self.set_generations(changes.map(|switch| (switch.graph.as_str(), switch.active)));
         let generations = switches.into_iter();
@@ -3524,12 +3519,19 @@ impl SearchIndex {
             .map(|switched| (switched.graph, switched.active))
             .collect();
         let mut wanted = Vec::with_capacity(ready.len());
+        let mut deleted = Vec::new();
         for entry in ready {
             match generations.get(&entry.graph).copied().flatten() {
                 Some(generation) => wanted.push((entry, generation)),
-                None => pass.progress.remaining = true,
+                // The deletion of the graph removes its texts, so this entry owes nothing more.
+                None if pass.store.graph_tombstoned(&entry.graph)? => deleted.push(entry.clone()),
+                None => {
+                    let graph = entry.graph.to_string();
+                    return Err(crate::store::StoreError::GraphNotFound(graph).into());
+                }
             }
         }
+        pass.store.acknowledge_fts_queue(&deleted)?;
         let limit = pass.byte_limit.saturating_sub(page.bytes);
         let outcomes = self.prepare_entries(pass, (&wanted, limit))?;
         let mut updates = Vec::with_capacity(wanted.len());
