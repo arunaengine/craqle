@@ -12,7 +12,7 @@ use super::TermId;
 use super::blocks::find_sorted;
 use super::blocks::{BlockRows, Shape, find};
 use super::changes::Lent;
-use super::dictionary::{Face, TermRow, WaitingTexts};
+use super::dictionary::{Face, KnownTerm, TermRow, WaitingTexts};
 use super::pages::{
     CountRows, NameRows, count_in, count_pages, count_place, covers_counts, name_in, page_key,
 };
@@ -668,6 +668,20 @@ impl Snapshot {
         let values = known.iter().zip(found);
         let values = values.map(|(key, value)| Some(shape.value_bytes(key, value?)));
         Ok(values.collect())
+    }
+
+    /// What the dictionary has of sorted terms, with the ids of the place that `ids` shows.
+    pub(super) fn known_terms(&self, ids: &Keyspace, terms: &[TermId]) -> Result<Vec<KnownTerm>> {
+        let Some(Face::Ids(place)) = ids.face() else {
+            return Err(Error::new(ErrorKind::Invalid, "a keyspace holds no ids"));
+        };
+        let keys: Vec<_> = terms.iter().map(|term| term.to_be_bytes()).collect();
+        let rows = match self {
+            Self::Committed(state) => state.snapshot.get_many(ids, &keys)?,
+            Self::Within(lent) => lent.get_many(ids, &keys)?,
+        };
+        let rows = rows.into_iter();
+        rows.map(|row| KnownTerm::of_row(row, place)).collect()
     }
 
     /// The values of `keys`, which are of one graph if the keyspace holds graphs.

@@ -80,7 +80,7 @@ use blocks::{BlockKey, KEEPS_PLACE, Shape};
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
 pub(crate) use changes::{GraphChange, Published};
-use dictionary::Face;
+use dictionary::{Face, KnownTerm, TermMap};
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
 use pages::CountChanges;
@@ -759,11 +759,30 @@ struct TermResolver<'a> {
     snapshot: &'a Snapshot,
     spaces: IndexSpaces<'a>,
     allow_allocate: bool,
-    resolved: HashMap<TermId, QueryTermId>,
-    mappings: Vec<(TermId, QueryTermId)>,
+    known: TermMap<KnownTerm>,
+    resolved: TermMap<QueryTermId>,
+    mappings: Vec<NewId>,
     /// Dense ids from here on were never given out, so no index row can hold one.
     first_new: u64,
     next_query_id: u64,
+}
+
+/// An id that an update gives a term.
+#[derive(Clone, Copy)]
+struct NewId {
+    term: TermId,
+    query: QueryTermId,
+    /// Whether the dictionary has a row of the term already.
+    has_row: bool,
+}
+
+impl NewId {
+    /// What the dictionary has of the term once the update is committed.
+    fn known(&self) -> (TermId, KnownTerm) {
+        let id = Some(self.query.0);
+        let has_row = true;
+        (self.term, KnownTerm { id, has_row })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1008,7 +1027,7 @@ struct IndexUpdatePlan {
     unfit: Vec<TermId>,
     slot: IndexSlot,
     transitions: Vec<(QueryQuad, bool)>,
-    mappings: Vec<(TermId, QueryTermId)>,
+    mappings: Vec<NewId>,
     counters: Vec<IndexCounterUpdate>,
     revisions: Vec<(QueryTermId, u64)>,
     header: Option<IndexHeader>,
@@ -2055,9 +2074,13 @@ fn normalize_dots(dots: &mut Vec<Dot>) {
 }
 
 pub(crate) fn hash_term(term: &EncodedTerm) -> TermId {
+    hash_text(&term.0)
+}
+
+fn hash_text(text: &str) -> TermId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"craqle-term/v1\0");
-    hasher.update(term.0.as_bytes());
+    hasher.update(text.as_bytes());
     let hash = hasher.finalize();
     TermId(u128::from_be_bytes(
         hash.as_bytes()[..16].try_into().unwrap(),
@@ -2472,6 +2495,10 @@ fn query_index_prefix(parts: &[QueryTermId]) -> Vec<u8> {
     prefix
 }
 
+fn gspo_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.graph, quad.subject, quad.predicate, quad.object]
+}
+
 fn gspo_key(quad: QueryQuad) -> QueryQuadKey {
     query_index_key(gspo_terms(quad))
 }
@@ -2515,10 +2542,6 @@ fn gosp_terms(quad: QueryQuad) -> [QueryTermId; 4] {
 fn gosp_key(quad: QueryQuad) -> QueryQuadKey {
     query_index_key(gosp_terms(quad))
 }
-fn gspo_terms(quad: QueryQuad) -> [QueryTermId; 4] {
-    [quad.graph, quad.subject, quad.predicate, quad.object]
-}
-
 
 fn decode_gspo_key(bytes: &[u8]) -> Option<QueryQuad> {
     (bytes.len() == 32).then(|| QueryQuad {
@@ -5871,8 +5894,12 @@ impl GraphStore {
                 .get(&self.qv2_meta, query_delta_key(delta_id))?
                 .ok_or(StoreError::IndexVerificationFailed("delta-row-missing"))?;
             let delta: QueryDeltaRecord = postcard::from_bytes(value.as_ref())?;
+            let slot = IndexSlot::decode(candidate.active_slot)
+                .ok_or(StoreError::IndexVerificationFailed("build-slot-invalid"))?;
+            let ids = self.query_spaces(slot).term_to_query;
+            let known = Self::known_terms((&snapshot, ids), &delta.transitions)?;
             let mut plan = self
-                .plan_index_update(&snapshot, candidate, delta.transitions)?
+                .plan_index_update(&snapshot, candidate, (&delta.transitions, known))?
                 .ok_or(StoreError::IndexVerificationFailed("delta-replay-failed"))?;
             let next = plan.header.take();
             self.rebuilt_guard().extend(std::mem::take(&mut plan.unfit));
@@ -6418,6 +6445,22 @@ impl GraphStore {
         }
     }
 
+    /// What the dictionary has of all terms of the changes. Many are cheaper to read together.
+    fn known_terms(
+        (snapshot, ids): (&Snapshot, &Keyspace),
+        changes: &[NetQuadTransition],
+    ) -> Result<TermMap<KnownTerm>> {
+        let terms = changes.iter().flat_map(|change| {
+            let quad = change.quad;
+            [quad.graph, quad.subject, quad.predicate, quad.object]
+        });
+        let mut terms: Vec<_> = terms.collect();
+        terms.sort_unstable();
+        terms.dedup();
+        let known = snapshot.known_terms(ids, &terms)?;
+        Ok(terms.into_iter().zip(known).collect())
+    }
+
     fn resolve_query_term(
         &self,
         term: TermId,
@@ -6426,14 +6469,11 @@ impl GraphStore {
         if let Some(query) = resolver.resolved.get(&term) {
             return Ok(Some(*query));
         }
-        if let Some(value) = resolver
-            .snapshot
-            .get(resolver.spaces.term_to_query, term.to_be_bytes())?
-        {
-            let Ok(raw) = <[u8; 8]>::try_from(value.as_ref()) else {
-                return Ok(None);
-            };
-            let query = QueryTermId::from_be_bytes(raw);
+        let Some(known) = resolver.known.get(&term).copied() else {
+            return Ok(None);
+        };
+        if let Some(id) = known.id {
+            let query = QueryTermId(id);
             if query.0 >= resolver.next_query_id {
                 return Ok(None);
             }
@@ -6465,7 +6505,12 @@ impl GraphStore {
         }
         resolver.next_query_id = next;
         resolver.resolved.insert(term, query);
-        resolver.mappings.push((term, query));
+        let has_row = known.has_row;
+        resolver.mappings.push(NewId {
+            term,
+            query,
+            has_row,
+        });
         Ok(Some(query))
     }
 
@@ -6521,14 +6566,14 @@ impl GraphStore {
         snapshot: &Snapshot,
         spaces: IndexSpaces<'_>,
         transition: (QueryQuad, bool),
-        mappings: &[(TermId, QueryTermId)],
+        mappings: &[NewId],
     ) -> Result<bool> {
         let (quad, is_live) = transition;
         if !is_live {
             return Ok(true);
         }
-        if mappings.iter().any(|(_, query)| {
-            *query == quad.subject || *query == quad.predicate || *query == quad.object
+        if mappings.iter().any(|new| {
+            new.query == quad.subject || new.query == quad.predicate || new.query == quad.object
         }) {
             return Ok(true);
         }
@@ -6539,7 +6584,7 @@ impl GraphStore {
         &self,
         snapshot: &Snapshot,
         header: &IndexHeader,
-        transitions: Vec<NetQuadTransition>,
+        (transitions, known): (&[NetQuadTransition], TermMap<KnownTerm>),
     ) -> Result<Option<IndexUpdatePlan>> {
         let Some(slot) = IndexSlot::decode(header.active_slot) else {
             return Ok(None);
@@ -6556,7 +6601,8 @@ impl GraphStore {
             snapshot,
             spaces,
             allow_allocate: false,
-            resolved: HashMap::new(),
+            known,
+            resolved: TermMap::default(),
             mappings: Vec::new(),
             first_new: header.next_query_id,
             next_query_id: header.next_query_id,
@@ -6665,7 +6711,7 @@ impl GraphStore {
             || if let [transition] = query_transitions.as_slice() {
                 self.transition_keeps_union(snapshot, spaces, *transition, &mappings)?
             } else {
-                let new_terms = mappings.iter().map(|(_, query)| *query).collect();
+                let new_terms = mappings.iter().map(|new| new.query).collect();
                 self.insertions_keep_union(snapshot, spaces, &query_transitions, &new_terms)?
             };
 
@@ -6900,15 +6946,17 @@ impl GraphStore {
         if let Some(header) = plan.header {
             self.stage_index_header(batch, &header);
         }
+        Ok(())
     }
 
     fn stage_index_update(
         &self,
         batch: &mut RowBatch,
-        transitions: Vec<NetQuadTransition>,
-    ) -> Result<()> {
+        (transitions, known): (&[NetQuadTransition], TermMap<KnownTerm>),
+    ) -> Result<Vec<(TermId, KnownTerm)>> {
+        let mut ids = Vec::new();
         if transitions.is_empty() {
-            return Ok(());
+            return Ok(ids);
         }
         let snapshot = self.snapshot();
         let build_active = self.query_build(&snapshot)?.is_some();
@@ -6928,10 +6976,12 @@ impl GraphStore {
                             "ready-metadata-inconsistent",
                         );
                     } else {
-                        match self.plan_index_update(&snapshot, &header, transitions.clone())? {
+                        let changes = (transitions, known);
+                        match self.plan_index_update(&snapshot, &header, changes)? {
                             Some(mut plan) => {
                                 self.note_unfit(std::mem::take(&mut plan.unfit));
-                                self.stage_index_plan(batch, plan);
+                                ids.extend(plan.mappings.iter().map(NewId::known));
+                                self.stage_index_plan(batch, plan)?;
                             }
                             None => self.stage_index_failure(
                                 batch,
@@ -6943,10 +6993,10 @@ impl GraphStore {
                 }
             },
         }
-        self.stage_query_delta(batch, &snapshot, transitions)
+        self.stage_query_delta(batch, &snapshot, transitions)?;
+        Ok(ids)
     }
 
-        Ok(())
     fn query_build(&self, snapshot: &Snapshot) -> Result<Option<QueryBuildRecord>> {
         let build: Option<QueryBuildRecord> = snapshot
             .get(&self.qv2_meta, QV_BUILD_KEY)?
@@ -6986,7 +7036,7 @@ impl GraphStore {
         &self,
         batch: &mut RowBatch,
         snapshot: &Snapshot,
-        transitions: Vec<NetQuadTransition>,
+        transitions: &[NetQuadTransition],
     ) -> Result<()> {
         let Some(mut build) = self.query_build(snapshot)? else {
             return Ok(());
@@ -6997,6 +7047,7 @@ impl GraphStore {
         if transitions.is_empty() {
             return Ok(());
         }
+        let transitions = transitions.to_vec();
         let delta = QueryDeltaRecord { transitions };
         let encoded = postcard::to_allocvec(&delta)?;
         let rows = u64::try_from(delta.transitions.len()).unwrap_or(u64::MAX);

@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use commonstorage::{ByteView, Database, Error, ErrorKind, Readable, Result, WriteTransaction};
@@ -34,9 +35,25 @@ pub(super) struct TermRow {
 pub(super) struct TermChange {
     text: Option<ByteView>,
     ids: [Option<Option<u64>>; 2],
+    /// Whether the owner of the index saw that the term has no row.
+    pub(super) is_new: bool,
 }
 
-pub(super) type TermChanges = BTreeMap<ByteView, TermChange>;
+/// What the dictionary has of a term: its id in one place of the index, and if it has a row.
+#[derive(Clone, Copy)]
+pub(super) struct KnownTerm {
+    pub(super) id: Option<u64>,
+    pub(super) has_row: bool,
+}
+
+pub(super) type TermChanges = BTreeMap<TermId, TermChange>;
+
+/// Something for each of many terms.
+pub(super) type TermMap<V> = HashMap<TermId, V, BuildHasherDefault<TermHash>>;
+
+/// Takes a part of a term as its hash, since a term is the hash of its text already.
+#[derive(Default)]
+pub(super) struct TermHash(u64);
 
 /// The key of a row in the queue of the index.
 pub(super) type RowKey = [u8; 25];
@@ -51,7 +68,7 @@ pub(super) struct WaitingTexts {
 
 #[derive(Default)]
 struct Waiting {
-    texts: HashMap<TermId, WaitingText>,
+    texts: TermMap<WaitingText>,
     /// The terms that each row of the queue brings along.
     rows: HashMap<RowKey, Vec<TermId>>,
 }
@@ -113,6 +130,31 @@ impl TermRow {
     }
 }
 
+impl Hasher for TermHash {
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
+        }
+    }
+
+    fn write_u128(&mut self, term: u128) {
+        self.0 = term as u64;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl KnownTerm {
+    pub(super) fn of_row(row: Option<ByteView>, place: usize) -> Result<Self> {
+        let has_row = row.is_some();
+        let row = row.map(TermRow::open).transpose()?;
+        let id = row.and_then(|row| row.ids[place]);
+        Ok(Self { id, has_row })
+    }
+}
+
 impl TermChange {
     /// Notes what a row of the keyspace with this `face` gets.
     pub(super) fn note(&mut self, face: Face, value: Option<ByteView>) -> Result<()> {
@@ -128,6 +170,19 @@ impl TermChange {
             }
         }
         Ok(())
+    }
+
+    /// The bytes of a row after the change, unless nothing is left of it.
+    fn apply(&self, mut row: TermRow) -> Option<Vec<u8>> {
+        // The text of a term never changes, and its hash is its key.
+        if row.text.is_empty() {
+            row.text = self.text.clone().unwrap_or_default();
+        }
+        for (id, change) in row.ids.iter_mut().zip(self.ids) {
+            *id = change.unwrap_or(*id);
+        }
+        let is_empty = row.text.is_empty() && row.ids == [None; 2];
+        (!is_empty).then(|| row.encode())
     }
 }
 
@@ -238,21 +293,19 @@ impl WaitingTexts {
 pub(super) fn write_terms(
     tx: &mut WriteTransaction,
     space: &commonstorage::Keyspace,
-    changes: TermChanges,
+    changes: &TermChanges,
 ) -> Result<()> {
-    for (key, change) in changes {
-        let stored = tx.get(space, &key)?.map(TermRow::open).transpose()?;
-        let mut row = stored.unwrap_or_default();
-        // The text of a term never changes, and its hash is its key.
-        if row.text.is_empty() {
-            row.text = change.text.unwrap_or_default();
-        }
-        for (id, change) in row.ids.iter_mut().zip(change.ids) {
-            *id = change.unwrap_or(*id);
-        }
-        match row.text.is_empty() && row.ids == [None; 2] {
-            true => tx.remove(space, key),
-            false => tx.insert(space, key, row.encode()),
+    for (term, change) in changes {
+        let key = term.to_be_bytes();
+        // Others can only have given it the same text since. Ids come from the owner of the index,
+        // and a build of a new one knows no term without a row.
+        let stored = match change.is_new && change.text.is_some() {
+            true => None,
+            false => tx.get(space, key)?.map(TermRow::open).transpose()?,
+        };
+        match change.apply(stored.unwrap_or_default()) {
+            Some(row) => tx.insert(space, key, row),
+            None => tx.remove(space, key),
         }
     }
     Ok(())
