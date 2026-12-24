@@ -860,7 +860,7 @@ fn deletion_meanwhile_passed() {
     crate::flush_search_queue(&store, &index).unwrap();
     assert_eq!(index.search("rebuildneedle0", 8).unwrap().len(), 1);
 
-    // A change that ends after the deletion may still queue a text, which is settled as well.
+    // An entry of the deleted graph that is still in the queue is settled as well.
     let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
     let late = crate::store::FtsSubject {
         graph_id: term(EncodedTerm::from_named_node(&gone.0)),
@@ -873,8 +873,8 @@ fn deletion_meanwhile_passed() {
     assert!(store.drain_fts_queue(1).unwrap().is_empty());
 }
 
-/// Entries that a deleted graph left in the queue count as progress, so a document that was left out
-/// before them does not hold up the ones behind them.
+/// Entries whose graph was deleted after a pass read them count as progress, so a document that was
+/// left out before them does not hold up the ones behind them. Here they are queued again for that.
 #[test]
 fn leftover_entries_counted() {
     let dir = tempdir().unwrap();

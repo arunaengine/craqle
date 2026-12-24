@@ -3012,7 +3012,7 @@ impl SearchIndex {
                 continue;
             }
             let switched = match pass.store.ensure_search_generation(&request) {
-                // The deletion of the graph removes its texts, so this entry owes nothing more.
+                // Deleted after this pass read the entry, and the deletion removes its texts.
                 Err(crate::store::StoreError::GraphNotFound(_))
                     if pass.store.graph_tombstoned(&entry.graph)? =>
                 {
