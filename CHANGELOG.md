@@ -61,8 +61,7 @@ All notable changes to Craqle are documented here.
 - A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
   graphs hold all the memory that the budget allows for them, also if they are deleted meanwhile.
 - A graph that is deleted while its changes are read for the text search or while it is indexed as
-  a whole no longer fails the flushes that wait at that moment, also if one of its texts is queued
-  only after the deletion.
+  a whole no longer fails the flushes that wait at that moment.
 - Opening a store no longer builds the whole text index again because one graph is empty or still
   waits to be indexed. Until that was done, the text search found nothing.
 - `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
