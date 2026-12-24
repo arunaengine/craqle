@@ -11158,6 +11158,20 @@ impl GraphStore {
             || holds(graph_meta_key(graph))? && !quads.has_row()?)
     }
 
+    /// Loses the order of the search queue, and with `whole` all other search rows too. Test-only.
+    #[cfg(all(test, feature = "search"))]
+    pub(crate) fn drop_search_rows(&self, whole: bool) {
+        let mut batch = self.buffered_batch();
+        let spaces = [&self.search_queue, &self.search_meta];
+        for space in spaces.into_iter().take(1 + usize::from(whole)) {
+            for guard in space.iter() {
+                let (key, _) = guard.into_inner().unwrap();
+                batch.remove(space, key);
+            }
+        }
+        self.commit_fjall_batch(batch).unwrap();
+    }
+
     #[cfg(feature = "search")]
     pub(crate) fn scan_search_manifest(
         &self,
@@ -11273,8 +11287,14 @@ impl GraphStore {
             let active = generation
                 .as_ref()
                 .and_then(|stored| stored.generation.active);
+            let live = view
+                .snapshot
+                .get(&view.graphs, graph_meta_key(graph))?
+                .is_some();
+            // What is left of a deleted graph names the index that it was deleted from.
+            let gone = !live && active.is_none() && stage.is_none();
             let wrong_index = generation.as_ref().is_some_and(|stored| {
-                stored.format != SEARCH_META_FORMAT || stored.index_id != scan.index_id
+                stored.format != SEARCH_META_FORMAT || !gone && stored.index_id != scan.index_id
             }) || stage.as_ref().is_some_and(|stored| {
                 stored.format != SEARCH_META_FORMAT || stored.index_id != scan.index_id
             });
@@ -11282,10 +11302,7 @@ impl GraphStore {
                 graph: graph_id,
                 active,
                 wrong_index,
-                live: view
-                    .snapshot
-                    .get(&view.graphs, graph_meta_key(graph))?
-                    .is_some(),
+                live,
                 source_owed,
                 delete_owed,
                 stage_target: stage.map(|stored| stored.job.target),

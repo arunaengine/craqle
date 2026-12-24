@@ -1551,6 +1551,67 @@ fn empty_graph_rebuilt() {
     assert_eq!(1, index.search("rebuildneedle1", 8).unwrap().len());
 }
 
+/// A store with a deleted graph whose index folder is gone builds a new index, which ends also when
+/// another graph is deleted meanwhile, after a stop in between, and without the older search rows.
+#[test]
+fn lost_folder_rebuilt() {
+    for case in [
+        "deleted before",
+        "deleted meanwhile",
+        "stopped",
+        "rows dropped",
+    ] {
+        let dir = tempdir().unwrap();
+        let open = || {
+            let store = GraphStore::open(dir.path().join("store")).unwrap();
+            let index = SearchIndex::open(dir.path().join("search")).unwrap();
+            let owed = index.bind_store(&store).unwrap();
+            (store, index, owed)
+        };
+        let graphs = [0, 1, 2].map(|number| GraphId::new(&format!("urn:test:folder:{number}")));
+        let node = CraqleNode::open(dir.path()).unwrap();
+        for graph in &graphs {
+            let request = crate_request(graph, "folderneedle", true);
+            node.create_crate(&AllowAllAuthorizer, request).unwrap();
+        }
+        node.flush_search_updates().unwrap();
+        node.delete_graph(&AllowAllAuthorizer, &graphs[0]).unwrap();
+        node.flush_search_updates().unwrap();
+        drop(node);
+        std::fs::remove_dir_all(dir.path().join("search")).unwrap();
+        match case {
+            "rows dropped" => {
+                let store = GraphStore::open(dir.path().join("store")).unwrap();
+                store.drop_search_rows(true);
+                store.persist().unwrap();
+            }
+            "deleted meanwhile" | "stopped" => {
+                let (store, index, owed) = open();
+                assert!(owed.is_some(), "{case}");
+                index.drain_queues(&store, whole_queue(&store)).unwrap();
+                if case == "deleted meanwhile" {
+                    store.delete_graph(&graphs[1]).unwrap();
+                }
+                store.persist().unwrap();
+            }
+            _ => {}
+        }
+        let node = CraqleNode::open(dir.path()).unwrap();
+        let flushed = node.flush_search_updates();
+        assert!(flushed.is_ok(), "{case}: {flushed:?}");
+        let expected = if case == "deleted meanwhile" { 1 } else { 2 };
+        assert_eq!(expected, hit_count(&node, "folderneedle"), "{case}");
+        drop(node);
+
+        let (store, index, owed) = open();
+        assert_eq!(owed, None, "{case}: the index is built once");
+        // A living graph that names another index is still damage.
+        let living = std::slice::from_ref(&graphs[2]);
+        store.ensure_search_generations([9; 16], living).unwrap();
+        assert!(index.bind_store(&store).unwrap().is_some(), "{case}");
+    }
+}
+
 /// Indexes one crate, then adds a matching document with no scope, key, or identity.
 fn unaddressed_node(dir: &Path) -> (crate::CraqleNode, Vec<(String, String)>) {
     let graph = GraphId::new("urn:test:unaddressed");
