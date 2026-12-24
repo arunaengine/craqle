@@ -41,6 +41,9 @@ mod read_ladder;
 mod receipt_tests;
 #[path = "internal/replication.rs"]
 mod replication;
+#[cfg(test)]
+#[path = "rights_tests.rs"]
+mod rights_tests;
 #[path = "internal/rocrate.rs"]
 mod rocrate;
 #[path = "internal/rules.rs"]
