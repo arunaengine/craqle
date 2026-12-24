@@ -37,15 +37,19 @@ All notable changes to Craqle are documented here.
 
 ### Fixed
 
+- A change is no longer lost for the text search. If a pass ran at the moment at which a change was
+  stored, it could index the earlier text and note the change as done. The search then showed the
+  earlier text, missed a new document or still found a removed text, until the document changed
+  again or its graph was indexed anew. The stored documents were always right. The main branch has
+  had this fault since 2026-09-23, no release has it. The update does not repair what was lost
+  before, `reindex_search` does. That call ends with an error at a graph that has a text that is too
+  large or that is deleted meanwhile, and leaves the graphs after it as they are.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so were the ones
   behind it. Now it stays queued, the next pass begins with it, and only a document that is too
   large for the budget of one pass is left out, with a warning in the log. A graph that is left out
   for such a document is tried again with each later change. What was noted this way is tried again
   once after the update, and when the store opens with a larger memory budget than before.
-- A change is no longer lost for the text search when it is stored at the moment at which the queue
-  is read. Its document kept the older text until its next change. A graph that was deleted at that
-  moment failed the flushes that waited.
 - Documents come back into the text search once the unreachable entities of their graph fit the
   memory budget again. Before, each of them stayed out until it changed itself.
 - A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work
