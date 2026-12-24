@@ -885,6 +885,53 @@ fn reindex_skips_deleted() {
     });
     node.flush_search_updates().unwrap();
     assert_eq!(node.search.search("anewneedle", 8).unwrap().len(), 3);
+}
+
+/// Graphs that could not be indexed anew keep their texts at the next opening, although the worker
+/// did not run in between.
+#[test]
+fn reindex_retains_texts() {
+    let dir = tempdir().unwrap();
+    let (mut node, graphs) = lost_texts(dir.path());
+    node.reindex_search().unwrap();
+    node.flush_search_updates().unwrap();
+    assert!(node.search_worker.shutdown());
+    write_text(&node.store, &graphs[0], (0, &"word ".repeat(10_000)));
+    node.reindex_search().unwrap_err();
+    for _ in 0..2 {
+        let hits = node.search.search("anewneedle", 8).unwrap();
+        assert_eq!(hits.len(), graphs.len());
+        assert_eq!(node.search.bind_store(&node.store).unwrap(), None);
+    }
+}
+
+/// Graphs that could not be indexed anew hold no memory after that, and are still queued.
+#[test]
+fn reindex_frees_sources() {
+    let dir = tempdir().unwrap();
+    let (mut node, _) = lost_texts(dir.path());
+    assert!(node.search_worker.shutdown());
+    let large = [0, 1, 2].map(|number| GraphId::new(&format!("urn:test:large:{number}")));
+    for graph in &large {
+        node.store.create_graph(graph).unwrap();
+        write_text(&node.store, graph, (0, &"word ".repeat(10_000)));
+        let diagnostics = crate::GraphDiagnostics::default();
+        let stored = node.store.set_graph_diagnostics(graph, &diagnostics);
+        stored.unwrap();
+    }
+    node.reindex_search().unwrap_err();
+    assert_eq!(node.search.stage_bytes(), 0);
+    let queued = node.store.drain_reindex_queue(8).unwrap();
+    assert_eq!(queued.len(), large.len());
+    for graph in &large {
+        let id = graph_queue_id(QueueKind::Reindex, graph);
+        let note = node.store.fts_failure(&id).unwrap().unwrap();
+        assert_eq!(
+            (note.retry_at_ms, &*note.code),
+            (u64::MAX, "item-too-large")
+        );
+    }
+}
 
 /// A store with a text that is left out finds all others right after it opens again, whatever
 /// happened to other graphs before. The text itself is still owed.

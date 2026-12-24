@@ -45,8 +45,8 @@ All notable changes to Craqle are documented here.
   before, `reindex_search` does.
 - `reindex_search` goes on when it cannot index a graph, for example since one of its texts is too
   large. It ended there before. At the end it returns the new error
-  `CraqleError::ReindexIncomplete`, which lists these graphs. They keep their earlier texts, and all
-  others are indexed. A graph that is deleted meanwhile is no error.
+  `CraqleError::ReindexIncomplete`, which lists these graphs. The search keeps what was last
+  published of them, and all others are indexed. A graph that is deleted meanwhile is no error.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so could be the
   ones behind it. Now it stays queued, the next pass begins with it, and only a document that is too

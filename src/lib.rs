@@ -254,7 +254,8 @@ pub enum CraqleError {
     MultiGraphUpdateUnsupported,
     #[error(transparent)]
     UnsupportedRdfStarTerm(#[from] UnsupportedRdfStarTerm),
-    /// `reindex_search` indexed every other graph. These keep their earlier texts and stay queued.
+    /// `reindex_search` indexed every other graph. These stay queued, and the search keeps what was
+    /// last published of them.
     #[error(
         "graphs that could not be indexed: {} ({}), the first one because: {source}",
         graphs.len(),
@@ -4452,9 +4453,17 @@ impl CraqleNode {
                     if self.store.graph_tombstoned(&graph)? {
                         continue;
                     }
-                    tracing::warn!(%graph, %error, "a graph could not be indexed anew");
                     failed.push(graph);
                     first.get_or_insert(error);
+                    // A pass meets the same failure, notes it and frees what the graph holds.
+                    let request = search::queue::DrainRequest {
+                        bound: search::queue::QueueBound {
+                            chunk: SEARCH_FLUSH_CHUNK,
+                            max_token: None,
+                        },
+                        control: search::queue::DrainControl::default(),
+                    };
+                    self.search.drain_queues(&self.store, request)?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -4465,13 +4474,18 @@ impl CraqleNode {
             }
         }
         self.commit_reindexed_graphs(&mut covered)?;
-        match first {
-            Some(source) => Err(CraqleError::ReindexIncomplete {
-                graphs: failed,
-                source,
-            }),
-            None => Ok(()),
+        let Some(source) = first else {
+            return Ok(());
+        };
+        #[cfg(feature = "search")]
+        if let Err(error) = self.search.renew_certificate(&self.store) {
+            tracing::warn!(%error, "changed graphs could not be certified");
         }
+        self.persist_fjall()?;
+        Err(CraqleError::ReindexIncomplete {
+            graphs: failed,
+            source,
+        })
     }
 
     // Commit before acknowledgement so a crash cannot erase unindexed work.
