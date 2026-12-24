@@ -2531,6 +2531,20 @@ fn finish_failure_resumes() {
     assert!(raw_search(&index).unwrap().is_empty());
 }
 
+/// Damage that is reported again during its rebuild leaves no pass behind the work of that rebuild.
+#[test]
+fn repeated_requests_progress() {
+    let dir = tempdir().unwrap();
+    let (store, index) = unaddressed(dir.path());
+    for _ in 0..2 {
+        raw_search(&index).unwrap_err();
+        index.drain_queues(&store, one_pass(&store)).unwrap();
+    }
+    let target = store.current_dirty_token();
+    index.complete_coverage(&store, target).unwrap();
+    assert!(raw_search(&index).unwrap().is_empty());
+}
+
 /// A store with one text whose new index is bound to its first rebuild.
 fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
     let store = Arc::new(GraphStore::open(root.join("store")).unwrap());

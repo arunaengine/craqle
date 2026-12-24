@@ -2084,7 +2084,7 @@ impl SearchIndex {
             index_revision: revision,
         })?;
         self.rebuild_owed.accept(seen);
-        let raised = bound.max_token.map(|_| target);
+        let raised = bound.max_token.map(|current| current.max(target));
         Ok((
             QueueBound {
                 max_token: raised.or(bound.max_token),
