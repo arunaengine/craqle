@@ -75,7 +75,7 @@ mod small_graphs;
 #[path = "turns.rs"]
 mod turns;
 
-use blocks::{KEEPS_PLACE, Shape};
+use blocks::{BlockKey, KEEPS_PLACE, Shape};
 #[cfg(feature = "shacl-core")]
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
@@ -83,6 +83,7 @@ pub(crate) use changes::{GraphChange, Published};
 use dictionary::Face;
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
+use pages::CountChanges;
 use reading::Role;
 pub(crate) use reading::{Keyspace, Rows, Snapshot};
 pub(crate) use receipts::BatchReceiptLink;
@@ -2472,28 +2473,52 @@ fn query_index_prefix(parts: &[QueryTermId]) -> Vec<u8> {
 }
 
 fn gspo_key(quad: QueryQuad) -> QueryQuadKey {
-    query_index_key([quad.graph, quad.subject, quad.predicate, quad.object])
+    query_index_key(gspo_terms(quad))
+}
+
+fn gpos_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.graph, quad.predicate, quad.object, quad.subject]
 }
 
 fn gpos_key(quad: QueryQuad) -> QueryQuadKey {
-    query_index_key([quad.graph, quad.predicate, quad.object, quad.subject])
+    query_index_key(gpos_terms(quad))
+}
+
+fn spog_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.subject, quad.predicate, quad.object, quad.graph]
 }
 
 fn spog_key(quad: QueryQuad) -> QueryQuadKey {
-    query_index_key([quad.subject, quad.predicate, quad.object, quad.graph])
+    query_index_key(spog_terms(quad))
+}
+
+fn posg_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.predicate, quad.object, quad.subject, quad.graph]
 }
 
 fn posg_key(quad: QueryQuad) -> QueryQuadKey {
-    query_index_key([quad.predicate, quad.object, quad.subject, quad.graph])
+    query_index_key(posg_terms(quad))
+}
+
+fn ospg_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.object, quad.subject, quad.predicate, quad.graph]
 }
 
 fn ospg_key(quad: QueryQuad) -> QueryQuadKey {
-    query_index_key([quad.object, quad.subject, quad.predicate, quad.graph])
+    query_index_key(ospg_terms(quad))
+}
+
+fn gosp_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.graph, quad.object, quad.subject, quad.predicate]
 }
 
 fn gosp_key(quad: QueryQuad) -> QueryQuadKey {
-    query_index_key([quad.graph, quad.object, quad.subject, quad.predicate])
+    query_index_key(gosp_terms(quad))
 }
+fn gspo_terms(quad: QueryQuad) -> [QueryTermId; 4] {
+    [quad.graph, quad.subject, quad.predicate, quad.object]
+}
+
 
 fn decode_gspo_key(bytes: &[u8]) -> Option<QueryQuad> {
     (bytes.len() == 32).then(|| QueryQuad {
@@ -5852,7 +5877,7 @@ impl GraphStore {
             let next = plan.header.take();
             self.rebuilt_guard().extend(std::mem::take(&mut plan.unfit));
             let mut batch = self.buffered_batch();
-            self.stage_index_plan(&mut batch, plan);
+            self.stage_index_plan(&mut batch, plan)?;
             build.replay_cursor = delta_id;
             build.phase = QueryBuildPhase::Replay;
             build.target = Some(target);
@@ -6815,58 +6840,62 @@ impl GraphStore {
         }))
     }
 
-    fn stage_index_plan(&self, batch: &mut RowBatch, plan: IndexUpdatePlan) {
+    fn stage_index_plan(&self, batch: &mut RowBatch, plan: IndexUpdatePlan) -> Result<()> {
         let spaces = self.query_spaces(plan.slot);
-        for (term, query) in plan.mappings {
-            batch.insert(
-                spaces.term_to_query,
-                term.to_be_bytes(),
-                query.to_be_bytes(),
-            );
-            batch.insert(
-                spaces.query_to_term,
-                query.to_be_bytes(),
-                term.to_be_bytes(),
-            );
+        for new in &plan.mappings {
+            let id = (new.term, new.query.to_be_bytes().into());
+            let change = batch.index.note_term(spaces.term_to_query, id)?;
+            change.is_new = !new.has_row;
         }
-        type OrderKey = fn(QueryQuad) -> QueryQuadKey;
-        let orders: [(&Keyspace, OrderKey, bool); 6] = [
-            (spaces.gspo, gspo_key, true),
-            (spaces.gpos, gpos_key, true),
-            (spaces.spog, spog_key, false),
-            (spaces.posg, posg_key, false),
-            (spaces.ospg, ospg_key, false),
-            (spaces.gosp, gosp_key, true),
+        if !plan.mappings.is_empty() {
+            let names = plan.mappings.iter();
+            let names = names.map(|new| (new.query.0, new.term.to_be_bytes()));
+            let ids = spaces.query_to_term.committed().clone();
+            batch.index.names.push((ids, names.collect()));
+        }
+        type OrderTerms = fn(QueryQuad) -> [QueryTermId; 4];
+        let orders: [(&Keyspace, OrderTerms, bool); 6] = [
+            (spaces.gspo, gspo_terms, true),
+            (spaces.gpos, gpos_terms, true),
+            (spaces.spog, spog_terms, false),
+            (spaces.posg, posg_terms, false),
+            (spaces.ospg, ospg_terms, false),
+            (spaces.gosp, gosp_terms, true),
         ];
         for (keyspace, order, within) in orders {
             // Neighbours in the index are written next to each other.
-            let mut rows: Vec<_> = plan
-                .transitions
-                .iter()
-                .filter(|(quad, _)| !within || plan.ordered.contains(&quad.graph))
-                .map(|(quad, is_live)| (order(*quad), *is_live))
+            let quads = plan.transitions.iter();
+            let quads = quads.filter(|(quad, _)| !within || plan.ordered.contains(&quad.graph));
+            let mut keys: Vec<_> = quads
+                .map(|(quad, is_live)| {
+                    let terms = order(*quad).map(|term| term.0);
+                    (BlockKey::of_order(terms), *is_live)
+                })
                 .collect();
-            rows.sort_unstable();
-            for (key, is_live) in rows {
-                if is_live {
-                    batch.insert(keyspace, key, Vec::<u8>::new());
-                } else {
-                    batch.remove(keyspace, key);
-                }
+            keys.sort_unstable();
+            if !keys.is_empty() {
+                let space = keyspace.committed().clone();
+                batch.index.orders.push((space, keys));
             }
         }
-        for update in plan.counters {
-            match update.value {
-                Some(value) => batch.insert(spaces.meta, update.key.bytes(), value.to_be_bytes()),
-                None => batch.remove(spaces.meta, update.key.bytes()),
+        let revisions = plan.revisions.iter();
+        let revisions = revisions.map(|(predicate, revision)| {
+            let key = ByteView::from(predicate_revision_key(*predicate));
+            (key, Some(*revision))
+        });
+        let counters = plan.counters.iter();
+        let counters = counters.map(|update| (update.key.bytes().into(), update.value));
+        let mut counts = CountChanges::new();
+        for (key, value) in counters.chain(revisions) {
+            match (spaces.meta.counts_of(&key), value) {
+                (Some(_), value) => drop(counts.insert(key, value)),
+                (None, Some(value)) => batch.insert(spaces.meta, key, value.to_be_bytes()),
+                (None, None) => batch.remove(spaces.meta, key),
             }
         }
-        for (predicate, revision) in plan.revisions {
-            batch.insert(
-                spaces.meta,
-                predicate_revision_key(predicate),
-                revision.to_be_bytes(),
-            );
+        let pages = counts.keys().next();
+        if let Some(pages) = pages.and_then(|key| spaces.meta.counts_of(key)) {
+            batch.index.counts.push((pages.clone(), counts));
         }
         if let Some(header) = plan.header {
             self.stage_index_header(batch, &header);
@@ -6917,6 +6946,7 @@ impl GraphStore {
         self.stage_query_delta(batch, &snapshot, transitions)
     }
 
+        Ok(())
     fn query_build(&self, snapshot: &Snapshot) -> Result<Option<QueryBuildRecord>> {
         let build: Option<QueryBuildRecord> = snapshot
             .get(&self.qv2_meta, QV_BUILD_KEY)?

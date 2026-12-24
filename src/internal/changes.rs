@@ -17,7 +17,9 @@ use super::RulesTurn;
 use super::index_queue::QueuedRows;
 use super::reading::{Keyspace, Role, State};
 use super::receipts::{ReceiptName, name_of};
-use super::single_row::{GraphKey, GraphRow, GraphSpaces, RowCache, RowWrite, place_rows};
+use super::single_row::{
+    GraphKey, GraphRow, GraphSpaces, IndexRows, RowCache, RowWrite, place_rows,
+};
 use super::{GraphStore, GraphTurn, Result, StoreCore, StoreError, TermId, WriteBatch};
 
 #[cfg(feature = "shacl-core")]
@@ -114,6 +116,8 @@ struct ChangeTurns {
 pub(super) struct RowBatch {
     core: Arc<StoreCore>,
     rows: Vec<RowWrite>,
+    /// Rows of the index that are not among the others.
+    pub(super) index: IndexRows,
 }
 
 /// Gives a lent transaction back to its owner, also if the work in between panics.
@@ -282,7 +286,8 @@ impl GraphStore {
         let mut batch = batch;
         let change = GraphChange::of_caller(self, BTreeSet::new());
         self.note_effects(&change.effects, &mut batch);
-        let outcome = self.core.write_rows(batch.rows, batch.durability);
+        let rows = (batch.rows, &IndexRows::default());
+        let outcome = self.core.write_rows(rows, batch.durability);
         self.finish_change(change, outcome)
     }
 
@@ -291,7 +296,8 @@ impl GraphStore {
         if let Some(lent) = &self.lent {
             return self.commit_lent(lent, batch);
         }
-        Ok(self.core.write_rows(batch.rows, Durability::Buffer)?)
+        let rows = (batch.rows, &IndexRows::default());
+        Ok(self.core.write_rows(rows, Durability::Buffer)?)
     }
 
     fn commit_lent(&self, lent: &Lent, mut batch: WriteBatch) -> Result<()> {
@@ -466,8 +472,12 @@ impl GraphStore {
 impl StoreCore {
     /// Commits rows in the form that they are stored in. The caller has the turns of the graphs or
     /// owns the index, so a conflict only tells that others wrote at the same time.
-    fn write_rows(&self, rows: Vec<RowWrite>, durability: Durability) -> commonstorage::Result<()> {
-        if rows.iter().all(|(space, key, _)| space.writes_plain(key)) {
+    fn write_rows(
+        &self,
+        (rows, index): (Vec<RowWrite>, &IndexRows),
+        durability: Durability,
+    ) -> commonstorage::Result<()> {
+        if index.is_empty() && rows.iter().all(|(space, key, _)| space.writes_plain(key)) {
             let mut writes = self.db.batch().durability(durability);
             for (space, key, value) in rows {
                 match value {
@@ -485,6 +495,7 @@ impl StoreCore {
                 rows.clone(),
                 (&RowCache::default(), self.row_quads()),
             )?;
+            index.place(&mut tx)?;
             tries += 1;
             match tx.commit() {
                 Err(error) if error.is_conflict() && tries < CONFLICT_TRIES => {}
@@ -509,8 +520,11 @@ impl StoreCore {
 
 impl RowBatch {
     pub(super) fn new(core: &Arc<StoreCore>) -> Self {
-        let (core, rows) = (Arc::clone(core), Vec::new());
-        Self { core, rows }
+        Self {
+            core: Arc::clone(core),
+            rows: Vec::new(),
+            index: IndexRows::default(),
+        }
     }
 
     pub(super) fn insert(
@@ -528,7 +542,8 @@ impl RowBatch {
     }
 
     pub(super) fn commit(self) -> commonstorage::Result<()> {
-        self.core.write_rows(self.rows, Durability::Buffer)
+        let rows = (self.rows, &self.index);
+        self.core.write_rows(rows, Durability::Buffer)
     }
 }
 

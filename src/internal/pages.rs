@@ -230,11 +230,11 @@ impl CountRows {
     }
 }
 
-/// Writes changes into the pages of their counters. The caller is the only one who writes there.
+/// Writes sorted changes into the pages of their counters, as the only one who writes there.
 pub(super) fn write_counts(
     tx: &mut WriteTransaction,
     space: &commonstorage::Keyspace,
-    changes: CountChanges,
+    changes: impl IntoIterator<Item = (ByteView, Option<u64>)>,
 ) -> Result<()> {
     let mut changes = changes.into_iter().peekable();
     while let Some((key, _)) = changes.peek() {
@@ -265,11 +265,11 @@ pub(super) fn write_counts(
     Ok(())
 }
 
-/// Writes changes into the pages of their ids. The caller is the only one who writes there.
+/// Writes sorted changes into the pages of their ids, as the only one who writes there.
 pub(super) fn write_names(
     tx: &mut WriteTransaction,
     space: &commonstorage::Keyspace,
-    changes: NameChanges,
+    changes: impl IntoIterator<Item = (u64, Option<[u8; NAME_BYTES]>)>,
 ) -> Result<()> {
     let mut changes = changes.into_iter().peekable();
     while let Some((id, _)) = changes.peek() {

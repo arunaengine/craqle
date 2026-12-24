@@ -251,6 +251,10 @@ impl BlockKey<6> {
 }
 
 impl BlockKey {
+    pub(super) fn of_order(terms: [u64; 4]) -> Self {
+        Self { tag: 0, terms }
+    }
+
     /// A key of four terms as the index cursors read it.
     #[inline]
     pub(super) fn order_bytes(&self) -> [u8; 32] {
@@ -490,14 +494,14 @@ pub(super) fn find_sorted<const N: usize>(
     Ok(found)
 }
 
-/// Writes changes of a keyspace into the blocks that hold their keys. The caller is the only one
-/// who writes there. Returns the tokens of search work that keeps its place in the queue.
-pub(super) fn write_blocks<const N: usize>(
+/// Writes sorted changes of a keyspace into the blocks that hold their keys. The caller is the only
+/// one who writes there. Returns the tokens of search work that keeps its place in the queue.
+pub(super) fn write_blocks<'a, const N: usize>(
     tx: &mut WriteTransaction,
     (space, shape): (&commonstorage::Keyspace, Shape),
-    changes: &BlockChanges<N>,
+    changes: impl IntoIterator<Item = (&'a BlockKey<N>, &'a Option<u128>)>,
 ) -> Result<Vec<u64>> {
-    let mut changes = changes.iter().peekable();
+    let mut changes = changes.into_iter().peekable();
     let mut spared = Vec::new();
     while let Some((first, _)) = changes.peek() {
         let last = shape.last_key(first.tag);
@@ -771,7 +775,7 @@ mod tests {
         let space = database.keyspace("blocks", KeyspaceOptions::default());
         let space = space.unwrap();
         for value in [Some(0), None] {
-            let changes = keys.iter().map(|(key, _)| (*key, value)).collect();
+            let changes: BlockChanges = keys.iter().map(|(key, _)| (*key, value)).collect();
             let mut tx = database.transaction().unwrap();
             write_blocks(&mut tx, (&space, Shape::Order), &changes).unwrap();
             tx.commit().unwrap();

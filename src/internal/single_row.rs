@@ -11,8 +11,8 @@ use commonstorage::{
     ByteView, Database, Error, ErrorKind, Readable, Result, WriteTransaction, prefix_end,
 };
 
-use super::blocks::{BlockChanges, Shape, write_blocks};
-use super::dictionary::{TermChanges, write_terms};
+use super::blocks::{BlockChanges, BlockKey, Shape, write_blocks};
+use super::dictionary::{TermChange, TermChanges, write_terms};
 use super::pages::{CountChanges, NameChanges, id_of, write_counts, write_names};
 use super::receipts::write_slot;
 use super::{
@@ -48,6 +48,18 @@ type QuadTail = [u8; 48];
 pub(super) type Pair = (ByteView, ByteView);
 /// A row as the store writes it, or its removal without a value.
 pub(super) type RowWrite = (super::Keyspace, ByteView, Option<ByteView>);
+
+/// Rows of the query index in the form that its blocks and pages take. A pass changes so many
+/// that keys as bytes, which are sorted again, would cost more than the blocks themselves.
+#[derive(Default)]
+pub(super) struct IndexRows {
+    /// The sorted keys of each order, and whether they are there afterwards.
+    pub(super) orders: Vec<(commonstorage::Keyspace, Vec<(BlockKey, bool)>)>,
+    /// New ids in their order, with their terms.
+    pub(super) names: Vec<(commonstorage::Keyspace, Vec<(u64, GraphKey)>)>,
+    pub(super) counts: Vec<(commonstorage::Keyspace, CountChanges)>,
+    pub(super) terms: Option<(commonstorage::Keyspace, TermChanges)>,
+}
 
 /// What a keyspace holds of each graph.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -804,6 +816,51 @@ impl Iterator for RowScan {
     }
 }
 
+impl IndexRows {
+    pub(super) fn is_empty(&self) -> bool {
+        let Self {
+            orders,
+            names,
+            counts,
+            terms,
+        } = self;
+        orders.is_empty() && names.is_empty() && counts.is_empty() && terms.is_none()
+    }
+
+    /// Notes what the row of a term gets in the keyspace `space`, a face of the dictionary.
+    pub(super) fn note_term(
+        &mut self,
+        space: &super::Keyspace,
+        (term, value): (super::TermId, ByteView),
+    ) -> Result<&mut TermChange> {
+        let face = space.face().ok_or_else(misshapen)?;
+        let new = || (space.committed().clone(), TermChanges::new());
+        let (_, terms) = self.terms.get_or_insert_with(new);
+        let change = terms.entry(term).or_default();
+        change.note(face, Some(value))?;
+        Ok(change)
+    }
+
+    pub(super) fn place(&self, tx: &mut WriteTransaction) -> Result<()> {
+        for (space, keys) in &self.orders {
+            let value = |is_live: bool| if is_live { &Some(0) } else { &None };
+            let changes = keys.iter().map(|(key, is_live)| (key, value(*is_live)));
+            write_blocks(tx, (space, Shape::Order), changes)?;
+        }
+        for (space, names) in &self.names {
+            write_names(tx, space, names.iter().map(|(id, name)| (*id, Some(*name))))?;
+        }
+        for (space, counts) in &self.counts {
+            let changes = counts.iter().map(|(key, value)| (key.clone(), *value));
+            write_counts(tx, space, changes)?;
+        }
+        match &self.terms {
+            Some((space, terms)) => write_terms(tx, space, terms),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Writes the rows of the store where they belong: into the one row of a small graph, a block or a
 /// page, or as they are. A graph changes its form here when its size asks for it.
 pub(super) fn place_rows(
@@ -824,7 +881,9 @@ pub(super) fn place_rows(
     for row in rows {
         if let Some(face) = row.0.face() {
             let (space, key, value) = row;
-            terms.entry(key).or_default().note(face, value)?;
+            let term = (*key).try_into().map_err(|_| misshapen())?;
+            let change = terms.entry(super::TermId::from_be_bytes(term));
+            change.or_default().note(face, value)?;
             dictionary = Some(space);
         } else if row.0.has_names() {
             let (space, key, value) = row;
@@ -883,7 +942,7 @@ pub(super) fn place_rows(
         write_counts(tx, &space, changes)?;
     }
     if let Some(dictionary) = dictionary {
-        write_terms(tx, dictionary.committed(), terms)?;
+        write_terms(tx, dictionary.committed(), &terms)?;
     }
     if let Some(queue) = queue {
         write_blocks(tx, (queue.committed(), Shape::Queue), &queued)?;
