@@ -6,14 +6,13 @@ use std::time::Duration;
 
 use crate::rights_tests::{ALL, has, keyword, open, removed, with_crate};
 use crate::shared_tests::each_database;
-use crate::{CraqleErrorKind, CraqleNode, UpdateOptions};
+use crate::{CraqleErrorKind, CraqleNode, GraphId, UpdateOptions};
 #[cfg(feature = "shacl-core")]
 use {
     crate::rights_tests::{Interrupted, by_path, hide_secret, paths},
     crate::staged_tests::document,
     crate::{
-        AuthorizationError, Authorizer, CraqleError, EncodedTerm, GraphId, MaterializedQuadChange,
-        Result,
+        AuthorizationError, Authorizer, CraqleError, EncodedTerm, MaterializedQuadChange, Result,
     },
     std::sync::atomic::AtomicUsize,
 };
