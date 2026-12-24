@@ -688,6 +688,40 @@ fn larger_budget_retries() {
     assert_eq!(index.search("word", 8).unwrap().len(), 1);
 }
 
+/// A flush ends although each pass finds a new graph and an update of the whole last one.
+#[test]
+fn flush_stays_bounded() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let add = |number: u64| {
+        let graph = GraphId::new(&format!("urn:test:late:{number}"));
+        store.create_graph(&graph).unwrap();
+        write_needle(&store, &graph, number);
+        store.ensure_reindex(&graph).unwrap();
+        graph
+    };
+    let mut last = add(1);
+    let mut target = store.current_dirty_token();
+    let ended = (2..10).any(|number| {
+        let next = add(number);
+        let mut batch = store.new_batch();
+        let term = crate::store::hash_term(&EncodedTerm::from_named_node(&last.0));
+        store.enqueue_fts_reindex(&mut batch, term).unwrap();
+        store.commit(batch).unwrap();
+        last = next;
+        let mut request = whole_queue(&store);
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        assert!(progress.failures.is_empty(), "{:?}", progress.failures);
+        let raised = progress.recovery.is_some_and(|recovery| recovery > target);
+        target = target.max(progress.recovery.unwrap_or(0));
+        !progress.remaining && !raised
+    });
+    assert!(ended, "the flush never ends");
+    index.complete_coverage(&store, target).unwrap();
+    assert_eq!(index.search("rebuildneedle1", 8).unwrap().len(), 1);
+}
+
 /// A flush ends although its graph is staged for work that came after the flush.
 #[test]
 fn earlier_flush_ends() {
