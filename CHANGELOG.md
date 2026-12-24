@@ -80,6 +80,8 @@ All notable changes to Craqle are documented here.
   still behind. A commit of many changes, or one that finds the index half a second behind,
   brings it up to date itself. A receipt states the query view as pending until the index covers
   it, and new receipts carry no search token.
+- A pass of the query index is shorter. It hands sorted keys to its blocks, reads each new term
+  once, and prepares the next part of the queue while it commits one.
 - The query index keeps no rows of its own for the triples within a graph of up to 512 quads, which
   are read from the graph itself. A graph that grows past the limit gets these rows in one commit
   and loses them again at half of it.
