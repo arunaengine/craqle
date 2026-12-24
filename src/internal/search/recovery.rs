@@ -1452,7 +1452,12 @@ fn lost_folder_rebuilt() {
                 assert!(owed.is_some(), "{case}");
                 index.drain_queues(&store, whole_queue(&store)).unwrap();
                 if case == "deleted meanwhile" {
+                    // A flush from before the deletion ends without it.
+                    let target = store.current_dirty_token();
                     store.delete_graph(&graphs[1]).unwrap();
+                    store.set_graph_tombstone(&graphs[1]).unwrap();
+                    assert!(passes_end(&index, &store, target));
+                    index.complete_coverage(&store, target).unwrap();
                 }
                 store.persist().unwrap();
             }
@@ -1512,12 +1517,7 @@ fn unaddressed_node(dir: &Path) -> (crate::CraqleNode, Vec<(String, String)>) {
     let node = crate::CraqleNode::open(dir).unwrap();
     node.create_crate(
         &crate::AllowAllAuthorizer,
-                    // A flush from before the deletion ends without it.
-                    let target = store.current_dirty_token();
         crate_request(&graph, "sweepneedle", true),
-                    store.set_graph_tombstone(&graphs[1]).unwrap();
-                    assert!(passes_end(&index, &store, target));
-                    index.complete_coverage(&store, target).unwrap();
     )
     .unwrap();
     node.flush_search_updates().unwrap();
