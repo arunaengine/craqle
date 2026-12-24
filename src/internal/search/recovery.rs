@@ -592,6 +592,9 @@ fn rebuild_limit_equal() {
         passes_end(&rebuilt, &store, store.current_dirty_token());
     }
     assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
+    // The texts that stay out do not hide the others at the next opening.
+    rebuilt.bind_store(&store).unwrap();
+    assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
 }
 
 /// A graph with one text whose rebuild is queued.
@@ -814,6 +817,171 @@ fn larger_budget_retries() {
     let (store, index) = open(256);
     crate::flush_search_queue(&store, &index).unwrap();
     assert_eq!(index.search("word", 8).unwrap().len(), 1);
+}
+
+/// A node whose index has lost the texts of all its graphs, and these in the order in which they are
+/// indexed anew.
+fn lost_texts(root: &Path) -> (CraqleNode, Vec<GraphId>) {
+    let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(64 << 10);
+    let options = crate::CraqleOptions::default().with_memory_budget(memory);
+    let node = CraqleNode::open_with_options(root, options).unwrap();
+    let graphs = (0..4).map(|number| GraphId::new(&format!("urn:test:anew:{number}")));
+    let mut graphs: Vec<_> = graphs.collect();
+    graphs.sort_by_key(|graph| crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0)));
+    for graph in &graphs {
+        let request = crate_request(graph, "anewneedle", true);
+        node.create_crate(&AllowAllAuthorizer, request).unwrap();
+    }
+    node.flush_search_updates().unwrap();
+    for graph in &graphs {
+        node.search.delete_graph_documents(graph.as_str()).unwrap();
+    }
+    node.search.commit().unwrap();
+    assert!(node.search.search("anewneedle", 8).unwrap().is_empty());
+    (node, graphs)
+}
+
+/// A graph with a too large text is named at the end, after all others were indexed anew.
+#[test]
+fn reindex_goes_on() {
+    let dir = tempdir().unwrap();
+    let (node, graphs) = lost_texts(dir.path());
+    write_text(&node.store, &graphs[0], (0, &"word ".repeat(10_000)));
+    let diagnostics = crate::GraphDiagnostics::default();
+    let stored = node.store.set_graph_diagnostics(&graphs[0], &diagnostics);
+    stored.unwrap();
+    let ended = node.reindex_search().unwrap_err();
+    assert_eq!(ended.kind(), crate::CraqleErrorKind::QueryLimit, "{ended}");
+    let crate::CraqleError::ReindexIncomplete {
+        graphs: left,
+        source,
+    } = ended
+    else {
+        panic!("{ended}");
+    };
+    assert_eq!(left, graphs[..1]);
+    assert_eq!(node.search.search("anewneedle", 8).unwrap().len(), 3);
+    // The error lists all graphs, and its message only the first ones.
+    let graphs = [0, 1, 2, 3, 4].map(|number| GraphId::new(&format!("urn:g{number}")));
+    let graphs = graphs.to_vec();
+    let message = crate::CraqleError::ReindexIncomplete { graphs, source }.to_string();
+    assert!(
+        message.contains(": 5 (urn:g0, urn:g1, urn:g2, ...), "),
+        "{message}"
+    );
+}
+
+/// A graph that is deleted while the others are indexed anew is no failure.
+#[test]
+fn reindex_skips_deleted() {
+    let dir = tempdir().unwrap();
+    let (node, graphs) = lost_texts(dir.path());
+    let (reached, scanned) = mpsc::channel();
+    let (release, go) = mpsc::channel();
+    node.set_reindex_gate(reached, go);
+    std::thread::scope(|scope| {
+        let ended = scope.spawn(|| node.reindex_search());
+        scanned.recv().unwrap();
+        node.delete_graph(&AllowAllAuthorizer, &graphs[1]).unwrap();
+        release.send(()).unwrap();
+        ended.join().unwrap().unwrap();
+    });
+    node.flush_search_updates().unwrap();
+    assert_eq!(node.search.search("anewneedle", 8).unwrap().len(), 3);
+}
+
+/// Graphs that could not be indexed anew keep their texts at the next opening, although the worker
+/// did not run in between.
+#[test]
+fn reindex_retains_texts() {
+    let dir = tempdir().unwrap();
+    let (mut node, graphs) = lost_texts(dir.path());
+    node.reindex_search().unwrap();
+    node.flush_search_updates().unwrap();
+    assert!(node.search_worker.shutdown());
+    write_text(&node.store, &graphs[0], (0, &"word ".repeat(10_000)));
+    node.reindex_search().unwrap_err();
+    for _ in 0..2 {
+        let hits = node.search.search("anewneedle", 8).unwrap();
+        assert_eq!(hits.len(), graphs.len());
+        assert_eq!(node.search.bind_store(&node.store).unwrap(), None);
+    }
+}
+
+/// A reindex that ends well certifies what it changed, so the next opening builds nothing anew.
+#[test]
+fn reindex_certifies_texts() {
+    let dir = tempdir().unwrap();
+    let (mut node, graphs) = lost_texts(dir.path());
+    assert!(node.search_worker.shutdown());
+    node.reindex_search().unwrap();
+    let texts = node
+        .store
+        .search_manifest_digest(node.search.index_id())
+        .unwrap();
+    drop(node);
+
+    let node = CraqleNode::open(dir.path()).unwrap();
+    let hits = node.search.search("anewneedle", 8).unwrap();
+    assert_eq!(hits.len(), graphs.len());
+    let coverage = node.store.search_coverage().unwrap().unwrap();
+    assert_eq!(
+        (coverage.rebuild, coverage.manifest_hash),
+        (None, texts.hash)
+    );
+}
+
+/// A change that comes after a flush stays above what the flush certified, although the reindex
+/// acknowledges its graph with an earlier token.
+#[test]
+fn reindex_after_flush() {
+    let dir = tempdir().unwrap();
+    let (mut node, graphs) = lost_texts(dir.path());
+    assert!(node.search_worker.shutdown());
+    let (reached, scanned) = mpsc::channel();
+    let (release, go) = mpsc::channel();
+    node.set_reindex_gate(reached, go);
+    std::thread::scope(|scope| {
+        let ended = scope.spawn(|| node.reindex_search());
+        scanned.recv().unwrap();
+        crate::flush_search_queue(&node.store, &node.search).unwrap();
+        for graph in &graphs[..2] {
+            write_text(&node.store, graph, (0, &"word ".repeat(10_000)));
+        }
+        release.send(()).unwrap();
+        ended.join().unwrap().unwrap_err();
+    });
+    assert_eq!(node.search.bind_store(&node.store).unwrap(), None);
+}
+
+/// Graphs that could not be indexed anew hold memory only until the next pass over the queue.
+#[test]
+fn reindex_frees_sources() {
+    let dir = tempdir().unwrap();
+    let (mut node, _) = lost_texts(dir.path());
+    assert!(node.search_worker.shutdown());
+    let large = [0, 1, 2].map(|number| GraphId::new(&format!("urn:test:large:{number}")));
+    for graph in &large {
+        node.store.create_graph(graph).unwrap();
+        write_text(&node.store, graph, (0, &"word ".repeat(10_000)));
+        let diagnostics = crate::GraphDiagnostics::default();
+        let stored = node.store.set_graph_diagnostics(graph, &diagnostics);
+        stored.unwrap();
+    }
+    node.reindex_search().unwrap_err();
+    assert_ne!(node.search.stage_bytes(), 0);
+    crate::flush_search_queue(&node.store, &node.search).unwrap_err();
+    assert_eq!(node.search.stage_bytes(), 0);
+    let queued = node.store.drain_reindex_queue(8).unwrap();
+    assert_eq!(queued.len(), large.len());
+    for graph in &large {
+        let id = graph_queue_id(QueueKind::Reindex, graph);
+        let note = node.store.fts_failure(&id).unwrap().unwrap();
+        assert_eq!(
+            (note.retry_at_ms, &*note.code),
+            (u64::MAX, "item-too-large")
+        );
+    }
 }
 
 /// A store with a text that is left out finds all others right after it opens again, whatever
