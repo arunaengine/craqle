@@ -4,10 +4,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::RoCrateVersion;
+use crate::cache::BoundedCache;
 use crate::core::{
     Batch, CrateRenderHints, CrateViolation, EncodedTerm, GraphId, GraphPolicy,
     MaterializedQuadChange, vocab,
@@ -17,7 +18,7 @@ use crate::store::{
     EncodedQuad, GraphSubjectPredicate, PageCursor, PageRequest, TermId, hash_term,
 };
 use oxjsonld::{JsonLdParser, JsonLdRemoteDocument as RemoteDocument};
-use oxrdf::{NamedNode, NamedOrBlankNode as SubjectNode, Quad, Term, Triple};
+use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode as SubjectNode, Quad, Term, Triple};
 use rocraters::ro_crate::constraints::{DataType, EntityValue, Id, License};
 use rocraters::ro_crate::context::RoCrateContext;
 use rocraters::ro_crate::contextual_entity::ContextualEntity;
@@ -2873,7 +2874,7 @@ fn validate_import_limits(
 
 fn canonicalize_value(value: &serde_json::Value) -> Result<CanonicalJsonLd, RoCrateError> {
     let mut lines = BTreeSet::new();
-    for quad in jsonld_quads(value)? {
+    for quad in jsonld_quads(value)?.iter() {
         EncodedTerm::from_term(&quad.object)?;
         lines.insert(format!("{quad} ."));
     }
@@ -2888,18 +2889,45 @@ fn canonicalize_value(value: &serde_json::Value) -> Result<CanonicalJsonLd, RoCr
     })
 }
 
-fn jsonld_quads(value: &serde_json::Value) -> Result<Vec<Quad>, RoCrateError> {
+fn jsonld_quads(value: &serde_json::Value) -> Result<Arc<[Quad]>, RoCrateError> {
     jsonld_quads_bounded(value, None)
 }
 
 fn jsonld_quads_limited(
     value: &serde_json::Value,
     limits: &RoCrateImportLimits,
-) -> Result<Vec<Quad>, RoCrateError> {
+) -> Result<Arc<[Quad]>, RoCrateError> {
     jsonld_quads_bounded(value, Some(limits))
 }
 
+/// Reads a document, or takes the quads of the same one that was read lately.
 fn jsonld_quads_bounded(
+    value: &serde_json::Value,
+    limits: Option<&RoCrateImportLimits>,
+) -> Result<Arc<[Quad]>, RoCrateError> {
+    // The key is the value, because a crate that was written again has another text.
+    let text = serde_json::to_vec(value)?;
+    let key = *blake3::hash(&text).as_bytes();
+    drop(text);
+    let read = || READ_QUADS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = read().get_cloned(&key);
+    if let Some(quads) = known {
+        // Whoever read it before may have had other limits or none.
+        if let Some(limits) = limits {
+            let mut usage = ImportUsage::default();
+            quads.iter().try_for_each(|quad| usage.add(quad, limits))?;
+        }
+        return Ok(quads);
+    }
+    let quads: Arc<[Quad]> = parse_document(value, limits)?.into();
+    let bytes: Option<usize> = quads.iter().map(kept_bytes).sum();
+    if let Some(bytes) = bytes.filter(|bytes| *bytes <= READ_QUADS_BYTES / 8) {
+        read().insert(key, Arc::clone(&quads), bytes);
+    }
+    Ok(quads)
+}
+
+fn parse_document(
     value: &serde_json::Value,
     limits: Option<&RoCrateImportLimits>,
 ) -> Result<Vec<Quad>, RoCrateError> {
@@ -2936,23 +2964,81 @@ fn parse_jsonld(
         .with_load_document_callback(|url, _| load_context(url));
 
     let mut quads = Vec::new();
-    let mut blank_nodes = HashSet::new();
-    let mut literal_bytes = 0usize;
+    let mut usage = ImportUsage::default();
     for quad in parser {
         let quad = quad.map_err(|error| RoCrateError::JsonLd(error.to_string()))?;
         if let Some(limits) = limits {
-            enforce_import_limit(
-                "max_expanded_triples",
-                quads.len().saturating_add(1),
-                limits.max_expanded_triples,
-            )?;
-            collect_import_usage(&quad, &mut blank_nodes, &mut literal_bytes);
-            enforce_import_limit("max_blank_nodes", blank_nodes.len(), limits.max_blank_nodes)?;
-            enforce_import_limit("max_literal_bytes", literal_bytes, limits.max_literal_bytes)?;
+            usage.add(&quad, limits)?;
         }
         quads.push(quad);
     }
     Ok(quads)
+}
+
+/// Bytes of the quads kept for documents that are read again soon.
+const READ_QUADS_BYTES: usize = 32 * 1_048_576;
+
+/// The quads of documents read lately, by the hash of their value. Storing one crate reads it
+/// several times: to check its rules, to validate it, for its digest and for its changes.
+static READ_QUADS: LazyLock<Mutex<QuadsByHash>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(usize::MAX, READ_QUADS_BYTES)));
+
+type QuadsByHash = BoundedCache<[u8; 32], Arc<[Quad]>>;
+
+/// What a kept quad holds. `None` stands for a blank node that the parser named at random, which
+/// two readings of a document must not share.
+fn kept_bytes(quad: &Quad) -> Option<usize> {
+    let blank = |node: &BlankNode| {
+        let random = node.as_ref().unique_id().is_some();
+        (!random).then(|| node.as_str().len())
+    };
+    let subject = match &quad.subject {
+        SubjectNode::NamedNode(node) => node.as_str().len(),
+        SubjectNode::BlankNode(node) => blank(node)?,
+    };
+    let object = match &quad.object {
+        Term::NamedNode(node) => node.as_str().len(),
+        Term::BlankNode(node) => blank(node)?,
+        Term::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        Term::Triple(_) => return None,
+    };
+    let graph = match &quad.graph_name {
+        GraphName::NamedNode(node) => node.as_str().len(),
+        GraphName::BlankNode(node) => blank(node)?,
+        GraphName::DefaultGraph => 0,
+    };
+    let texts = subject + quad.predicate.as_str().len() + object + graph;
+    Some(std::mem::size_of::<Quad>() + texts)
+}
+
+/// How much of the import limits the quads of a document use up.
+#[derive(Default)]
+struct ImportUsage {
+    triples: usize,
+    blank_nodes: HashSet<String>,
+    literal_bytes: usize,
+}
+
+impl ImportUsage {
+    fn add(&mut self, quad: &Quad, limits: &RoCrateImportLimits) -> Result<(), RoCrateError> {
+        self.triples += 1;
+        enforce_import_limit(
+            "max_expanded_triples",
+            self.triples,
+            limits.max_expanded_triples,
+        )?;
+        collect_import_usage(quad, &mut self.blank_nodes, &mut self.literal_bytes);
+        enforce_import_limit(
+            "max_blank_nodes",
+            self.blank_nodes.len(),
+            limits.max_blank_nodes,
+        )?;
+        enforce_import_limit(
+            "max_literal_bytes",
+            self.literal_bytes,
+            limits.max_literal_bytes,
+        )
+    }
 }
 
 /// Term maps of the embedded contexts, parsed once per process.
@@ -3176,12 +3262,12 @@ fn jsonld_triples_limited(
     value: &serde_json::Value,
     limits: &RoCrateImportLimits,
 ) -> Result<BTreeSet<TripleKey>, RoCrateError> {
-    triples_from_quads(graph_id, jsonld_quads_limited(value, limits)?)
+    triples_from_quads(graph_id, &jsonld_quads_limited(value, limits)?)
 }
 
 fn triples_from_quads(
     graph_id: &GraphId,
-    quads: Vec<Quad>,
+    quads: &[Quad],
 ) -> Result<BTreeSet<TripleKey>, RoCrateError> {
     let metadata = format!("{JSONLD_BASE_IRI}{METADATA_ID}");
     let about = vocab::schema_about();
@@ -3199,19 +3285,19 @@ fn triples_from_quads(
     });
 
     quads
-        .into_iter()
+        .iter()
         .map(|quad| {
             Ok((
-                remap_subject(quad.subject, import_root.as_deref(), graph_id),
+                remap_subject(&quad.subject, import_root.as_deref(), graph_id),
                 EncodedTerm::from_named_node(&quad.predicate),
-                remap_object(quad.object, import_root.as_deref(), graph_id)?,
+                remap_object(&quad.object, import_root.as_deref(), graph_id)?,
             ))
         })
         .collect()
 }
 
 fn remap_subject(
-    subject: SubjectNode,
+    subject: &SubjectNode,
     import_root: Option<&str>,
     graph_id: &GraphId,
 ) -> EncodedTerm {
@@ -3222,17 +3308,17 @@ fn remap_subject(
 }
 
 fn remap_object(
-    object: Term,
+    object: &Term,
     import_root: Option<&str>,
     graph_id: &GraphId,
 ) -> Result<EncodedTerm, RoCrateError> {
     Ok(match object {
         Term::NamedNode(node) => remap_node(node, import_root, graph_id),
-        object => EncodedTerm::from_term(&object)?,
+        object => EncodedTerm::from_term(object)?,
     })
 }
 
-fn remap_node(node: NamedNode, import_root: Option<&str>, graph_id: &GraphId) -> EncodedTerm {
+fn remap_node(node: &NamedNode, import_root: Option<&str>, graph_id: &GraphId) -> EncodedTerm {
     let iri = node.as_str();
     let mapped = if import_root == Some(iri) {
         graph_id.as_str().to_string()
@@ -4313,6 +4399,98 @@ mod tests {
         }
         label_blank_nodes(&mut value, "", true, &terms);
         value
+    }
+
+    /// A crate whose files, texts and faults follow from its number.
+    fn numbered_crate(number: usize) -> serde_json::Value {
+        let files = (0..number % 5).map(|file| {
+            let kind = ["File", "ImageObject"][file % 2];
+            let mut entity = serde_json::json!({
+                "@id": format!("file-{number}-{file}"),
+                "@type": kind,
+                "name": format!("File {file} \"of\" {number}"),
+                "contentSize": file * number,
+                "position": number as f64 / 4.0,
+            });
+            // A node without `@id`, which gets a name from its place because it has a type.
+            if number.is_multiple_of(3) {
+                entity["author"] = serde_json::json!({"@type": "Person", "name": "Someone"});
+            }
+            entity
+        });
+        let mut graph = vec![
+            serde_json::json!({
+                "@id": METADATA_ID, "@type": "CreativeWork", "about": {"@id": "./"},
+                "conformsTo": {"@id": ROCRATE_SPEC_URL},
+            }),
+            serde_json::json!({"@id": "./", "@type": "Dataset", "name": format!("Crate {number}")}),
+        ];
+        graph.extend(files);
+        let context = match number % 7 {
+            0 => serde_json::json!("https://example.org/unknown-context"),
+            1 => serde_json::json!([ROCRATE_CONTEXT_URL, {"own": "https://example.org/own"}]),
+            _ => serde_json::json!(ROCRATE_CONTEXT_URL),
+        };
+        serde_json::json!({"@context": context, "@graph": graph})
+    }
+
+    /// Crates read again give the quads and the refusals of a first reading, whatever limits the
+    /// earlier readings had.
+    #[test]
+    fn kept_quads_equal() {
+        let outcome = |quads: Result<Vec<Quad>, RoCrateError>| quads.map_err(|e| e.to_string());
+        let mut refused = 0;
+        for number in 0..140 {
+            let value = numbered_crate(number);
+            let limits = RoCrateImportLimits {
+                max_expanded_triples: 1 + number % 23,
+                max_blank_nodes: number % 3,
+                max_literal_bytes: 20 + number,
+                ..RoCrateImportLimits::production()
+            };
+            for limits in [None, Some(&limits), Some(&limits), None] {
+                let expected = outcome(parse_document(&value, limits));
+                let read = jsonld_quads_bounded(&value, limits).map(|quads| quads.to_vec());
+                assert_eq!(outcome(read), expected, "crate {number}");
+                refused += usize::from(limits.is_some() && expected.is_err());
+            }
+            let digests = [(), ()].map(|()| canonicalize_value(&value).ok());
+            assert_eq!(digests[0], digests[1]);
+        }
+        assert!((41..280).contains(&refused), "{refused}");
+    }
+
+    #[test]
+    fn rewritten_text_shared() {
+        let value = numbered_crate(9);
+        let [indented, compact] = [
+            serde_json::to_string_pretty(&value).unwrap(),
+            serde_json::to_string(&value).unwrap(),
+        ]
+        .map(|text| jsonld_quads(&serde_json::from_str(&text).unwrap()).unwrap());
+        assert!(Arc::ptr_eq(&indented, &compact));
+        let other = jsonld_quads(&numbered_crate(10)).unwrap();
+        assert_ne!(other, compact);
+    }
+
+    /// Nodes that the parser names at random stay apart in two readings of one document.
+    #[test]
+    fn unnamed_nodes_apart() {
+        let mut value = numbered_crate(2);
+        value["@graph"][1]["author"] = serde_json::json!({"name": "Someone"});
+        let names = [(), ()].map(|()| {
+            let quads = jsonld_quads(&value).unwrap();
+            let names: BTreeSet<String> = quads
+                .iter()
+                .filter_map(|quad| match &quad.object {
+                    Term::BlankNode(node) => Some(node.as_str().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(names.len(), 1);
+            names
+        });
+        assert_ne!(names[0], names[1]);
     }
 
     /// Inlining only the used context terms must not change the expanded triples.
