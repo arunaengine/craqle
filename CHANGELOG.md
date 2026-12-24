@@ -40,6 +40,13 @@ All notable changes to Craqle are documented here.
 - `delete_graph` and `set_policy_with` check the right of the caller when they have the graph. A
   right that was withdrawn while they waited for it no longer counts.
 - Two policies that are set at the same time get different tags, so all replicas keep the same one.
+- Exports, `describe_subject`, search results with properties, plans, validations and previews no
+  longer show content that was stored with a stricter policy after the right was checked.
+- A SPARQL update finds its changes again if its graph changed while it waited. Two updates that
+  replaced the same value left both new ones.
+- `list_rejected_replication_records` leaves out records without a graph and graphs that the caller
+  may not read, instead of failing. Creating a deleted graph is checked by the last policy of that
+  graph, and `bind_shacl` checks the right to read the rules again right before it binds them.
 - Reconciliation no longer fails with an expired cursor after a local topic reset that keeps
   the genesis, once the topic again holds every own record the cursor consumed. It resets the
   cursor to the start of the new epoch and replays the topic; records the graph already holds

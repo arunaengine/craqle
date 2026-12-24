@@ -62,13 +62,14 @@ mod validation_delta;
 
 mod auth;
 mod history;
+#[cfg(test)]
+mod read_tests;
 #[cfg(feature = "shacl-core")]
 pub mod shacl;
 mod sync;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::hash_map::Entry;
 use std::panic;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -2022,6 +2023,8 @@ impl CraqleNode {
                 }
             };
             let binding_guard = self.store.binding_guard();
+            // No policy changes under this guard, so the right to read the rules holds until then.
+            self.authorize_shape_versions(auth, &status.shape_versions)?;
             if self.store.graph_version_digest(&binding.data_graph)? == data_version
                 && self.store.graph_version_digest(&binding.shapes_graph)? == shapes_version
                 && self.shacl.versions_are_current(&status.shape_versions)?
@@ -2912,15 +2915,24 @@ impl CraqleNode {
         self.replication_rejections.load(Ordering::Relaxed)
     }
 
+    /// The rejected records of all graphs that the caller may read. One without a graph is left
+    /// out, because nobody's right to it can be checked.
     pub fn list_rejected_replication_records(
         &self,
         auth: &dyn Authorizer,
     ) -> Result<Vec<RejectedReplicationRecord>> {
+        let mut readable = Vec::new();
         let records = self.store.replication_rejections()?;
-        for record in &records {
-            self.authorize_rejection_record(auth, record, Action::Read)?;
+        for record in records.into_iter().filter(|record| record.graph.is_some()) {
+            match self.authorize_rejection_record(auth, &record, Action::Read) {
+                Ok(()) => readable.push(record),
+                Err(CraqleError::Authorization(AuthorizationError::PermissionDenied {
+                    ..
+                })) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(records)
+        Ok(readable)
     }
 
     pub fn inspect_rejected_replication_record(
@@ -3257,14 +3269,15 @@ impl CraqleNode {
             policy,
         } = request;
         let policy = policy.normalized();
-        self.ensure_policy_action(&graph, &policy, auth, Action::Write)?;
-        Ok(self.manager().validate_create_crate(
-            &graph,
-            &name,
-            &description,
-            &date_published,
-            license.as_deref(),
-        )?)
+        self.read_graph((auth, &graph, Some(&policy), Action::Write), || {
+            Ok(self.manager().validate_create_crate(
+                &graph,
+                &name,
+                &description,
+                &date_published,
+                license.as_deref(),
+            )?)
+        })
     }
 
     /// Create or replace a root-linked data entity using a typed request.
@@ -3506,14 +3519,16 @@ impl CraqleNode {
 
     /// Export the full visible RO-Crate as JSON-LD.
     pub fn export_rocrate(&self, auth: &dyn Authorizer, graph: &GraphId) -> Result<String> {
-        self.ensure_graph_action(graph, auth, Action::Read)?;
-        Ok(self.manager().export_jsonld(graph)?)
+        self.read_graph((auth, graph, None, Action::Read), || {
+            Ok(self.manager().export_jsonld(graph)?)
+        })
     }
 
     /// Export a summary JSON-LD view without paged data entities.
     pub fn export_rocrate_summary(&self, auth: &dyn Authorizer, graph: &GraphId) -> Result<String> {
-        self.ensure_graph_action(graph, auth, Action::Read)?;
-        Ok(self.manager().export_jsonld_summary(graph)?)
+        self.read_graph((auth, graph, None, Action::Read), || {
+            Ok(self.manager().export_jsonld_summary(graph)?)
+        })
     }
 
     /// Export a paged JSON-LD view using an offset cursor.
@@ -3524,8 +3539,9 @@ impl CraqleNode {
         offset: usize,
         limit: usize,
     ) -> Result<RoCratePage> {
-        self.ensure_graph_action(graph, auth, Action::Read)?;
-        Ok(self.manager().export_jsonld_page(graph, offset, limit)?)
+        self.read_graph((auth, graph, None, Action::Read), || {
+            Ok(self.manager().export_jsonld_page(graph, offset, limit)?)
+        })
     }
 
     /// Export a paged JSON-LD view using a versioned opaque cursor returned by
@@ -3537,8 +3553,9 @@ impl CraqleNode {
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<RoCratePage> {
-        self.ensure_graph_action(graph, auth, Action::Read)?;
-        Ok(self.manager().export_page_after(graph, cursor, limit)?)
+        self.read_graph((auth, graph, None, Action::Read), || {
+            Ok(self.manager().export_page_after(graph, cursor, limit)?)
+        })
     }
 
     /// Replace the current visible RO-Crate state from a JSON-LD document.
@@ -3692,8 +3709,9 @@ impl CraqleNode {
         policy: GraphPolicy,
     ) -> Result<Vec<CoreChange>> {
         let policy = policy.normalized();
-        self.ensure_policy_action(&graph, &policy, auth, Action::Write)?;
-        Ok(self.manager().plan_checked_import(&graph, jsonld)?)
+        self.read_graph((auth, &graph, Some(&policy), Action::Write), || {
+            Ok(self.manager().plan_checked_import(&graph, jsonld)?)
+        })
     }
 
     /// Plan a strict authorized RO-Crate replacement without side effects.
@@ -3704,8 +3722,9 @@ impl CraqleNode {
         graph: &GraphId,
         jsonld: &str,
     ) -> Result<Vec<MaterializedQuadChange>> {
-        self.ensure_graph_action(graph, auth, Action::Write)?;
-        Ok(self.manager().plan_checked_import(graph, jsonld)?)
+        self.read_graph((auth, graph, None, Action::Write), || {
+            Ok(self.manager().plan_checked_import(graph, jsonld)?)
+        })
     }
 
     /// Plan a validated data patch without applying side effects.
@@ -3716,17 +3735,18 @@ impl CraqleNode {
         request: &PatchEntityRequest,
     ) -> Result<Vec<MaterializedQuadChange>> {
         let graph = &request.entity.graph;
-        self.ensure_graph_action(graph, auth, Action::Write)?;
-        let changes = self.manager().plan_patch_data(
-            graph,
-            &request.entity.entity_id,
-            &request.entity.entity_type,
-            &request.entity.name,
-            &request.entity.additional_triples,
-            &request.replaced_predicates,
-        )?;
-        self.replication.check_planned_changes(graph, &changes)?;
-        Ok(changes)
+        self.read_graph((auth, graph, None, Action::Write), || {
+            let changes = self.manager().plan_patch_data(
+                graph,
+                &request.entity.entity_id,
+                &request.entity.entity_type,
+                &request.entity.name,
+                &request.entity.additional_triples,
+                &request.replaced_predicates,
+            )?;
+            self.replication.check_planned_changes(graph, &changes)?;
+            Ok(changes)
+        })
     }
 
     /// Plan removing one root-linked `File` entity and the root's `hasPart` link to it, without
@@ -3737,10 +3757,11 @@ impl CraqleNode {
         request: &RemoveEntityRequest,
     ) -> Result<Vec<MaterializedQuadChange>> {
         let graph = &request.graph;
-        self.ensure_graph_action(graph, auth, Action::Write)?;
-        let changes = self.manager().plan_remove_data(graph, &request.entity_id)?;
-        self.replication.check_planned_changes(graph, &changes)?;
-        Ok(changes)
+        self.read_graph((auth, graph, None, Action::Write), || {
+            let changes = self.manager().plan_remove_data(graph, &request.entity_id)?;
+            self.replication.check_planned_changes(graph, &changes)?;
+            Ok(changes)
+        })
     }
 
     /// Change set [`CraqleNode::patch_contextual_with`] would commit for
@@ -3751,17 +3772,18 @@ impl CraqleNode {
         request: &PatchEntityRequest,
     ) -> Result<Vec<MaterializedQuadChange>> {
         let graph = &request.entity.graph;
-        self.ensure_graph_action(graph, auth, Action::Write)?;
-        let changes = self.manager().plan_patch_contextual(
-            graph,
-            &request.entity.entity_id,
-            &request.entity.entity_type,
-            &request.entity.name,
-            &request.entity.additional_triples,
-            &request.replaced_predicates,
-        )?;
-        self.replication.check_planned_changes(graph, &changes)?;
-        Ok(changes)
+        self.read_graph((auth, graph, None, Action::Write), || {
+            let changes = self.manager().plan_patch_contextual(
+                graph,
+                &request.entity.entity_id,
+                &request.entity.entity_type,
+                &request.entity.name,
+                &request.entity.additional_triples,
+                &request.replaced_predicates,
+            )?;
+            self.replication.check_planned_changes(graph, &changes)?;
+            Ok(changes)
+        })
     }
 
     /// Preview the canonical RDF changes implied by a JSON-LD document.
@@ -3771,10 +3793,14 @@ impl CraqleNode {
         graph: &GraphId,
         jsonld: &str,
     ) -> Result<Vec<CoreChange>> {
-        if self.store.contains_graph(graph)? {
-            self.ensure_graph_action(graph, auth, Action::Write)?;
+        let plan = || Ok(self.manager().plan_import_jsonld(graph, jsonld)?);
+        if !self.store.contains_graph(graph)? {
+            let planned = plan();
+            if !self.store.contains_graph(graph)? {
+                return planned;
+            }
         }
-        Ok(self.manager().plan_import_jsonld(graph, jsonld)?)
+        self.read_graph((auth, graph, None, Action::Write), plan)
     }
 
     /// Apply a SPARQL update and publish the resulting replication batch.
@@ -3793,7 +3819,8 @@ impl CraqleNode {
         sparql_update: &str,
         options: &UpdateOptions,
     ) -> Result<Option<Batch>> {
-        let changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
+        let before = self.store.read_snapshot();
+        let mut changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
         if changes.is_empty() {
             return Ok(None);
         }
@@ -3814,6 +3841,18 @@ impl CraqleNode {
             self.ensure_graph_action(graph, auth, Action::Write)?;
         }
         let graph = single?;
+        let id = store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+        if before.graph_version(&self.store, id)? != self.store.graph_version_digest(&graph)? {
+            // The graph changed during the wait, and with it what the update finds there.
+            changes = self.sparql.evaluate_update(auth, sparql_update, options)?;
+            if changes.is_empty() {
+                return Ok(None);
+            }
+            if single_change_graph(&changes)? != graph {
+                drop(_write);
+                return self.apply_sparql_update_with_options(auth, sparql_update, options);
+            }
+        }
         let batch = self.replication.local_apply_changes(&graph, changes)?;
         Ok(Some(self.finish_batch(&graph, batch)?))
     }
@@ -4226,9 +4265,10 @@ impl CraqleNode {
         auth: &dyn Authorizer,
         req: DescribeRequest<'_>,
     ) -> Result<Vec<(EncodedTerm, EncodedTerm)>> {
-        self.ensure_graph_action(req.graph, auth, Action::Read)?;
-        let ctx = self.describe_ctx(req.graph)?;
-        self.describe_in_ctx(&ctx, req.subject_id)
+        self.read_graph((auth, req.graph, None, Action::Read), || {
+            let ctx = self.describe_ctx(req.graph)?;
+            self.describe_in_ctx(&ctx, req.subject_id)
+        })
     }
 
     /// Hydrate visible hits with policy and orphan state memoized per graph.
@@ -4245,34 +4285,39 @@ impl CraqleNode {
         scope: &SearchScope<'_>,
         hits: &[SearchHit],
     ) -> Result<Vec<HydratedSearchHit>> {
-        let mut contexts: HashMap<String, Option<DescribeCtx>> = HashMap::new();
-        let mut hydrated = Vec::with_capacity(hits.len());
-
-        for hit in hits {
-            scope.check()?;
-            let ctx = match contexts.entry(hit.graph_id.clone()) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let graph = GraphId::new(&hit.graph_id);
-                    let ctx = match self.ensure_graph_action(&graph, scope.auth, Action::Read) {
-                        Ok(()) => Some(self.describe_ctx(&graph)?),
-                        Err(CraqleError::Authorization(_)) => None,
-                        Err(error) => return Err(error),
-                    };
-                    entry.insert(ctx)
-                }
-            };
-
-            let Some(ctx) = ctx.as_ref() else {
-                continue;
-            };
-            hydrated.push(HydratedSearchHit {
-                hit: hit.clone(),
-                properties: self.describe_in_ctx(ctx, &hit.subject_iri)?,
+        let mut places: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (place, hit) in hits.iter().enumerate() {
+            places.entry(&hit.graph_id).or_default().push(place);
+        }
+        let mut found = vec![None; hits.len()];
+        for (graph, places) in places {
+            let graph = GraphId::new(graph);
+            let described = self.read_graph((scope.auth, &graph, None, Action::Read), || {
+                let ctx = self.describe_ctx(&graph)?;
+                let subjects = places.iter().map(|place| {
+                    scope.check()?;
+                    self.describe_in_ctx(&ctx, &hits[*place].subject_iri)
+                });
+                subjects.collect::<Result<Vec<_>>>()
             });
+            match described {
+                Ok(described) => {
+                    for (place, properties) in places.into_iter().zip(described) {
+                        found[place] = Some(properties);
+                    }
+                }
+                Err(CraqleError::Authorization(_)) => {}
+                Err(error) => return Err(error),
+            }
         }
         scope.check()?;
-        Ok(hydrated)
+        let hydrated = hits.iter().zip(found).filter_map(|(hit, properties)| {
+            Some(HydratedSearchHit {
+                hit: hit.clone(),
+                properties: properties?,
+            })
+        });
+        Ok(hydrated.collect())
     }
 
     /// Search and hydrate visible resources in one call.
@@ -4568,6 +4613,26 @@ impl CraqleNode {
         Ok(())
     }
 
+    /// Reads a graph under one policy, or under the given one while it does not exist. Each policy
+    /// has a tag of its own, so an equal one before and after covers all that was read.
+    fn read_graph<T>(
+        &self,
+        (auth, graph, new, action): (&dyn Authorizer, &GraphId, Option<&GraphPolicy>, Action),
+        read: impl Fn() -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            let stored = self.store.stored_policy(graph)?;
+            let policy = stored.as_ref().map(|stored| &stored.policy).or(new);
+            auth.authorize(graph, policy.unwrap_or(&GraphPolicy::default()), action)?;
+            let found = read();
+            if self.store.stored_policy(graph)? == stored {
+                return found;
+            }
+        }
+    }
+
+    /// Checks a graph that may not exist yet by the policy it is going to have. A deleted graph
+    /// keeps its last one, so that others learn nothing about it.
     fn ensure_policy_action(
         &self,
         graph: &GraphId,
@@ -4578,7 +4643,8 @@ impl CraqleNode {
         let policy = if self.store.contains_graph(graph)? {
             self.store.graph_policy(graph)?
         } else {
-            next_policy.clone()
+            let deleted = self.store.deleted_graph_policy(graph)?;
+            deleted.unwrap_or_else(|| next_policy.clone())
         };
         auth.authorize(graph, &policy, action)?;
         Ok(())
