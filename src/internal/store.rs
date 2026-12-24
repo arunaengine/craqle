@@ -10676,9 +10676,8 @@ impl GraphStore {
         self.reindex_since(graph, u64::MAX)
     }
 
-    /// Queues a graph as a whole, unless it waits already, and returns the token at which it is
-    /// due. That is `since` at the latest, the token of the work that asks for it, so that no pass
-    /// or flush has to go further for it.
+    /// Queues a graph as a whole, unless it waits already, and returns when it is due: at `since` at
+    /// the latest, the token of the work that asks for it, so that no target has to be raised.
     #[cfg(feature = "search")]
     pub(crate) fn reindex_since(&self, graph: &GraphId, since: u64) -> Result<(u64, bool)> {
         let graph_id = self
