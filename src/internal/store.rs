@@ -279,7 +279,8 @@ const SEARCH_NEXT_KEY: &[u8] = b"N";
 const SEARCH_COVERAGE_KEY: &[u8] = b"C";
 const SEARCH_HEAD_KEY: &[u8] = b"H";
 const SEARCH_SCHEMA_KEY: &[u8] = b"V";
-/// Stored once the failures are gone that earlier versions noted for documents of a normal size.
+/// The budget of the last opening, stored once the failures are gone that a smaller budget or an
+/// earlier version noted.
 const SEARCH_RETRY_KEY: &[u8] = b"T";
 #[cfg(feature = "search")]
 const SEARCH_MANIFEST_KEY: &[u8] = b"M";
@@ -8417,6 +8418,7 @@ impl GraphStore {
     }
 
     fn migrate_search_meta(&self) -> Result<()> {
+        let budget = self.memory_budget().prepared_work_bytes();
         if let Some(value) = self.search_meta.get(SEARCH_SCHEMA_KEY)? {
             let found = u16::from_be_bytes(
                 value
@@ -8430,7 +8432,14 @@ impl GraphStore {
                     supported: SEARCH_META_FORMAT,
                 });
             }
-            if found == SEARCH_META_FORMAT && self.search_meta.contains_key(SEARCH_RETRY_KEY)? {
+            let noted = self.search_meta.get(SEARCH_RETRY_KEY)?;
+            let noted = noted.and_then(|value| decode_u64(value.as_ref(), "search budget").ok());
+            if found == SEARCH_META_FORMAT && noted.is_some_and(|noted| noted >= budget) {
+                if noted != Some(budget) {
+                    let mut batch = self.buffered_batch();
+                    batch.insert(&self.search_meta, SEARCH_RETRY_KEY, budget.to_be_bytes());
+                    self.commit_fjall_batch(batch)?;
+                }
                 return Ok(());
             }
         }
@@ -8451,7 +8460,7 @@ impl GraphStore {
                     SEARCH_SCHEMA_KEY,
                     SEARCH_META_FORMAT.to_be_bytes(),
                 );
-                batch.insert(&self.search_meta, SEARCH_RETRY_KEY, Vec::<u8>::new());
+                batch.insert(&self.search_meta, SEARCH_RETRY_KEY, budget.to_be_bytes());
                 self.commit_fjall_batch(batch)?;
                 return Ok(());
             }
@@ -13696,7 +13705,7 @@ mod tests {
         assert!(store.index_contains(quad));
     }
 
-    /// What an earlier version called too large gets one more try. Later marks stay.
+    /// What was called too large gets one more try after an update and with each larger budget.
     #[test]
     #[cfg(feature = "search")]
     fn earlier_failures_retried() {
@@ -13716,7 +13725,12 @@ mod tests {
             code: "item-too-large".to_owned(),
             error_kind: crate::CraqleErrorKind::QueryLimit,
         };
-        for earlier in [true, false] {
+        for (earlier, mebibytes, retried) in [
+            (true, 8, true),
+            (false, 8, false),
+            (false, 4, false),
+            (false, 8, true),
+        ] {
             store.set_fts_failure(&state).unwrap();
             if earlier {
                 let mut batch = store.buffered_batch();
@@ -13724,9 +13738,18 @@ mod tests {
                 store.commit_fjall_batch(batch).unwrap();
             }
             drop(store);
-            store = GraphStore::open(dir.path()).unwrap();
+            let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(mebibytes << 20);
+            store = GraphStore::open_with_budget(
+                dir.path(),
+                StoreOptions {
+                    kind: DatabaseKind::default(),
+                    persist_mode: Durability::Buffer,
+                    memory,
+                },
+            )
+            .unwrap();
             let kept = store.fts_failure(&state.id).unwrap();
-            assert_eq!(kept.is_none(), earlier);
+            assert_eq!(kept.is_none(), retried, "{mebibytes} MiB");
         }
     }
 
