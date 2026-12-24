@@ -10239,11 +10239,16 @@ impl GraphStore {
         } else {
             // A change that is newer than the stage found no note to clear, so another try follows.
             let seen = failure.job.as_ref().map_or(state.target, |job| job.target);
+            let mut changed = seen < tokens.latest;
             for guard in self.graphs.prefix(graph_dirty_scope(graph_id)) {
-                let (_, value) = guard.into_inner()?;
-                if decode_dirty_tokens(value.as_ref(), "graph dirty tokens")?.latest > seen {
-                    (state.attempts, state.retry_at_ms) = (1, 0);
+                if changed {
+                    break;
                 }
+                let (_, value) = guard.into_inner()?;
+                changed = decode_dirty_tokens(value.as_ref(), "graph dirty tokens")?.latest > seen;
+            }
+            if changed {
+                (state.attempts, state.retry_at_ms) = (1, 0);
             }
         }
         let stage = self.stored_search_stage(&failure.state.id.graph)?;

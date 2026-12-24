@@ -554,10 +554,10 @@ fn deleted_graphs_yield() {
 }
 
 /// A graph that a too large text kept out is indexed once that text is gone, also when it goes
-/// while the graph is still indexed from an older snapshot.
+/// while the graph is still indexed from an older snapshot, alone or in a change of many.
 #[test]
 fn corrected_graph_indexed() {
-    for noted in [true, false] {
+    for (noted, many) in [(true, false), (false, false), (false, true)] {
         let dir = tempdir().unwrap();
         let store = GraphStore::open(dir.path()).unwrap();
         let graph = GraphId::new(RAW_GRAPH);
@@ -614,14 +614,17 @@ fn corrected_graph_indexed() {
                 graph_id: quad.graph,
                 subject: quad.subject,
             };
-            store.enqueue_fts(&mut batch, subject).unwrap();
+            match many {
+                true => store.enqueue_fts_reindex(&mut batch, quad.graph).unwrap(),
+                false => store.enqueue_fts(&mut batch, subject).unwrap(),
+            }
         }
         store.commit(batch).unwrap();
         let ended = (0..300).any(|_| {
             let progress = pass();
             !progress.remaining && progress.failures.is_empty()
         });
-        assert!(ended, "the graph stays out, noted before: {noted}");
+        assert!(ended, "stays out, noted before: {noted}, many: {many}");
         let target = store.current_dirty_token();
         index.complete_coverage(&store, target).unwrap();
         assert_eq!(found(&mut index, "rebuildneedle"), 11);
