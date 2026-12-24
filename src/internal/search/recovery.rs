@@ -1136,17 +1136,17 @@ fn unsettled_deletion_passes() {
     assert_eq!([0, 1, 2, 3].map(hits), [1, 0, 0, 0]);
 }
 
-/// A text that an earlier release queued after the deletion of its graph comes off the queue. No
-/// deletion is left that would take it along.
-#[test]
-fn late_text_dropped() {
-    let dir = tempdir().unwrap();
-    let (store, index) = settled(dir.path());
+/// Creates a graph with one text, deletes it with `delete` and queues the text again after that, as
+/// an earlier release could do it.
+fn queue_late(
+    (store, index): (&GraphStore, &SearchIndex),
+    delete: impl FnOnce(&GraphStore, &GraphId),
+) {
     let graph = GraphId::new("urn:test:gone");
     store.create_graph(&graph).unwrap();
-    write_needle(&store, &graph, 0);
-    delete_unsettled(&store, &graph);
-    drain_all(&index, &store);
+    write_needle(store, &graph, 0);
+    delete(store, &graph);
+    drain_all(index, store);
     let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
     let late = crate::store::FtsSubject {
         graph_id: term(EncodedTerm::from_named_node(&graph.0)),
@@ -1155,10 +1155,33 @@ fn late_text_dropped() {
     let mut batch = store.new_batch();
     store.enqueue_fts(&mut batch, late).unwrap();
     store.commit(batch).unwrap();
-    let target = store.current_dirty_token();
+    store.catch_up_index().unwrap();
     assert_eq!(store.drain_fts_queue(8).unwrap().len(), 1);
+}
+
+/// A text that was queued after the deletion of its graph comes off the queue, although no
+/// deletion is left that would take it along.
+#[test]
+fn late_text_dropped() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    queue_late((&store, &index), delete_unsettled);
+    let target = store.current_dirty_token();
     assert!(passes_end(&index, &store, target), "the flush never ends");
     assert!(store.drain_fts_queue(8).unwrap().is_empty());
+}
+
+/// A graph that is missing without a tombstone fails the pass, which is not repeated at once.
+#[test]
+fn missing_graph_fails() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    queue_late((&store, &index), |store, graph| {
+        store.delete_graph(graph).unwrap();
+    });
+    let passed = index.drain_queues(&store, whole_queue(&store));
+    let failure = passed.map(|progress| progress.remaining).unwrap_err();
+    assert!(failure.to_string().contains("urn:test:gone"), "{failure}");
 }
 
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
