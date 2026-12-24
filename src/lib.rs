@@ -2641,6 +2641,7 @@ impl CraqleNode {
             RepairMode::DryRun => Action::Read,
             RepairMode::Apply => Action::Write,
         };
+        let _write = self.lock_graph(&request.graph)?;
         if self.store.graph_tombstoned(&request.graph)? {
             let policy = self
                 .store
@@ -2792,12 +2793,13 @@ impl CraqleNode {
     /// authorization after it through the commit.
     fn lock_graph(&self, graph: &GraphId) -> Result<store::GraphWriteGuard> {
         #[cfg(test)]
-        if let Some(hook) = self
+        let hook = self
             .before_graph_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+            .take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
             hook(self);
         }
         Ok(self.store.graph_write_guard(graph)?)
@@ -3077,6 +3079,7 @@ impl CraqleNode {
         let Some(rejected) = self.store.replication_rejection(&topic, &record_id)? else {
             return Ok(false);
         };
+        let _write = self.lock_rejection(&rejected)?;
         self.authorize_rejection_record(auth, &rejected, Action::Write)?;
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let topic_record = sync.topic_record(topic, record_id)?.ok_or_else(|| {
@@ -3144,6 +3147,7 @@ impl CraqleNode {
         let Some(record) = self.store.replication_rejection(&topic, &record_id)? else {
             return Ok(false);
         };
+        let _write = self.lock_rejection(&record)?;
         self.authorize_rejection_record(auth, &record, Action::Write)?;
         let changed = self
             .store
@@ -3167,6 +3171,7 @@ impl CraqleNode {
         let Some(record) = self.store.replication_rejection(&topic, &record_id)? else {
             return Ok(false);
         };
+        let _write = self.lock_rejection(&record)?;
         self.authorize_rejection_record(auth, &record, Action::Write)?;
         let changed = self
             .store
@@ -3218,6 +3223,7 @@ impl CraqleNode {
                     "irokle topic {topic} is not bound to a graph"
                 ))
             })?;
+        let _write = self.lock_graph(&graph)?;
         self.ensure_graph_action(&graph, auth, Action::Write)?;
         let sync = self.sync.as_ref().ok_or(CraqleSyncError::NotConfigured)?;
         let replacement = sync.topic_cursor_at(topic, &replacement_position)?;
@@ -3235,6 +3241,14 @@ impl CraqleNode {
             "repaired authoritative replication cursor",
         );
         Ok(audit)
+    }
+
+    fn lock_rejection(
+        &self,
+        record: &RejectedReplicationRecord,
+    ) -> Result<Option<store::GraphWriteGuard>> {
+        let graph = record.graph.as_ref();
+        graph.map(|graph| self.lock_graph(graph)).transpose()
     }
 
     fn authorize_rejection_record(
@@ -3601,6 +3615,7 @@ impl CraqleNode {
         if write.durability.publishes_irokle() {
             self.reconcile_pending(write.graph);
         }
+        let _write = self.lock_graph(write.graph)?;
         self.ensure_policy_action(write.graph, &policy, auth, Action::Write)?;
         if !write.durability.persists_store() {
             self.persist_policy(PolicyWrite { policy, ..write })?;
@@ -3919,7 +3934,9 @@ impl CraqleNode {
         }
         // Updates spanning several graphs are refused below, so at most one lock is taken.
         let single = single_change_graph(&changes);
-        let _write = single.as_ref().ok().map(|graph| self.lock_graph(graph));
+        let _write = (single.as_ref().ok())
+            .map(|graph| self.lock_graph(graph))
+            .transpose()?;
         for graph in graphs {
             self.ensure_graph_action(graph, auth, Action::Write)?;
         }
@@ -4560,6 +4577,7 @@ impl CraqleNode {
 
     pub fn delete_graph(&self, auth: &dyn Authorizer, graph: &GraphId) -> Result<()> {
         self.reconcile_pending(graph);
+        let _write = self.lock_graph(graph)?;
         self.ensure_graph_action(graph, auth, Action::Write)?;
         self.delete_authorized(graph)
     }
