@@ -12396,7 +12396,6 @@ impl GraphStore {
     }
 
     /// Whether the search work of any graph failed and waits for its next try.
-    #[cfg(feature = "search")]
     pub(crate) fn has_search_failures(&self) -> Result<bool> {
         let failure = self.search_meta.prefix([SEARCH_FAILURE_PREFIX]).next();
         Ok(failure.map(|row| row.key()).transpose()?.is_some())

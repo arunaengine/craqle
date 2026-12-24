@@ -16,6 +16,7 @@ use super::{
     EncodedQuad, EncodedTerm, FtsQueueKey, GraphStore, IndexHeaderRead, NetQuadTransition,
     PendingFts, QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, RowBatch, Snapshot,
     StoreError, StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions, hash_term,
+    search_failure_key,
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
@@ -581,7 +582,13 @@ impl GraphStore {
         search: &BTreeMap<TermId, SearchWork>,
     ) -> Result<Option<u64>> {
         let mut highest = None;
+        let failed = self.has_search_failures()?;
         for (graph, work) in search {
+            if failed && !work.subjects.is_empty() {
+                // A graph that a too large text kept out gets another try with each change.
+                let reindex = FtsQueueKey::Reindex(*graph).cursor(0);
+                batch.remove(&self.search_meta, search_failure_key(reindex));
+            }
             if work.deleted {
                 self.stage_delete_queue(batch, *graph)?;
             }

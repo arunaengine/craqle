@@ -3241,15 +3241,12 @@ impl SearchIndex {
                 continue;
             }
             // Staged graphs hold their sources until they are done, so new ones wait for room.
-            if self.stage_bytes() > self.prepared_bytes / 2 {
-                let request = GenerationRequest {
-                    index_id: self.index_id,
-                    graph: entry.graph.clone(),
-                };
-                if pass.store.search_stage(&request)?.is_none() {
-                    pass.progress.remaining = true;
-                    continue;
-                }
+            if self.stage_bytes() > self.prepared_bytes / 2
+                && !staged(&entry.graph)?
+                && !std::mem::take(&mut starts)
+            {
+                pass.progress.remaining = true;
+                continue;
             }
             match self.rebuild_queued_graph(
                 GraphWork {
