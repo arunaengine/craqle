@@ -12230,7 +12230,17 @@ impl GraphStore {
         } = commit;
         let _queue = self.fts_queue_guard();
         let mut search_token = None;
+        let mut changed = None;
         for key in pending_fts.order {
+            if let FtsQueueKey::Subject { graph, .. } = key
+                && changed.replace(graph) != Some(graph)
+            {
+                // A graph that a too large text kept out gets another try with each change.
+                let failure = search_failure_key(FtsQueueKey::Reindex(graph).cursor(0));
+                if self.search_meta.contains_key(failure)? {
+                    batch.remove(&self.search_meta, failure);
+                }
+            }
             if let FtsQueueKey::Delete(graph) = key {
                 self.stage_delete_queue(&mut batch, graph)?;
             }
