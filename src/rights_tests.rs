@@ -14,11 +14,11 @@ use crate::staged_tests::document;
 use crate::{
     Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleError, CraqleErrorKind,
     CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability, CreateCrateRequest,
-    CreateEntityRequest, DescribeRequest, EncodedTerm, GraphId, GraphPolicy, GraphReplicaSnapshot,
-    HistoryRestore, MaterializedQuadChange, MutationId, MutationRequest, NewDataEntity,
-    PatchEntityRequest, PolicyWrite, QuadWrite, ReconcileRequest, ReconcileSource,
-    RejectedReplicationRecord, RemoveEntityRequest, RepairMode, Result, RoCrateWrite,
-    SearchStorage,
+    CreateEntityRequest, DescribeRequest, EncodedTerm, GrantAuthorizer, GraphId, GraphPolicy,
+    GraphReplicaSnapshot, HistoryRestore, MaterializedQuadChange, MutationId, MutationRequest,
+    NewDataEntity, PatchEntityRequest, PermissionGrant, PermissionLevel, PolicyWrite, QuadWrite,
+    ReconcileRequest, ReconcileSource, RejectedReplicationRecord, RemoveEntityRequest, RepairMode,
+    Result, RoCrateWrite, SearchStorage,
 };
 
 const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
@@ -689,6 +689,23 @@ fn errors_hide_graphs() {
         assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
         let error = node.create_crate(ALL, request(&deleted)).unwrap_err();
         assert_ne!(error.kind(), CraqleErrorKind::Unauthorized, "{error}");
+    });
+}
+
+/// A list that could not be checked is an error and not an empty one.
+#[test]
+fn broken_grants_fail() {
+    each_database(|folder, kind| {
+        let node = open(folder, kind, true);
+        reject(&node, &with_crate(&node, "broken"));
+        let grant = PermissionGrant::new("/writer[", PermissionLevel::Write);
+        let listed = node.list_rejected_replication_records(&GrantAuthorizer::new(vec![grant]));
+        assert!(matches!(
+            listed,
+            Err(CraqleError::Authorization(
+                AuthorizationError::InvalidPattern { .. }
+            ))
+        ));
     });
 }
 

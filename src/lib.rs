@@ -3055,7 +3055,9 @@ impl CraqleNode {
         for record in self.store.replication_rejections()? {
             match self.authorize_rejection_record(auth, &record, Action::Read) {
                 Ok(()) => readable.push(record),
-                Err(CraqleError::Authorization(_)) => {}
+                Err(CraqleError::Authorization(AuthorizationError::PermissionDenied {
+                    ..
+                })) => {}
                 Err(error) => return Err(error),
             }
         }
