@@ -517,6 +517,42 @@ fn rebuild_limit_equal() {
     assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
 }
 
+/// A flush ends although graphs that were deleted since hold all the room for staged ones.
+#[test]
+fn deleted_graphs_yield() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    let graphs = (0..34).map(|number| GraphId::new(&format!("urn:test:held:{number}")));
+    let graphs: Vec<_> = graphs.collect();
+    for graph in &graphs {
+        store.create_graph(graph).unwrap();
+        write_needle(&store, graph, 0);
+        store.ensure_reindex(graph).unwrap();
+    }
+    let target = store.current_dirty_token();
+    // One pass reads only some of the graphs.
+    for _ in 0..2 {
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+    }
+    let staged = |graph: &&GraphId| {
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: (*graph).clone(),
+        };
+        store.search_stage(&request).unwrap().is_some()
+    };
+    let held: Vec<_> = graphs.iter().filter(staged).collect();
+    assert_eq!(held.len(), graphs.len() - 1);
+    for graph in held {
+        store.delete_graph(graph).unwrap();
+    }
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+    drain_all(&index, &store);
+    assert_eq!(0, index.stage_bytes());
+    assert_eq!(found(&mut index, "rebuildneedle0"), 1);
+}
+
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
 fn unaddressed(dir: &Path) -> (GraphStore, SearchIndex) {
     let (store, index) = settled(dir);

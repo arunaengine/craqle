@@ -2771,6 +2771,18 @@ impl SearchIndex {
             return Ok(());
         }
 
+        // If none of the graphs that hold the room is due now, the first one here starts anyway.
+        let staged = |graph: &GraphId| -> Result<bool> {
+            let request = GenerationRequest {
+                index_id: self.index_id,
+                graph: graph.clone(),
+            };
+            Ok(pass.store.search_stage(&request)?.is_some())
+        };
+        let mut starts = self.stage_bytes() > self.prepared_bytes / 2;
+        for entry in &page.entries {
+            starts = starts && !staged(&entry.graph)?;
+        }
         let mut covered = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
