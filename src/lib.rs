@@ -4455,15 +4455,6 @@ impl CraqleNode {
                     }
                     failed.push(graph);
                     first.get_or_insert(error);
-                    // A pass meets the same failure, notes it and frees what the graph holds.
-                    let request = search::queue::DrainRequest {
-                        bound: search::queue::QueueBound {
-                            chunk: SEARCH_FLUSH_CHUNK,
-                            max_token: None,
-                        },
-                        control: search::queue::DrainControl::default(),
-                    };
-                    self.search.drain_queues(&self.store, request)?;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -4474,13 +4465,13 @@ impl CraqleNode {
             }
         }
         self.commit_reindexed_graphs(&mut covered)?;
-        let Some(source) = first else {
-            return Ok(());
-        };
         #[cfg(feature = "search")]
         if let Err(error) = self.search.renew_certificate(&self.store) {
             tracing::warn!(%error, "changed graphs could not be certified");
         }
+        let Some(source) = first else {
+            return Ok(());
+        };
         self.persist_fjall()?;
         Err(CraqleError::ReindexIncomplete {
             graphs: failed,

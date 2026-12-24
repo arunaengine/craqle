@@ -905,7 +905,30 @@ fn reindex_retains_texts() {
     }
 }
 
-/// Graphs that could not be indexed anew hold no memory after that, and are still queued.
+/// A reindex that ends well certifies what it changed, so the next opening builds nothing anew.
+#[test]
+fn reindex_certifies_texts() {
+    let dir = tempdir().unwrap();
+    let (mut node, graphs) = lost_texts(dir.path());
+    assert!(node.search_worker.shutdown());
+    node.reindex_search().unwrap();
+    let texts = node
+        .store
+        .search_manifest_digest(node.search.index_id())
+        .unwrap();
+    drop(node);
+
+    let node = CraqleNode::open(dir.path()).unwrap();
+    let hits = node.search.search("anewneedle", 8).unwrap();
+    assert_eq!(hits.len(), graphs.len());
+    let coverage = node.store.search_coverage().unwrap().unwrap();
+    assert_eq!(
+        (coverage.rebuild, coverage.manifest_hash),
+        (None, texts.hash)
+    );
+}
+
+/// Graphs that could not be indexed anew hold memory only until the next pass over the queue.
 #[test]
 fn reindex_frees_sources() {
     let dir = tempdir().unwrap();
@@ -920,6 +943,8 @@ fn reindex_frees_sources() {
         stored.unwrap();
     }
     node.reindex_search().unwrap_err();
+    assert_ne!(node.search.stage_bytes(), 0);
+    crate::flush_search_queue(&node.store, &node.search).unwrap_err();
     assert_eq!(node.search.stage_bytes(), 0);
     let queued = node.store.drain_reindex_queue(8).unwrap();
     assert_eq!(queued.len(), large.len());
