@@ -10464,20 +10464,25 @@ impl GraphStore {
         Ok(stored)
     }
 
-    /// Whether the search work of a graph is queued, or the graph is empty.
+    /// Whether search work of a graph is queued behind `target`, or the graph is empty.
     #[cfg(feature = "search")]
-    pub(crate) fn search_work_queued(&self, graph: &GraphId) -> Result<bool> {
+    pub(crate) fn search_work_queued(&self, graph: &GraphId, target: u64) -> Result<bool> {
         let graph = hash_term(&EncodedTerm::from_named_node(&graph.0));
         let snapshot = self.db.snapshot();
-        let holds = |key: [u8; 17]| snapshot.contains_key(&self.graphs, key);
-        let subjects = snapshot
-            .prefix(&self.graphs, graph_dirty_scope(graph))
-            .next();
+        for scope in [
+            graph_dirty_scope(graph),
+            graph_reindex_key(graph),
+            graph_delete_key(graph),
+        ] {
+            for guard in snapshot.prefix(&self.graphs, scope) {
+                let (_, value) = guard.into_inner()?;
+                if decode_dirty_tokens(value.as_ref(), "fts queue tokens")?.oldest > target {
+                    return Ok(true);
+                }
+            }
+        }
         let quads = snapshot.prefix(&self.quads, graph.to_be_bytes()).next();
-        Ok(holds(graph_reindex_key(graph))?
-            || holds(graph_delete_key(graph))?
-            || subjects.is_some()
-            || holds(graph_meta_key(graph))? && quads.is_none())
+        Ok(snapshot.contains_key(&self.graphs, graph_meta_key(graph))? && quads.is_none())
     }
 
     /// Loses the order of the search queue, and with `whole` all other search rows too. Test-only.

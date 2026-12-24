@@ -1223,6 +1223,30 @@ fn lost_folder_rebuilt() {
     }
 }
 
+/// Work that is due and has lost its place in the queue is damage, and no work that is to come.
+#[test]
+fn lost_place_refused() {
+    for whole in [false, true] {
+        let dir = tempdir().unwrap();
+        let store = GraphStore::open(dir.path()).unwrap();
+        let index = SearchIndex::open_in_memory().unwrap();
+        index.bind_store(&store).unwrap();
+        drain_all(&index, &store);
+        let graph = GraphId::new(RAW_GRAPH);
+        store.create_graph(&graph).unwrap();
+        write_needle(&store, &graph, 0);
+        if whole {
+            store.ensure_reindex(&graph).unwrap();
+        }
+        store.drop_search_rows(false);
+        let target = store.current_dirty_token();
+        let ended = index.complete_coverage(&store, target);
+        let code = "search-generation-manifest-invalid";
+        let refused = |error: &SearchError| error.to_string().contains(code);
+        assert!(ended.as_ref().is_err_and(refused), "{whole}: {ended:?}");
+    }
+}
+
 /// Indexes one crate, then adds a matching document with no scope, key, or identity.
 fn unaddressed_node(dir: &Path) -> (crate::CraqleNode, Vec<(String, String)>) {
     let graph = GraphId::new("urn:test:unaddressed");

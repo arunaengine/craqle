@@ -1305,9 +1305,9 @@ impl SearchIndex {
                 });
             }
             for row in page.entries {
-                let old_debt = row.source_owed.is_some_and(|owed| owed <= target)
-                    || row.delete_owed.is_some_and(|owed| owed <= target)
-                    || row.stage_target.is_some_and(|owed| owed <= target);
+                // The queue holds nothing that is due when this counts, so no graph may owe any.
+                let lost_debt = row.source_owed.is_some_and(|owed| owed <= target)
+                    || row.delete_owed.is_some_and(|owed| owed <= target);
                 let missing_live = row.live
                     && row.active.is_none()
                     && row.source_owed.is_none_or(|owed| owed <= target);
@@ -1315,8 +1315,13 @@ impl SearchIndex {
                     && row.active.is_some()
                     && row.delete_owed.is_none_or(|owed| owed <= target);
                 // A graph that came or went just now is no damage while its work is queued.
-                let unsettled = old_debt || missing_live || stale_dead;
-                if row.wrong_index || valid && unsettled && !store.search_work_queued(&row.graph)? {
+                let unsettled = row.stage_target.is_some_and(|owed| owed <= target)
+                    || missing_live
+                    || stale_dead;
+                if row.wrong_index
+                    || lost_debt
+                    || valid && unsettled && !store.search_work_queued(&row.graph, target)?
+                {
                     valid = false;
                 }
                 if let Some(generation) = row.active {
