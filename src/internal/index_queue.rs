@@ -493,35 +493,30 @@ impl GraphStore {
         let source = view.snapshot.clone();
         let mut rows = source.range(&self.qv2_meta, rows_from(view.lowest_row));
         let mut pass = self.read_part(&mut rows)?;
-        let mut settled = QueuedRows::default();
+        let mut settled = false;
         while !pass.is_last {
             // The next part is prepared while this one is committed, or after it without a thread.
-            let mut prepare = || {
-                self.follower.close_rows(&settled);
-                self.read_part(&mut rows)
-            };
-            let (part, next) = std::thread::scope(|scope| {
+            let mut prepare = || self.read_part(&mut rows);
+            let (ids, next) = std::thread::scope(|scope| {
                 let thread = std::thread::Builder::new().name("craqle-index-next".to_owned());
                 let next = thread.spawn_scoped(scope, &mut prepare).ok();
-                let part = self.commit_index_pass(pass);
+                let ids = self.commit_index_pass(pass);
                 let next = next.map(|next| next.join());
-                (part, next)
+                (ids, next)
             });
             let next = match next {
                 Some(next) => next.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
                 None => prepare(),
             };
-            let part = part?;
-            settled = part.rows;
-            pass = next.inspect_err(|_| self.follower.close_rows(&settled))?;
-            pass.known.extend(part.ids);
+            let ids = ids?;
+            settled = true;
+            pass = next?;
+            pass.known.extend(ids);
         }
-        self.follower.close_rows(&settled);
-        if !pass.keys.is_empty() || !settled.is_empty() {
+        if settled || !pass.keys.is_empty() {
             // Only the last commit completes the index up to this state.
             pass.position = Some(source.sequence());
-            let last = self.commit_index_pass(pass)?;
-            self.follower.close_rows(&last.rows);
+            self.commit_index_pass(pass)?;
         }
         let newest = self.read_snapshot();
         let covered = self.queue_waits(&newest)?.then(|| CoveredState {
@@ -547,9 +542,9 @@ impl GraphStore {
         Ok(pass)
     }
 
-    /// Writes the index changes and removes their queue rows in the same commit. The caller
-    /// forgets those rows afterwards.
-    fn commit_index_pass(&self, pass: IndexPass) -> Result<SettledPart> {
+    /// Writes the index changes and removes their queue rows in the same commit. Returns the ids
+    /// that it gave out.
+    fn commit_index_pass(&self, pass: IndexPass) -> Result<Vec<(TermId, KnownTerm)>> {
         let mut batch = self.buffered_batch();
         let mut ids = Vec::new();
         if pass.unreadable {
@@ -595,13 +590,14 @@ impl GraphStore {
             ));
         }
         batch.commit()?;
+        self.follower.close_rows(&settled);
         if let Some(token) = token {
             self.dirty_committed.fetch_max(token, Ordering::SeqCst);
         }
         drop(queue);
         // Caches change with the commit itself; this repairs them if it never told so.
         self.indexes_write().change_graphs(&pass.graphs);
-        Ok(SettledPart { rows: settled, ids })
+        Ok(ids)
     }
 
     /// Queues the search work of a pass under fresh tokens and returns the highest of them.
@@ -885,12 +881,6 @@ impl OwedChange {
             texts,
         })
     }
-}
-
-/// What a commit of the index leaves to its caller: the rows it settled, and the ids it gave out.
-struct SettledPart {
-    rows: QueuedRows,
-    ids: Vec<(TermId, KnownTerm)>,
 }
 
 /// Queue rows that one commit settles together.
@@ -1299,7 +1289,25 @@ mod tests {
         });
     }
 
-    /// A writer waits for an index that is far behind, but not for ever if nobody can settle it.
+    /// A commit of the index forgets the rows it settled, whatever becomes of the next part.
+    #[test]
+    fn commit_forgets_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:forgets");
+        store.create_graph(&graph).unwrap();
+        store.catch_up_index().unwrap();
+        Toggles::new().toggle(&store, (&graph, 1));
+        assert_eq!(store.follower.open_count(), 1);
+        let view = store.read_snapshot();
+        let rows = rows_from(view.lowest_row);
+        let mut rows = view.snapshot.range(&store.qv2_meta, rows);
+        let pass = store.read_part(&mut rows).unwrap();
+        store.commit_index_pass(pass).unwrap();
+        assert_eq!(store.follower.open_count(), 0);
+    }
+
+    /// A writer settles an index that is far behind, and goes on if somebody else keeps it.
     #[test]
     fn writers_wait_briefly() {
         let directory = tempfile::tempdir().unwrap();
