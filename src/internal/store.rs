@@ -8721,18 +8721,7 @@ impl GraphStore {
 
     pub fn lookup_term(&self, term: &EncodedTerm) -> Result<Option<TermId>> {
         let id = hash_term(term);
-        let Some(existing) = self.terms.known_text(id)? else {
-            return Ok(None);
-        };
-        // Compare the raw bytes; only decode when they differ, i.e. on the
-        // (astronomically unlikely) hash collision path that needs the message.
-        if existing.as_ref() == term.0.as_bytes() {
-            return Ok(Some(id));
-        }
-        Err(StoreError::TermCollision {
-            attempted: term.0.clone(),
-            existing: decode_term_text(existing.as_ref())?,
-        })
+        Ok(self.term_known(id, term)?.then_some(id))
     }
 
     pub fn resolve_term(&self, term: &EncodedTerm) -> Result<TermId> {
