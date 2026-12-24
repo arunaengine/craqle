@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use commonstorage::{ByteView, Database};
 
-use super::dictionary::WaitingTexts;
+use super::dictionary::{KnownTerm, TermMap, WaitingTexts};
 use super::{
-    EncodedQuad, EncodedTerm, FtsQueueKey, GraphStore, IndexHeaderRead, NetQuadTransition,
-    PendingFts, QV_DEBT_TAG, QV_POSITION_KEY, QuadKey, QuadMutation, Result, RowBatch, Snapshot,
-    StoreError, StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions, hash_term,
+    EncodedQuad, FtsQueueKey, GraphStore, IndexHeaderRead, IndexSlot, NetQuadTransition,
+    PendingFts, QV_DEBT_TAG, QV_POSITION_KEY, QuadMutation, Result, RowBatch, Rows, Snapshot,
+    StoreError, StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions, hash_text,
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
@@ -491,20 +491,37 @@ impl GraphStore {
         let started = Instant::now();
         let view = self.read_snapshot();
         let source = view.snapshot.clone();
-        let mut pass = IndexPass::default();
-        let mut settled = false;
-        for row in source.range(&self.qv2_meta, rows_from(view.lowest_row)) {
-            let (key, value) = row.into_inner()?;
-            pass.add(key, &value);
-            settled = true;
-            if pass.changes >= self.follower.pass_changes() {
-                self.commit_index_pass(std::mem::take(&mut pass))?;
-            }
+        let mut rows = source.range(&self.qv2_meta, rows_from(view.lowest_row));
+        let mut pass = self.read_part(&mut rows)?;
+        let mut settled = QueuedRows::default();
+        while !pass.is_last {
+            // The next part is prepared while this one is committed, or after it without a thread.
+            let mut prepare = || {
+                self.follower.close_rows(&settled);
+                self.read_part(&mut rows)
+            };
+            let (part, next) = std::thread::scope(|scope| {
+                let thread = std::thread::Builder::new().name("craqle-index-next".to_owned());
+                let next = thread.spawn_scoped(scope, &mut prepare).ok();
+                let part = self.commit_index_pass(pass);
+                let next = next.map(|next| next.join());
+                (part, next)
+            });
+            let next = match next {
+                Some(next) => next.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                None => prepare(),
+            };
+            let part = part?;
+            settled = part.rows;
+            pass = next.inspect_err(|_| self.follower.close_rows(&settled))?;
+            pass.known.extend(part.ids);
         }
-        if settled {
+        self.follower.close_rows(&settled);
+        if !pass.keys.is_empty() || !settled.is_empty() {
             // Only the last commit completes the index up to this state.
             pass.position = Some(source.sequence());
-            self.commit_index_pass(pass)?;
+            let last = self.commit_index_pass(pass)?;
+            self.follower.close_rows(&last.rows);
         }
         let newest = self.read_snapshot();
         let covered = self.queue_waits(&newest)?.then(|| CoveredState {
@@ -517,9 +534,24 @@ impl GraphStore {
         Ok(source)
     }
 
-    /// Writes the index changes and removes their queue rows in the same commit.
-    fn commit_index_pass(&self, pass: IndexPass) -> Result<()> {
+    /// Reads the next rows of the queue and what the dictionary has of their terms.
+    fn read_part(&self, rows: &mut Rows) -> Result<IndexPass> {
+        let mut pass = IndexPass::read(rows, self.follower.pass_changes())?;
+        let snapshot = self.snapshot();
+        if let IndexHeaderRead::Valid(header) = self.snapshot_index_header(&snapshot)?
+            && let Some(slot) = IndexSlot::decode(header.active_slot)
+        {
+            let ids = self.query_spaces(slot).term_to_query;
+            pass.known = Self::known_terms((&snapshot, ids), &pass.transitions)?;
+        }
+        Ok(pass)
+    }
+
+    /// Writes the index changes and removes their queue rows in the same commit. The caller
+    /// forgets those rows afterwards.
+    fn commit_index_pass(&self, pass: IndexPass) -> Result<SettledPart> {
         let mut batch = self.buffered_batch();
+        let mut ids = Vec::new();
         if pass.unreadable {
             let previous = match self.snapshot_index_header(&self.snapshot())? {
                 IndexHeaderRead::Valid(header) => Some(header),
@@ -527,12 +559,11 @@ impl GraphStore {
             };
             self.stage_index_failure(&mut batch, previous.as_ref(), "projection-debt-unrepaired");
         } else {
-            let transitions = pass.transitions.into_values();
-            let transitions = transitions.filter(|change| change.was_live != change.is_live);
-            self.stage_index_update(&mut batch, transitions.collect())?;
+            ids = self.stage_index_update(&mut batch, (&pass.transitions, pass.known))?;
         }
         for (id, text) in &pass.texts {
-            batch.insert(&self.terms, id.to_be_bytes(), text.as_bytes());
+            let text = (*id, text.as_bytes().into());
+            batch.index.note_term(&self.terms, text)?;
         }
         let settled = pass.keys.iter().filter_map(|key| {
             let number = row_number(key)?;
@@ -564,14 +595,13 @@ impl GraphStore {
             ));
         }
         batch.commit()?;
-        self.follower.close_rows(&settled);
         if let Some(token) = token {
             self.dirty_committed.fetch_max(token, Ordering::SeqCst);
         }
         drop(queue);
         // Caches change with the commit itself; this repairs them if it never told so.
         self.indexes_write().change_graphs(&pass.graphs);
-        Ok(())
+        Ok(SettledPart { rows: settled, ids })
     }
 
     /// Queues the search work of a pass under fresh tokens and returns the highest of them.
@@ -823,7 +853,7 @@ impl OwedChange {
             let (size, bytes) = rest.split_first_chunk()?;
             let (text, later) = bytes.split_at_checked(u32::from_be_bytes(*size) as usize)?;
             let text = std::str::from_utf8(text).ok()?;
-            texts.push((hash_term(&EncodedTerm(text.to_owned())), Arc::from(text)));
+            texts.push((hash_text(text), Arc::from(text)));
             rest = later;
         }
         let term = |bytes: &[u8]| bytes.try_into().ok().map(TermId::from_be_bytes);
@@ -857,21 +887,47 @@ impl OwedChange {
     }
 }
 
+/// What a commit of the index leaves to its caller: the rows it settled, and the ids it gave out.
+struct SettledPart {
+    rows: QueuedRows,
+    ids: Vec<(TermId, KnownTerm)>,
+}
+
 /// Queue rows that one commit settles together.
 #[derive(Default)]
 struct IndexPass {
     keys: Vec<ByteView>,
     graphs: std::collections::BTreeSet<TermId>,
-    transitions: BTreeMap<QuadKey, NetQuadTransition>,
+    /// What the rows come to for each quad, once all of them are read.
+    transitions: Vec<NetQuadTransition>,
     search: BTreeMap<TermId, SearchWork>,
     texts: BTreeMap<TermId, Arc<str>>,
+    /// What the dictionary has of the terms, apart from ids of the part before this one.
+    known: TermMap<KnownTerm>,
     changes: usize,
     unreadable: bool,
+    /// Whether no row of the queue comes after these.
+    is_last: bool,
     /// The commit up to which the index is complete after this pass.
     position: Option<u64>,
 }
 
 impl IndexPass {
+    /// Reads rows of the queue until they hold `most` changes or none is left.
+    fn read(rows: &mut Rows, most: usize) -> Result<Self> {
+        let mut pass = Self::default();
+        while pass.keys.is_empty() || pass.changes < most {
+            let Some(row) = rows.next() else {
+                pass.is_last = true;
+                break;
+            };
+            let (key, value) = row.into_inner()?;
+            pass.add(key, &value);
+        }
+        pass.transitions = net_changes(std::mem::take(&mut pass.transitions));
+        Ok(pass)
+    }
+
     /// Adds a row after all earlier ones of its graph.
     fn add(&mut self, key: ByteView, value: &[u8]) {
         let owed = queue_graph(&key)
@@ -884,18 +940,7 @@ impl IndexPass {
         self.graphs.insert(graph);
         self.changes += 1 + owed.transitions.len();
         self.texts.extend(owed.texts);
-        for change in owed.transitions {
-            let EncodedQuad {
-                graph,
-                subject,
-                predicate,
-                object,
-            } = change.quad;
-            self.transitions
-                .entry(GraphStore::quad_key(graph, subject, predicate, object))
-                .and_modify(|known| known.is_live = change.is_live)
-                .or_insert(change);
-        }
+        self.transitions.extend(owed.transitions);
         let SearchWork {
             deleted,
             reindex,
@@ -912,6 +957,24 @@ impl IndexPass {
         work.reindex |= reindex;
         work.subjects.extend(subjects);
     }
+}
+
+/// What successive changes come to for each quad, in the order of the quads.
+fn net_changes(mut changes: Vec<NetQuadTransition>) -> Vec<NetQuadTransition> {
+    // The sort keeps the changes of one quad in their order.
+    changes.sort_by_key(|change| {
+        let quad = change.quad;
+        [quad.graph, quad.subject, quad.predicate, quad.object]
+    });
+    changes.dedup_by(|later, first| {
+        let is_same = later.quad == first.quad;
+        if is_same {
+            first.is_live = later.is_live;
+        }
+        is_same
+    });
+    changes.retain(|change| change.was_live != change.is_live);
+    changes
 }
 
 fn owed_changes(
