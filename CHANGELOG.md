@@ -24,7 +24,7 @@ All notable changes to Craqle are documented here.
 
 ### Changed
 
-- Integrates Irokle 0.3.2 at revision `96ac409cd6eaef5aa0952a1aef685ab463502d70`.
+- Integrates Irokle 0.3.2 at revision `f40f2467e970a30f341604d4abb8b0bebaf919f5`.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
   serde_json to their latest releases. Existing search indexes stay readable.

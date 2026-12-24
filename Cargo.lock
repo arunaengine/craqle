@@ -2103,7 +2103,7 @@ dependencies = [
 [[package]]
 name = "irokle"
 version = "0.3.2"
-source = "git+https://github.com/arunaengine/irokle.git?rev=96ac409cd6eaef5aa0952a1aef685ab463502d70#96ac409cd6eaef5aa0952a1aef685ab463502d70"
+source = "git+https://github.com/arunaengine/irokle.git?rev=f40f2467e970a30f341604d4abb8b0bebaf919f5#f40f2467e970a30f341604d4abb8b0bebaf919f5"
 dependencies = [
  "blake3",
  "bytes",
@@ -2124,7 +2124,7 @@ dependencies = [
 [[package]]
 name = "irokle-derive"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/irokle.git?rev=96ac409cd6eaef5aa0952a1aef685ab463502d70#96ac409cd6eaef5aa0952a1aef685ab463502d70"
+source = "git+https://github.com/arunaengine/irokle.git?rev=f40f2467e970a30f341604d4abb8b0bebaf919f5#f40f2467e970a30f341604d4abb8b0bebaf919f5"
 dependencies = [
  "proc-macro2",
  "quote",
