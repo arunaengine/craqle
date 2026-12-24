@@ -76,6 +76,8 @@ mod small_graphs;
 mod turns;
 
 use blocks::{BlockKey, KEEPS_PLACE, Shape};
+#[cfg(test)]
+pub(crate) use changes::COMMITS_LEFT;
 #[cfg(feature = "shacl-core")]
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
@@ -1648,6 +1650,9 @@ pub struct StoreCore {
     /// Makes the next durable batch fail immediately before the database commits.
     #[cfg(test)]
     commit_failure: std::sync::atomic::AtomicBool,
+    /// Ends the next wait for a graph as if somebody had it for too long.
+    #[cfg(test)]
+    turn_failure: std::sync::atomic::AtomicBool,
     /// Makes every snapshot policy read of this graph fail with an I/O error.
     #[cfg(test)]
     policy_failure: Mutex<Option<GraphId>>,
@@ -3704,6 +3709,10 @@ impl GraphStore {
         }
         if HELD_WRITE_TURNS.with(|held| held.borrow().contains(&place)) {
             return Ok(GraphWriteGuard { turn: None, place });
+        }
+        #[cfg(test)]
+        if self.turn_failure.swap(false, Ordering::SeqCst) {
+            return Err(StoreError::GraphBusy);
         }
         let turn = self.write_turns.take([graph].into())?;
         HELD_WRITE_TURNS.with(|held| held.borrow_mut().push(place));
@@ -6259,6 +6268,12 @@ impl GraphStore {
         self.commit_failure.store(true, Ordering::SeqCst);
     }
 
+    /// Make the next wait for a graph fail. Test-only.
+    #[cfg(test)]
+    pub(crate) fn arm_turn_failure(&self) {
+        self.turn_failure.store(true, Ordering::SeqCst);
+    }
+
     /// Make snapshot policy reads of one graph fail until cleared. Test-only.
     #[cfg(test)]
     pub(crate) fn fail_policy_reads(&self, graph: Option<GraphId>) {
@@ -8330,6 +8345,8 @@ impl GraphStore {
             #[cfg(test)]
             commit_failure: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            turn_failure: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
             policy_failure: Mutex::new(None),
             #[cfg(all(test, feature = "search"))]
             fts_ack_stall: Mutex::new(None),
@@ -9832,17 +9849,22 @@ impl GraphStore {
     }
 
     pub fn graph_tagged_policy(&self, graph: &GraphId) -> Result<TaggedGraphPolicy> {
+        Ok(self.stored_policy(graph)?.unwrap_or(TaggedGraphPolicy {
+            policy: GraphPolicy::default(),
+            tag: PolicyTag::default(),
+        }))
+    }
+
+    /// The policy of a graph, or `None` if it does not exist.
+    pub(crate) fn stored_policy(&self, graph: &GraphId) -> Result<Option<TaggedGraphPolicy>> {
         let Some(graph_id) = self.graph_id_for(graph)? else {
-            return Ok(TaggedGraphPolicy {
-                policy: GraphPolicy::default(),
-                tag: PolicyTag::default(),
-            });
+            return Ok(None);
         };
-        let meta = self.read_graph_meta(graph_id)?.unwrap_or_default();
-        Ok(TaggedGraphPolicy {
+        let meta = self.read_graph_meta(graph_id)?;
+        Ok(meta.map(|meta| TaggedGraphPolicy {
             policy: meta.policy,
             tag: meta.policy_tag,
-        })
+        }))
     }
 
     pub fn irokle_topic_id(&self, graph: &GraphId) -> Result<Option<[u8; 32]>> {

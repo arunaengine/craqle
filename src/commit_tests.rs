@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     ActorId, AllowAllAuthorizer, Batch, BatchWrite, CraqleNode, CraqleOptions,
@@ -637,4 +637,69 @@ fn numbers_survive_restart() {
     };
     let hits = node.search(&AllowAllAuthorizer, request).unwrap();
     assert_eq!(hits.len(), 1);
+}
+
+/// A store that the release at revision 1654f49 wrote, see `tests/restart_recovery.rs`.
+const OLDER_STORE: &[u8] = include_bytes!("../tests/fixtures/older_store.golden");
+
+fn older_store() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().unwrap();
+    let files: Vec<(String, u64, Vec<u8>)> = postcard::from_bytes(OLDER_STORE).unwrap();
+    for (name, length, bytes) in files {
+        let path = folder.path().join(&name);
+        if name.ends_with('/') {
+            std::fs::create_dir(path).unwrap();
+            continue;
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_len(length).unwrap();
+    }
+    folder
+}
+
+/// The first opening converts an older store in several commits. Wherever it stops, every graph,
+/// policy and answer of the next one is what the release gave, and its worker ends the index.
+#[test]
+fn stopped_opening_resumes() {
+    let left = &crate::store::COMMITS_LEFT;
+    for stop in 0.. {
+        let folder = older_store();
+        let options = || CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+        left.set(stop);
+        let first = CraqleNode::open_with_options(folder.path(), options());
+        left.set(usize::MAX);
+        let whole = first.is_ok();
+        drop(first);
+
+        let node = open_node(folder.path());
+        let mut graphs = node.graphs().unwrap();
+        graphs.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        let mut found = blake3::Hasher::new();
+        for graph in &graphs {
+            let state = (
+                node.graph_policy(graph).unwrap(),
+                node.graph_snapshot(graph).unwrap(),
+            );
+            found.update(&postcard::to_allocvec(&state).unwrap());
+        }
+        for row in answers(&node, "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } }") {
+            found.update(row.as_bytes());
+        }
+        assert_eq!(
+            found.finalize().to_hex().as_str(),
+            "1b2bdff1c25f6b84fa302f08835981da08e500d23cbeea2f1198adafa8936cee",
+            "after {stop} commits"
+        );
+        node.schedule_search_update();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !(node.verify_query_indexes(true)).is_ok_and(|index| index.valid) {
+            assert!(Instant::now() < deadline, "no index after {stop} commits");
+            std::thread::yield_now();
+        }
+        if whole {
+            assert!(stop > 1, "the opening converted nothing");
+            break;
+        }
+    }
 }

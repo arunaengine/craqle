@@ -66,8 +66,8 @@ pub struct PublishedChange {
 }
 
 impl CraqleNode {
-    /// Begins a change of `graphs` for a transaction opened after it. Keep it until the commit has
-    /// ended, since it holds their turns. Fails if another change keeps a turn for a minute.
+    /// Begins a change of `graphs` for a transaction opened after it. It holds their turns, so keep
+    /// it until the commit ended: others miss a later one. Fails if a turn is taken for a minute.
     pub fn begin_change(&self, graphs: impl IntoIterator<Item = GraphId>) -> Result<StagedChange> {
         self.store.await_index();
         let mut named = BTreeSet::new();
