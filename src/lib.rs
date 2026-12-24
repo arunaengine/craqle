@@ -254,6 +254,17 @@ pub enum CraqleError {
     MultiGraphUpdateUnsupported,
     #[error(transparent)]
     UnsupportedRdfStarTerm(#[from] UnsupportedRdfStarTerm),
+    /// `reindex_search` indexed every other graph. These keep their earlier texts and stay queued.
+    #[error(
+        "graphs that could not be indexed: {} ({}), the first one because: {source}",
+        graphs.len(),
+        first_graphs(graphs)
+    )]
+    ReindexIncomplete {
+        graphs: Vec<GraphId>,
+        #[source]
+        source: search::SearchError,
+    },
     #[error("replication record rejected: {reason}")]
     ReplicationRejected {
         error_kind: CraqleErrorKind,
@@ -342,7 +353,7 @@ impl CraqleError {
             },
             Self::Authorization(_) => CraqleErrorKind::Unauthorized,
             Self::Store(error) => error.kind(),
-            Self::Search(error) => error.kind(),
+            Self::Search(error) | Self::ReindexIncomplete { source: error, .. } => error.kind(),
             Self::Sparql(error) => error.kind(),
             Self::QueryCancelled => CraqleErrorKind::Cancelled,
             Self::Update(error) => error.kind(),
@@ -1361,6 +1372,13 @@ fn flush_search_queue(store: &GraphStore, search: &SearchIndex) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The first names of a list of graphs that can be long.
+fn first_graphs(graphs: &[GraphId]) -> String {
+    let named: Vec<&str> = graphs.iter().take(3).map(GraphId::as_str).collect();
+    let rest = if graphs.len() > 3 { ", ..." } else { "" };
+    named.join(", ") + rest
 }
 
 /// A concurrent write narrowed queued work below the drained target; drain it again.
@@ -4406,9 +4424,12 @@ impl CraqleNode {
         self.search_worker.flush_with(options)
     }
 
-    /// Rebuild search with one commit and persist per graph batch.
+    /// Rebuild search with one commit and persist per graph batch. If graphs cannot be indexed, the
+    /// call ends with [`CraqleError::ReindexIncomplete`], which lists them. All others are done then.
     pub fn reindex_search(&self) -> Result<()> {
         let mut covered = Vec::with_capacity(REINDEX_BATCH_GRAPHS);
+        let mut failed = Vec::new();
+        let mut first = None;
         let snapshot = self.store.read_snapshot();
         for graph in snapshot.graph_term_iter(&self.store) {
             let term = self.store.decode_term(graph?)?;
@@ -4420,15 +4441,33 @@ impl CraqleNode {
             })?;
             // Later writes must survive acknowledgement of this scan's cutoff.
             let upto = self.store.current_dirty_token();
-            self.search.reindex_from_store(&self.store, &graph)?;
-            covered.push(ScannedGraph { graph, upto });
+            match self.search.reindex_from_store(&self.store, &graph) {
+                Ok(_) => covered.push(ScannedGraph { graph, upto }),
+                Err(error) if error.spares_others() => {
+                    // Deleted meanwhile, so there is nothing left to index.
+                    if self.store.graph_tombstoned(&graph)? {
+                        continue;
+                    }
+                    tracing::warn!(%graph, %error, "a graph could not be indexed anew");
+                    failed.push(graph);
+                    first.get_or_insert(error);
+                }
+                Err(error) => return Err(error.into()),
+            }
             #[cfg(test)]
             self.gate_after_scan();
             if covered.len() >= REINDEX_BATCH_GRAPHS {
                 self.commit_reindexed_graphs(&mut covered)?;
             }
         }
-        self.commit_reindexed_graphs(&mut covered)
+        self.commit_reindexed_graphs(&mut covered)?;
+        match first {
+            Some(source) => Err(CraqleError::ReindexIncomplete {
+                graphs: failed,
+                source,
+            }),
+            None => Ok(()),
+        }
     }
 
     // Commit before acknowledgement so a crash cannot erase unindexed work.

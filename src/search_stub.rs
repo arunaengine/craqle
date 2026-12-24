@@ -32,6 +32,11 @@ impl SearchError {
             Self::Store(error) => error.kind(),
         }
     }
+
+    /// Mirrors `search::SearchError::spares_others`, but nothing is indexed here.
+    pub(crate) fn spares_others(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) type Result<T> = std::result::Result<T, SearchError>;

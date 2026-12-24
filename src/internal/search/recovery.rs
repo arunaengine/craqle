@@ -816,6 +816,77 @@ fn larger_budget_retries() {
     assert_eq!(index.search("word", 8).unwrap().len(), 1);
 }
 
+/// A node whose index has lost the texts of all its graphs, and these in the order in which they are
+/// indexed anew.
+fn lost_texts(root: &Path) -> (CraqleNode, Vec<GraphId>) {
+    let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(64 << 10);
+    let options = crate::CraqleOptions::default().with_memory_budget(memory);
+    let node = CraqleNode::open_with_options(root, options).unwrap();
+    let graphs = (0..4).map(|number| GraphId::new(&format!("urn:test:anew:{number}")));
+    let mut graphs: Vec<_> = graphs.collect();
+    graphs.sort_by_key(|graph| crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0)));
+    for graph in &graphs {
+        let request = crate_request(graph, "anewneedle", true);
+        node.create_crate(&AllowAllAuthorizer, request).unwrap();
+    }
+    node.flush_search_updates().unwrap();
+    for graph in &graphs {
+        node.search.delete_graph_documents(graph.as_str()).unwrap();
+    }
+    node.search.commit().unwrap();
+    assert!(node.search.search("anewneedle", 8).unwrap().is_empty());
+    (node, graphs)
+}
+
+/// A graph with a too large text is named at the end, after all others were indexed anew.
+#[test]
+fn reindex_goes_on() {
+    let dir = tempdir().unwrap();
+    let (node, graphs) = lost_texts(dir.path());
+    write_text(&node.store, &graphs[0], (0, &"word ".repeat(10_000)));
+    let diagnostics = crate::GraphDiagnostics::default();
+    let stored = node.store.set_graph_diagnostics(&graphs[0], &diagnostics);
+    stored.unwrap();
+    let ended = node.reindex_search().unwrap_err();
+    assert_eq!(ended.kind(), crate::CraqleErrorKind::QueryLimit, "{ended}");
+    let crate::CraqleError::ReindexIncomplete {
+        graphs: left,
+        source,
+    } = ended
+    else {
+        panic!("{ended}");
+    };
+    assert_eq!(left, graphs[..1]);
+    assert_eq!(node.search.search("anewneedle", 8).unwrap().len(), 3);
+    // The error lists all graphs, and its message only the first ones.
+    let graphs = [0, 1, 2, 3, 4].map(|number| GraphId::new(&format!("urn:g{number}")));
+    let graphs = graphs.to_vec();
+    let message = crate::CraqleError::ReindexIncomplete { graphs, source }.to_string();
+    assert!(
+        message.contains(": 5 (urn:g0, urn:g1, urn:g2, ...), "),
+        "{message}"
+    );
+}
+
+/// A graph that is deleted while the others are indexed anew is no failure.
+#[test]
+fn reindex_skips_deleted() {
+    let dir = tempdir().unwrap();
+    let (node, graphs) = lost_texts(dir.path());
+    let (reached, scanned) = mpsc::channel();
+    let (release, go) = mpsc::channel();
+    node.set_reindex_gate(reached, go);
+    std::thread::scope(|scope| {
+        let ended = scope.spawn(|| node.reindex_search());
+        scanned.recv().unwrap();
+        node.delete_graph(&AllowAllAuthorizer, &graphs[1]).unwrap();
+        release.send(()).unwrap();
+        ended.join().unwrap().unwrap();
+    });
+    node.flush_search_updates().unwrap();
+    assert_eq!(node.search.search("anewneedle", 8).unwrap().len(), 3);
+}
+
 /// A flush ends although each pass finds a new graph and an update of the whole last one.
 #[test]
 fn flush_stays_bounded() {

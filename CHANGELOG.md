@@ -42,8 +42,11 @@ All notable changes to Craqle are documented here.
   earlier text, missed a new document or still found a removed text, until the document changed
   again or its graph was indexed anew. The stored documents were always right. The main branch has
   had this fault since 2026-09-23, no release has it. The update does not repair what was lost
-  before, `reindex_search` does. That call ends with an error at a graph that has a text that is too
-  large or that is deleted meanwhile, and leaves the graphs after it as they are.
+  before, `reindex_search` does.
+- `reindex_search` goes on when it cannot index a graph, for example since one of its texts is too
+  large. It ended there before. At the end it returns the new error
+  `CraqleError::ReindexIncomplete`, which lists these graphs. They keep their earlier texts, and all
+  others are indexed. A graph that is deleted meanwhile is no error.
 - Documents no longer stay out of the text search because others came before them. A document
   that did not fit into the rest of a pass was noted as too large for good, and so could be the
   ones behind it. Now it stays queued, the next pass begins with it, and only a document that is too
