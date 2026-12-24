@@ -2587,6 +2587,30 @@ fn rebuild_pass_bounded() {
     assert_eq!((progress.covered, progress.recovery), (20, target));
 }
 
+/// A rebuild ends although two documents that are indexed already change again in each pass.
+#[test]
+fn rewrites_release_rebuild() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    drain_all(&index, &store);
+    write_needles(&store, 0..2);
+    let rounds = Arc::new(AtomicU64::new(0));
+    let (writer, count) = (store.clone(), rounds.clone());
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        if rebuild_bound(&writer) {
+            let number = count.fetch_add(1, Ordering::SeqCst);
+            if number < 8 {
+                let text = format!("again{number}");
+                write_graphs(&writer, &[GraphId::new(RAW_GRAPH)], (2, &text));
+            }
+        }
+    }));
+    let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    worker.waker.wake();
+    wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
+    assert!((1..8).contains(&rounds.load(Ordering::SeqCst)));
+}
+
 /// A graph that is queued as a whole for earlier work takes the place of that work, also when it
 /// waits already at a later one, and then keeps it.
 #[test]

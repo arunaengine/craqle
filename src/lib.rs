@@ -1357,6 +1357,7 @@ fn run_search_worker(receiver: mpsc::Receiver<SearchWorkerMessage>, ctx: SearchW
                 }
                 let completed = ctx.search.complete_coverage(&ctx.store, target);
                 if completed.as_ref().is_err_and(coverage_debt) {
+                    rebuild = progress.recovery;
                     active = true;
                     continue;
                 }
