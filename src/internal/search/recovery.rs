@@ -505,6 +505,28 @@ fn readable_list_retried() {
     }
 }
 
+/// The unreachable entities of a graph have the same room whichever document asks for them first, so
+/// one with a long name keeps no other out.
+#[test]
+fn long_subject_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 6 * 1_024;
+    let graph = GraphId::new(RAW_GRAPH);
+    let term = |term: EncodedTerm| store.encode_term(&term).unwrap();
+    let name = format!("urn:test:{}", "x".repeat(512));
+    let long = crate::store::FtsSubject {
+        graph_id: term(EncodedTerm::from_named_node(&graph.0)),
+        subject: term(EncodedTerm::from_subject_id(&name)),
+    };
+    let mut batch = store.new_batch();
+    store.enqueue_fts(&mut batch, long).unwrap();
+    store.commit(batch).unwrap();
+    write_needle(&store, &graph, 1);
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(found(&mut index, "rebuildneedle1"), 1);
+}
+
 /// Graphs that are indexed as a whole wait for each other when they need too much together.
 #[test]
 fn staged_graphs_wait() {

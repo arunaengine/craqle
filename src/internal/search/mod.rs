@@ -3883,7 +3883,7 @@ fn prepare_subject_op(
             store: req.store,
             graph: req.graph,
             graph_tid,
-            byte_limit: text_limit,
+            byte_limit: req.byte_limit,
             control: req.control,
         })
         .map(|orphaned| orphaned.contains(&req.subject));
