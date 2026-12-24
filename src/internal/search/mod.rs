@@ -158,6 +158,14 @@ impl SearchError {
             Self::Store(error) => error.kind(),
         }
     }
+
+    /// Whether only the graph at hand cannot be indexed, while others can.
+    pub(crate) fn spares_others(&self) -> bool {
+        matches!(
+            failure_class(self),
+            FailureClass::ItemPermanent | FailureClass::ItemRetryable
+        )
+    }
 }
 
 pub(crate) type Result<T> = std::result::Result<T, SearchError>;

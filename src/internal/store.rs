@@ -11417,7 +11417,8 @@ impl GraphStore {
                 // What is left of a deleted graph names the index that it was deleted from, which
                 // this index does not count.
                 active: active.filter(|_| indexed == Some(scan.index_id)),
-                wrong_index: wrong_format || live && foreign,
+                // A graph that is still queued to be indexed keeps what an earlier index had of it.
+                wrong_index: wrong_format || live && foreign && source_owed.is_none(),
                 leftover: !live && foreign && (active.is_some() || stage.is_some()),
                 live,
                 source_owed,
@@ -12618,7 +12619,7 @@ impl GraphStore {
             }
         } else {
             let narrowed = DirtyTokens {
-                oldest: entry.covered + 1,
+                oldest: stored.oldest.max(entry.covered + 1),
                 latest: stored.latest,
             };
             batch.insert(
@@ -12626,7 +12627,6 @@ impl GraphStore {
                 entry.key.clone(),
                 encode_dirty_tokens(narrowed),
             );
-            // A stale acknowledgement can move queued work below the cached head.
             self.queue_floor
                 .fetch_min(narrowed.oldest, Ordering::SeqCst);
             batch.insert(
