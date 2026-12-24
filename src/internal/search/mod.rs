@@ -2856,11 +2856,21 @@ impl SearchIndex {
                 }
             }
         }
-        // The graphs that hold the room may be due only later, such as the end of deleted ones.
+        // The graphs that hold the room may be due only later. One that is deleted for good gives
+        // its room back at once, and its deletion stays in the queue.
         if waits && covered.is_empty() && !pass.advanced {
-            let held = pass.store.staged_search_graphs(self.index_id)?;
-            let last = held.iter().map(|(_, _, due)| *due).max();
-            pass.cover_until(last.unwrap_or(0));
+            let mut last = 0;
+            for (graph, generation, due) in pass.store.staged_search_graphs(self.index_id)? {
+                if pass.store.graph_tombstoned(&graph)? {
+                    self.stage_sources
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&generation);
+                } else {
+                    last = last.max(due);
+                }
+            }
+            pass.cover_until(last);
         }
         if covered.is_empty() {
             return Ok(());

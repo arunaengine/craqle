@@ -527,39 +527,93 @@ fn rebuild_limit_equal() {
     assert_eq!(found(&mut rebuilt, "sizeneedle"), queued);
 }
 
+/// A graph with one text whose rebuild is queued.
+fn queue_graph(store: &GraphStore, number: usize, text: u64) -> GraphId {
+    let graph = GraphId::new(&format!("urn:test:held:{number}"));
+    store.create_graph(&graph).unwrap();
+    write_needle(store, &graph, text);
+    store.ensure_reindex(&graph).unwrap();
+    graph
+}
+
+/// 33 staged graphs that hold all the room, a last one that waits for it, and the target of a
+/// flush for all of them.
+fn full_room(root: &Path) -> (GraphStore, SearchIndex, Vec<GraphId>, u64) {
+    let (store, mut index) = settled(root);
+    index.prepared_bytes = 16 * 1_024;
+    let mut held: Vec<_> = (0..34)
+        .map(|number| queue_graph(&store, number, 0))
+        .collect();
+    let target = store.current_dirty_token();
+    // One pass reads only some of the graphs.
+    for _ in 0..2 {
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+    }
+    held.retain(|graph| {
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: graph.clone(),
+        };
+        store.search_stage(&request).unwrap().is_some()
+    });
+    assert_eq!(held.len(), 33);
+    (store, index, held, target)
+}
+
+/// A flush ends although the graphs that hold all the room are deleted for good and replaced
+/// again and again, while one that it waits for finds no room.
+#[test]
+fn replaced_graphs_yield() {
+    let dir = tempdir().unwrap();
+    let (store, mut index, held, begun) = full_room(dir.path());
+    let mut target = begun;
+    let ended = (0..60).any(|round| {
+        if round % 3 == 0 {
+            // By now the graphs of this range are staged, and the next one waits.
+            let first = round / 3 * held.len();
+            let staged = first..first + held.len();
+            for number in staged.clone() {
+                queue_graph(&store, number + held.len() + 1, 1);
+            }
+            for number in staged {
+                let graph = GraphId::new(&format!("urn:test:held:{number}"));
+                store.delete_graph(&graph).unwrap();
+                store.set_graph_tombstone(&graph).unwrap();
+            }
+        }
+        let mut request = whole_queue(&store);
+        request.bound.max_token = Some(target);
+        let progress = index.drain_queues(&store, request).unwrap();
+        assert!(progress.failures.is_empty(), "{:?}", progress.failures);
+        let raised = progress.recovery.is_some_and(|recovery| recovery > target);
+        target = target.max(progress.recovery.unwrap_or(0));
+        !progress.remaining && !raised
+    });
+    assert!(ended, "the flush never ends");
+    assert_eq!(target, begun, "the flush covers nothing that came after it");
+    index.complete_coverage(&store, target).unwrap();
+    drain_all(&index, &store);
+    assert_eq!(0, index.stage_bytes());
+    assert_eq!(found(&mut index, "rebuildneedle0"), 1);
+}
+
 /// A flush ends although graphs that were deleted since hold all the room for staged ones, also
 /// when each pass finds more new graphs than it can stage.
 #[test]
 fn deleted_graphs_yield() {
-    for new in [0, 100] {
+    for (new, for_good) in [(0, true), (100, true), (0, false), (100, false)] {
         let dir = tempdir().unwrap();
-        let (store, mut index) = settled(dir.path());
-        index.prepared_bytes = 16 * 1_024;
-        let graphs = (0..34).map(|number| GraphId::new(&format!("urn:test:held:{number}")));
-        let graphs: Vec<_> = graphs.collect();
-        for graph in &graphs {
-            store.create_graph(graph).unwrap();
-            write_needle(&store, graph, 0);
-            store.ensure_reindex(graph).unwrap();
-        }
-        let mut target = store.current_dirty_token();
-        // One pass reads only some of the graphs.
-        for _ in 0..2 {
-            index.drain_queues(&store, whole_queue(&store)).unwrap();
-        }
-        let staged = |graph: &&GraphId| {
-            let request = GenerationRequest {
-                index_id: index.index_id,
-                graph: (*graph).clone(),
-            };
-            store.search_stage(&request).unwrap().is_some()
-        };
-        let held: Vec<_> = graphs.iter().filter(staged).collect();
-        assert_eq!(held.len(), graphs.len() - 1);
-        for graph in held {
+        let (store, mut index, held, mut target) = full_room(dir.path());
+        let mut expected = target;
+        for graph in &held {
             store.delete_graph(graph).unwrap();
+            if for_good {
+                store.set_graph_tombstone(graph).unwrap();
+            } else {
+                // Without a tombstone the graph may come back, so the flush covers the deletion.
+                expected = store.current_dirty_token();
+            }
         }
-        let deletions = store.current_dirty_token();
         let ended = (0..60).any(|round| {
             for number in 0..new {
                 let graph = GraphId::new(&format!("urn:test:new:{round}:{number}"));
@@ -577,8 +631,8 @@ fn deleted_graphs_yield() {
         });
         assert!(ended, "the flush never ends, {new} new graphs a pass");
         assert_eq!(
-            target, deletions,
-            "the flush covers the deletions and no more"
+            target, expected,
+            "{new} new graphs, deleted for good: {for_good}"
         );
         index.complete_coverage(&store, target).unwrap();
         if new == 0 {
