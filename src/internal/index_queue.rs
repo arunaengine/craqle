@@ -1033,6 +1033,7 @@ mod tests {
     use crate::core::{ActorId, Dot, EncodedTerm, GraphId, VectorClock};
     use crate::memory::MemoryBudget;
     use crate::shared_tests::each_database;
+    use crate::staged_tests::Ended;
     use crate::store::{QuadAdd, QuadRemove, StoreOptions, hash_term};
 
     fn named(value: &str) -> EncodedTerm {
@@ -1265,8 +1266,9 @@ mod tests {
                 store.create_graph(graph).unwrap();
             }
             let (mut choices, mut toggles) = (Choices(17), Toggles::new());
-            for changes in [1, 5, PASS_CHANGES] {
-                for commits in 0.. {
+            // The twelve changes below take so many commits.
+            for (changes, needed) in [(1, 13), (5, 5), (PASS_CHANGES, 1)] {
+                for commits in 0..=needed {
                     // Few quads, so that a pass often finds several changes of one.
                     for _ in 0..12 {
                         let graph = &graphs[choices.below(3) as usize];
@@ -1275,15 +1277,13 @@ mod tests {
                     store.set_pass_changes(changes);
                     store.arm_index_failure(commits);
                     let is_stopped = store.catch_up_index().is_err();
+                    assert_eq!(is_stopped, commits < needed, "stop at commit {commits}");
                     if commits % 2 == 1 {
                         drop(store);
                         store = open();
                     }
                     store.arm_index_failure(usize::MAX);
                     assert_covered(&store, toggles.live.len() as u64);
-                    if !is_stopped {
-                        break;
-                    }
                 }
             }
         });
@@ -1428,13 +1428,16 @@ mod tests {
         let done = AtomicBool::new(false);
         let (mut covered, mut report) = (0, None);
         std::thread::scope(|scope| {
+            // Each thread ends with the other one, also after a panic.
+            let _ended = Ended(&done);
             scope.spawn(|| {
+                let _ended = Ended(&done);
                 let mut toggles = Toggles::new();
                 while !done.load(Ordering::SeqCst) {
                     toggles.toggle(&store, (&graph, toggles.counter % 5));
                 }
             });
-            while covered < 20 && report.is_none() {
+            while covered < 20 && report.is_none() && !done.load(Ordering::SeqCst) {
                 store.settle_index_queue().unwrap();
                 let Some(state) = store.follower.covered() else {
                     continue;
@@ -1445,8 +1448,6 @@ mod tests {
                 report = Some(checked).filter(|checked| !checked.as_ref().is_ok_and(|it| it.valid));
                 covered += 1;
             }
-            // The writer ends before anything is judged, or a failure would wait for it for ever.
-            done.store(true, Ordering::SeqCst);
         });
         assert!(report.is_none(), "{report:?}");
     }

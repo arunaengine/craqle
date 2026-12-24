@@ -660,7 +660,7 @@ struct Waiting {
 }
 
 /// Ends the threads that watch it, also after a panic.
-struct Ended<'a>(&'a AtomicBool);
+pub(crate) struct Ended<'a>(pub(crate) &'a AtomicBool);
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
