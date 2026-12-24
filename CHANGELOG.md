@@ -24,12 +24,12 @@ All notable changes to Craqle are documented here.
 
 ### Changed
 
-- Integrates Irokle 0.3.2 at revision `96ac409cd6eaef5aa0952a1aef685ab463502d70`.
+- Integrates Irokle 0.3.2 at revision `f40f2467e970a30f341604d4abb8b0bebaf919f5`.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
   serde_json to their latest releases. Existing search indexes stay readable.
 - Updates blake3 to 1.8.9, Oxigraph to 0.5.14 with its RDF and SPARQL crates, Rudof to
-  0.3.49, and the other dependencies to their latest releases. The native SHACL engine rejects
+  0.3.50, and the other dependencies to their latest releases. The native SHACL engine rejects
   the new SHACL 1.2 forms `sh:targetWhere` and `sh:nodeByExpression` as unsupported.
 - Upserts and patches of a root data entity write its type, name and root `hasPart` link again
   under their new dot, so a concurrent `plan_remove_data` cannot leave the edited entity
@@ -54,6 +54,11 @@ All notable changes to Craqle are documented here.
   warning in the log. A graph that is left out for such a document is tried again with each later
   change. What was noted this way is tried again once after the update, and when the store opens
   with a larger memory budget than before.
+- The text search finds everything right after a store opens again, also while a too large text is
+  left out. If a graph had been created, deleted or indexed as a whole since then, it found nothing
+  until the index was built anew. The other documents of the graph with that text stayed out until
+  the text was corrected or the store opened once more. The main branch has had this fault since
+  2026-09-23, no release has it.
 - Documents come back into the text search once the unreachable entities of their graph fit the
   memory budget again. Before, each of them stayed out until it changed itself.
 - A flush while a new text index is first built no longer fails with `CorruptDerivedData` when work

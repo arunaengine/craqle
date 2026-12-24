@@ -1477,6 +1477,21 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// Certifies graphs that changed while left out work keeps the certified token from moving on.
+    /// Otherwise the next opening trusts no graph and builds the whole index anew.
+    pub(crate) fn renew_certificate(&self, store: &GraphStore) -> Result<()> {
+        let Some(coverage) = store.search_coverage()? else {
+            return Ok(());
+        };
+        let digest = store.search_manifest_digest(self.index_id)?;
+        let same = digest.count == coverage.manifest_count && digest.hash == coverage.manifest_hash;
+        if same || coverage.rebuild.is_some() || coverage.index_id != self.index_id {
+            return Ok(());
+        }
+        self.complete_coverage(store, coverage.covered)?;
+        Ok(store.persist()?)
+    }
+
     /// Deletes documents outside published and staged generations after a whole rebuild,
     /// including damage cleanup cannot address. The caller holds `work_lock`.
     fn sweep_unaddressed(&self, store: &GraphStore, active: &GenerationView) -> Result<()> {
