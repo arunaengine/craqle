@@ -55,6 +55,8 @@ All notable changes to Craqle are documented here.
 - `add_irokle_peer` and `remove_irokle_peer` are refused while the graph's topic is fenced.
 - That refusal also covers a deleted graph, whose topic keeps its reverse binding and cursor
   after the forward mapping is gone.
+- Exports, `describe_subject`, search results with properties, plans, validations and previews no
+  longer show content that was stored with a stricter policy after the right was checked.
 
 ## 0.3.1 - Unreleased
 

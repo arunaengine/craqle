@@ -1,0 +1,241 @@
+//! Checks that reads and updates of one graph decide by the state that they show or change.
+// Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
+// SPDX-License-Identifier: MIT
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::{
+    Action, AllowAllAuthorizer, AuthorizationError, Authorizer, CraqleErrorKind,
+    CraqleIrokleOptions, CraqleNode, CraqleOptions, CraqleRequestDurability, CreateCrateRequest,
+    CreateEntityRequest, DescribeRequest, EncodedTerm, GraphId, GraphPolicy,
+    MaterializedQuadChange, PatchEntityRequest, RejectedReplicationRecord, RemoveEntityRequest,
+    Result, RoCrateWrite, SearchStorage,
+};
+
+const ALL: &AllowAllAuthorizer = &AllowAllAuthorizer;
+
+type Decision = std::result::Result<(), AuthorizationError>;
+type Read = fn(&CraqleNode, &GraphId, &dyn Authorizer) -> Result<String>;
+
+fn paths(path: &str) -> GraphPolicy {
+    GraphPolicy {
+        public: false,
+        permission_paths: vec![path.to_owned()],
+    }
+}
+
+/// Lets those in whose path the policy names.
+fn by_path(path: &str) -> impl Fn(&GraphId, &GraphPolicy, Action) -> Decision + Send + Sync {
+    move |graph, policy, action| match policy.permission_paths.iter().any(|known| known == path) {
+        true => Ok(()),
+        false => Err(AuthorizationError::PermissionDenied {
+            action,
+            graph: graph.as_str().to_owned(),
+        }),
+    }
+}
+
+fn open(folder: &tempfile::TempDir, synced: bool) -> CraqleNode {
+    let mut options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
+    if synced {
+        let irokle = irokle::Irokle::builder().build().unwrap();
+        options = options.with_irokle(irokle, CraqleIrokleOptions::new());
+    }
+    CraqleNode::open_with_options(folder.path(), options).unwrap()
+}
+
+fn keyword(graph: &GraphId, word: &str) -> MaterializedQuadChange {
+    MaterializedQuadChange::Insert {
+        graph: graph.clone(),
+        subject: EncodedTerm::from_named_node(&graph.0),
+        predicate: EncodedTerm("<http://schema.org/keywords>".to_owned()),
+        object: EncodedTerm(format!("\"{word}\"")),
+    }
+}
+
+fn request(graph: &GraphId) -> CreateCrateRequest {
+    let policy = paths("/writer");
+    CreateCrateRequest::new(graph.clone(), "first", "text", "2026-12-23", None, policy)
+}
+
+fn entity(graph: &GraphId, id: &str) -> CreateEntityRequest {
+    CreateEntityRequest {
+        graph: graph.clone(),
+        entity_id: id.to_owned(),
+        entity_type: "File".to_owned(),
+        name: "changed".to_owned(),
+        additional_triples: Vec::new(),
+    }
+}
+
+fn patch(graph: &GraphId) -> PatchEntityRequest {
+    PatchEntityRequest {
+        entity: entity(graph, "a.csv"),
+        replaced_predicates: Vec::new(),
+    }
+}
+
+/// A crate with one file that `/writer` may change.
+fn with_crate(node: &CraqleNode, name: &str) -> GraphId {
+    let graph = GraphId::new(&format!("urn:test:rights:{name}"));
+    node.create_crate(ALL, request(&graph)).unwrap();
+    node.add_data_entity_with(ALL, entity(&graph, "a.csv"))
+        .unwrap();
+    graph
+}
+
+/// A document with one file, both of this name.
+fn document(graph: &GraphId, name: &str) -> String {
+    serde_json::json!({
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {"@id": "ro-crate-metadata.json", "@type": "CreativeWork",
+             "conformsTo": {"@id": "https://w3id.org/ro/crate/1.2"},
+             "about": {"@id": graph.as_str()}},
+            {"@id": graph.as_str(), "@type": "Dataset", "name": name,
+             "description": "A document", "datePublished": "2026-12-23",
+             "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+             "hasPart": [{"@id": "a.csv"}]},
+            {"@id": "a.csv", "@type": "File", "name": name}
+        ]
+    })
+    .to_string()
+}
+
+/// Changes the graph right after its `at`th positive decision, before the call goes on.
+struct Interrupted<'a> {
+    node: &'a CraqleNode,
+    graph: &'a GraphId,
+    at: usize,
+    checks: AtomicUsize,
+    change: fn(&CraqleNode, &GraphId),
+}
+
+impl Authorizer for Interrupted<'_> {
+    fn authorize(&self, graph: &GraphId, policy: &GraphPolicy, action: Action) -> Decision {
+        by_path("/writer")(graph, policy, action)?;
+        if graph == self.graph && self.checks.fetch_add(1, Ordering::SeqCst) + 1 == self.at {
+            (self.change)(self.node, graph);
+        }
+        Ok(())
+    }
+}
+
+/// Stores a text for others only, and the policy that keeps the former readers out.
+fn hide_secret(node: &CraqleNode, graph: &GraphId) {
+    let write = RoCrateWrite {
+        graph: graph.clone(),
+        jsonld: &document(graph, "secretword"),
+        policy: paths("/owner"),
+        durability: CraqleRequestDurability::WalAlreadyDurable,
+        actor: None,
+        commit: None,
+    };
+    node.apply_rocrate_with(ALL, write).unwrap();
+}
+
+/// Calls that show content of a graph.
+const READS: &[(&str, Read)] = &[
+    ("export_rocrate", |node, graph, auth| {
+        node.export_rocrate(auth, graph)
+    }),
+    ("export_rocrate_summary", |node, graph, auth| {
+        node.export_rocrate_summary(auth, graph)
+    }),
+    ("export_rocrate_page", |node, graph, auth| {
+        node.export_rocrate_page(auth, graph, 0, 10)
+            .map(|page| format!("{page:?}"))
+    }),
+    ("export_rocrate_page_after", |node, graph, auth| {
+        node.export_rocrate_page_after(auth, graph, None, 10)
+            .map(|page| format!("{page:?}"))
+    }),
+    ("describe_subject", |node, graph, auth| {
+        let subject_id = graph.as_str();
+        node.describe_subject(auth, DescribeRequest { graph, subject_id })
+            .map(|found| format!("{found:?}"))
+    }),
+    ("plan_rocrate_document", |node, graph, auth| {
+        node.plan_rocrate_document_checked(auth, graph, &document(graph, "mine"))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("plan_patch_data", |node, graph, auth| {
+        node.plan_patch_data(auth, &patch(graph))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("plan_patch_contextual", |node, graph, auth| {
+        node.plan_patch_contextual(auth, &patch(graph))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("plan_remove_data", |node, graph, auth| {
+        let request = RemoveEntityRequest {
+            graph: graph.clone(),
+            entity_id: "a.csv".to_owned(),
+        };
+        node.plan_remove_data(auth, &request)
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("validate_rocrate_document", |node, graph, auth| {
+        let (jsonld, policy) = (document(graph, "mine"), paths("/writer"));
+        node.validate_rocrate_document_checked_with_policy(auth, graph.clone(), &jsonld, policy)
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("validate_create_crate", |node, graph, auth| {
+        node.validate_create_crate(auth, request(graph))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("preview_rocrate_update", |node, graph, auth| {
+        node.preview_rocrate_update(auth, graph, &document(graph, "mine"))
+            .map(|plan| format!("{plan:?}"))
+    }),
+    ("query", |node, _, auth| {
+        node.query(auth, "SELECT ?o WHERE { ?s ?p ?o }")
+            .map(|rows| format!("{rows:?}"))
+    }),
+    ("query_in_graphs", |node, graph, auth| {
+        let graphs = std::slice::from_ref(graph);
+        node.query_in_graphs(auth, graphs, "SELECT ?o WHERE { ?s ?p ?o }")
+            .map(|rows| format!("{rows:?}"))
+    }),
+    #[cfg(feature = "search")]
+    ("search_resources", |node, _, auth| {
+        node.flush_search_updates()?;
+        let (query, limit) = ("first", 1_000);
+        node.search_resources(auth, crate::SearchRequest { query, limit })
+            .map(|hits| format!("{hits:?}"))
+    }),
+];
+
+/// Nobody sees a text that no policy ever let them read, if it is written during a read.
+#[test]
+fn reads_match_policy() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    let mut shown = Vec::new();
+    for (name, read) in READS {
+        for exists in [true, false] {
+            for at in 1.. {
+                let graph = match exists {
+                    true => with_crate(&node, &format!("{name}-{at}")),
+                    false => GraphId::new(&format!("urn:test:rights:new-{name}-{at}")),
+                };
+                let auth = Interrupted {
+                    node: &node,
+                    graph: &graph,
+                    at,
+                    checks: AtomicUsize::new(0),
+                    change: hide_secret,
+                };
+                let answer = read(&node, &graph, &auth);
+                if auth.checks.into_inner() < at {
+                    assert!(at > 1 || !exists, "{name} asked for no right");
+                    break;
+                }
+                if answer.is_ok_and(|text| text.contains("secretword")) {
+                    shown.push((*name, exists, at));
+                }
+            }
+        }
+    }
+    assert!(shown.is_empty(), "shown: {shown:?}");
+}
