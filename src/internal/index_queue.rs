@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use commonstorage::{ByteView, Database};
 
-use super::dictionary::{KnownTerm, TermMap, WaitingTexts};
+use super::dictionary::{KnownTerm, WaitingTexts};
 use super::{
     EncodedQuad, FtsQueueKey, GraphStore, IndexHeaderRead, IndexSlot, NetQuadTransition,
     PendingFts, QV_DEBT_TAG, QV_POSITION_KEY, QuadMutation, Result, RowBatch, Rows, Snapshot,
@@ -903,7 +903,7 @@ struct IndexPass {
     search: BTreeMap<TermId, SearchWork>,
     texts: BTreeMap<TermId, Arc<str>>,
     /// What the dictionary has of the terms, apart from ids of the part before this one.
-    known: TermMap<KnownTerm>,
+    known: HashMap<TermId, KnownTerm>,
     changes: usize,
     unreadable: bool,
     /// Whether no row of the queue comes after these.

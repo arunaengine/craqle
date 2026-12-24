@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{BTreeMap, HashMap};
-use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use commonstorage::{ByteView, Database, Error, ErrorKind, Readable, Result, WriteTransaction};
@@ -48,13 +47,6 @@ pub(super) struct KnownTerm {
 
 pub(super) type TermChanges = BTreeMap<TermId, TermChange>;
 
-/// Something for each of many terms.
-pub(super) type TermMap<V> = HashMap<TermId, V, BuildHasherDefault<TermHash>>;
-
-/// Takes a part of a term as its hash, since a term is the hash of its text already.
-#[derive(Default)]
-pub(super) struct TermHash(u64);
-
 /// The key of a row in the queue of the index.
 pub(super) type RowKey = [u8; 25];
 
@@ -68,7 +60,7 @@ pub(super) struct WaitingTexts {
 
 #[derive(Default)]
 struct Waiting {
-    texts: TermMap<WaitingText>,
+    texts: HashMap<TermId, WaitingText>,
     /// The terms that each row of the queue brings along.
     rows: HashMap<RowKey, Vec<TermId>>,
 }
@@ -127,22 +119,6 @@ impl TermRow {
         }
         bytes.extend(&*self.text);
         bytes
-    }
-}
-
-impl Hasher for TermHash {
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
-        }
-    }
-
-    fn write_u128(&mut self, term: u128) {
-        self.0 = term as u64;
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
     }
 }
 

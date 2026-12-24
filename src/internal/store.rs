@@ -80,7 +80,7 @@ use blocks::{BlockKey, KEEPS_PLACE, Shape};
 pub(crate) use changes::RuleWork;
 use changes::{Doubt, Lent, RowBatch};
 pub(crate) use changes::{GraphChange, Published};
-use dictionary::{Face, KnownTerm, TermMap};
+use dictionary::{Face, KnownTerm};
 use index_queue::Follower;
 pub(crate) use index_queue::IndexWorker;
 use pages::CountChanges;
@@ -759,8 +759,8 @@ struct TermResolver<'a> {
     snapshot: &'a Snapshot,
     spaces: IndexSpaces<'a>,
     allow_allocate: bool,
-    known: TermMap<KnownTerm>,
-    resolved: TermMap<QueryTermId>,
+    known: HashMap<TermId, KnownTerm>,
+    resolved: HashMap<TermId, QueryTermId>,
     mappings: Vec<NewId>,
     /// Dense ids from here on were never given out, so no index row can hold one.
     first_new: u64,
@@ -6449,7 +6449,7 @@ impl GraphStore {
     fn known_terms(
         (snapshot, ids): (&Snapshot, &Keyspace),
         changes: &[NetQuadTransition],
-    ) -> Result<TermMap<KnownTerm>> {
+    ) -> Result<HashMap<TermId, KnownTerm>> {
         let terms = changes.iter().flat_map(|change| {
             let quad = change.quad;
             [quad.graph, quad.subject, quad.predicate, quad.object]
@@ -6584,7 +6584,7 @@ impl GraphStore {
         &self,
         snapshot: &Snapshot,
         header: &IndexHeader,
-        (transitions, known): (&[NetQuadTransition], TermMap<KnownTerm>),
+        (transitions, known): (&[NetQuadTransition], HashMap<TermId, KnownTerm>),
     ) -> Result<Option<IndexUpdatePlan>> {
         let Some(slot) = IndexSlot::decode(header.active_slot) else {
             return Ok(None);
@@ -6602,7 +6602,7 @@ impl GraphStore {
             spaces,
             allow_allocate: false,
             known,
-            resolved: TermMap::default(),
+            resolved: HashMap::new(),
             mappings: Vec::new(),
             first_new: header.next_query_id,
             next_query_id: header.next_query_id,
@@ -6952,7 +6952,7 @@ impl GraphStore {
     fn stage_index_update(
         &self,
         batch: &mut RowBatch,
-        (transitions, known): (&[NetQuadTransition], TermMap<KnownTerm>),
+        (transitions, known): (&[NetQuadTransition], HashMap<TermId, KnownTerm>),
     ) -> Result<Vec<(TermId, KnownTerm)>> {
         let mut ids = Vec::new();
         if transitions.is_empty() {
