@@ -2105,7 +2105,7 @@ impl CraqleNode {
         }
         let mut version_checks = 0u64;
         for status in &mut statuses {
-            self.ensure_graph_action(&status.binding.shapes_graph, auth, Action::Read)?;
+            self.authorize_shape_graphs(auth, &status.binding.shapes_graph)?;
             for (graph, _) in &status.shape_versions {
                 if graph != &status.binding.shapes_graph {
                     self.ensure_graph_action(graph, auth, Action::Read)?;

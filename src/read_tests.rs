@@ -667,6 +667,53 @@ fn compilation_checks_policy() {
     assert_eq!(named, expected);
 }
 
+/// A refusal names the closed rules, not what they import, whose name comes first.
+#[test]
+#[cfg(feature = "shacl-core")]
+fn refusals_follow_imports() {
+    let folder = tempfile::tempdir().unwrap();
+    let node = open(&folder, false);
+    let data = with_crate(&node, "data");
+    let root = with_rules(&node, "urn:test:rules", "/writer");
+    let inner = with_rules(&node, "urn:test:inner", "/owner");
+    with_rules(&node, HIDDEN, "/owner");
+    node.apply_unchecked(&inner, vec![import(&inner, HIDDEN)])
+        .unwrap();
+    let mut changes = number_rules(&root, &data);
+    changes.push(import(&root, inner.as_str()));
+    node.apply_unchecked(&root, changes).unwrap();
+
+    let options = crate::ShaclCompileOptions {
+        allow_local_imports: true,
+        ..Default::default()
+    };
+    let schema = node.compile_shacl(ALL, &root, &options).unwrap();
+    let policy = node.compile_rocrate_policy(ALL, &root, &options).unwrap();
+    let mut binding = advisory(&data, &root);
+    binding.validation_options.allow_local_imports = true;
+    let mut state = node.bind_shacl(ALL, &binding).unwrap();
+
+    let auth = &by_path("/writer");
+    let (jsonld, limits) = (document(&data, "mine"), Default::default());
+    let mut named = vec![
+        refused(node.validate_shacl(auth, &data, &schema, &limits)),
+        refused(node.validate_shacl_delta(auth, &data, &schema, &[], &limits)),
+        refused(node.conforms_shacl(auth, &data, &schema, &limits)),
+        refused(node.validate_rocrate_document(auth, &data, &jsonld, &policy, &Default::default())),
+        refused(node.shacl_binding_statuses(auth, &data)),
+        refused(node.shacl_bindings(auth, &data)),
+    ];
+    // Earlier releases stored the versions in the order of the names.
+    state
+        .shape_versions
+        .sort_by_key(|(graph, _)| graph.to_string());
+    let mut batch = node.store.new_batch();
+    node.store.stage_binding_status(&mut batch, &state).unwrap();
+    node.store.commit(batch).unwrap();
+    named.push(refused(node.shacl_binding_statuses(auth, &data)));
+    assert_eq!(named, [inner.as_str(); 7]);
+}
+
 /// The state of a binding shows values of its graph only to those who may read them.
 #[test]
 #[cfg(feature = "shacl-core")]
