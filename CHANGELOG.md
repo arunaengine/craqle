@@ -111,7 +111,8 @@ All notable changes to Craqle are documented here.
 - A store that lost the folder of its text index finishes the new index also when graphs were
   deleted before. Every flush failed with `CorruptDerivedData` there.
 - A flush ends also when a graph that it waits for is indexed anew for later changes, or when such
-  graphs hold all the memory that the budget allows for them.
+  graphs hold all the memory that the budget allows for them. It can go on while such graphs are
+  deleted and replaced again and again without a pause.
 - Opening a store no longer builds the whole text index again because one graph is empty or still
   waits to be indexed. Until that was done, the text search found nothing.
 - Documents no longer stay out of the text search because others came before them. A document
