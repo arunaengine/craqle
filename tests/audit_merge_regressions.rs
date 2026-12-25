@@ -264,6 +264,27 @@ fn counts_past_snapshot() {
     assert_eq!(node.vector_clock(&graph).unwrap(), clock(&[(14, 3)]));
     node.install_graph_snapshot(&own).unwrap();
     assert_eq!(objects(&node, &graph).len(), 2);
+
+    // A repair from an earlier state takes writes away, and their counters stay used.
+    let snapshot = snap(&graph, &state(clock(&[(14, 1)]), Vec::new()));
+    let digest = *blake3::hash(&postcard::to_allocvec(&snapshot).unwrap()).as_bytes();
+    let source = ReconcileSource::HealthySnapshot {
+        source: "earlier state".to_owned(),
+        snapshot,
+        digest,
+    };
+    let request = ReconcileRequest {
+        id: MutationId::new(),
+        graph: graph.clone(),
+        mode: RepairMode::Apply,
+        source,
+    };
+    node.reconcile_graph(&AllowAllAuthorizer, request).unwrap();
+    let later = quad("later", &[]);
+    let quads = vec![(later.subject, later.predicate, later.object)];
+    node.insert_quads(&AllowAllAuthorizer, &graph, quads)
+        .unwrap();
+    assert_eq!(node.vector_clock(&graph).unwrap(), clock(&[(14, 4)]));
 }
 
 #[test]

@@ -9626,6 +9626,15 @@ impl GraphStore {
             subjects.insert(quad.subject);
             self.write_quad_state(&mut batch, quad, state.dots.clone())?;
         }
+        // Peers may know writes that this state lacks, so their writers go on counting behind them.
+        for dot in crate::sync::missing_dots(&before.clock, &snapshot.clock) {
+            let head = log_head_key(graph_id, &dot.actor);
+            let logged = match self.log.get(head)? {
+                Some(value) => decode_u64(value.as_ref(), "log head")?,
+                None => 0,
+            };
+            batch.insert(&self.log, head, logged.max(dot.counter).to_be_bytes());
+        }
         self.set_vector_clock(
             &mut batch,
             ClockUpdate {
