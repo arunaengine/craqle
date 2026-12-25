@@ -149,7 +149,7 @@ pub use crate::sync::{
     MutationRequest, MutationStatus, PersistenceOutcome, ReconcileRequest, ReconcileSource,
     RejectedReplicationRecord, RemotePolicyAuthorizer, RepairAudit, RepairAuthority, RepairDiff,
     RepairMode, RepairOutcome, RepairReport, RepairRequest, RepairResult, RepairState,
-    SourceOutcome, TopicCursorRepairAudit, topic_cursor_digest,
+    SourceOutcome, TopicCursorRepairAudit, check_encoded, topic_cursor_digest,
 };
 pub use auth::{
     Action, AllowAllAuthorizer, AuthorizationError, Authorizer, DenyAllAuthorizer, GrantAuthorizer,
@@ -3914,7 +3914,7 @@ impl CraqleNode {
         jsonld: &str,
     ) -> Result<Vec<MaterializedQuadChange>> {
         self.read_graph((auth, graph, None, Action::Write), || {
-            Ok(self.manager().plan_checked_import(graph, jsonld)?)
+            mergeable(self.manager().plan_checked_import(graph, jsonld)?)
         })
     }
 
@@ -3936,7 +3936,7 @@ impl CraqleNode {
                 &request.replaced_predicates,
             )?;
             self.replication.check_planned_changes(graph, &changes)?;
-            Ok(changes)
+            mergeable(changes)
         })
     }
 
@@ -3951,7 +3951,7 @@ impl CraqleNode {
         self.read_graph((auth, graph, None, Action::Write), || {
             let changes = self.manager().plan_remove_data(graph, &request.entity_id)?;
             self.replication.check_planned_changes(graph, &changes)?;
-            Ok(changes)
+            mergeable(changes)
         })
     }
 
@@ -3973,7 +3973,7 @@ impl CraqleNode {
                 &request.replaced_predicates,
             )?;
             self.replication.check_planned_changes(graph, &changes)?;
-            Ok(changes)
+            mergeable(changes)
         })
     }
 
@@ -5300,6 +5300,12 @@ fn rocrate_policy_id(shapes_graph: &GraphId, schema: &CompiledShaclSchema) -> Po
     hasher.update(&schema.plan_fingerprint());
     hasher.update(&SHACL_COMPILER_MODEL_VERSION.to_be_bytes());
     PolicyId(*hasher.finalize().as_bytes())
+}
+
+/// Callers store a plan before they merge it, so it holds nothing that every merge refuses.
+fn mergeable(changes: Vec<MaterializedQuadChange>) -> Result<Vec<MaterializedQuadChange>> {
+    sync::check_changes(&changes).map_err(sync::rejected_input)?;
+    Ok(changes)
 }
 
 fn single_change_graph(changes: &[CoreChange]) -> Result<GraphId> {
