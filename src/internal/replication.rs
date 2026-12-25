@@ -669,16 +669,24 @@ impl ReplicationEngine {
         if matches!(
             receipt.repairs.shacl,
             crate::sync::RepairOutcome::Pending | crate::sync::RepairOutcome::Failed(_)
-        ) {
-            let mut settled = true;
-            for graph in &receipt.repair_graphs {
-                settled &= !self.store.shacl_graph_pending(graph)?;
-            }
-            if settled {
-                receipt.repairs.shacl = crate::sync::RepairOutcome::Complete;
-            }
+        ) && !self.rules_wait(receipt)?
+        {
+            receipt.repairs.shacl = crate::sync::RepairOutcome::Complete;
         }
         Ok(receipt.repairs != previous)
+    }
+
+    /// Whether a graph still waits for its validation that this change concerns: one the receipt
+    /// names, or one that the rules in its graph judge.
+    #[cfg(feature = "shacl-core")]
+    fn rules_wait(&self, receipt: &crate::sync::MutationReceipt) -> crate::store::Result<bool> {
+        let judged = self.store.affected_shacl_graphs(&receipt.graph)?;
+        for graph in receipt.repair_graphs.iter().chain(&judged) {
+            if self.store.shacl_graph_pending(graph)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn mark_persisted(
@@ -3155,11 +3163,7 @@ impl ReplicationEngine {
             return Ok(());
         };
         // `settled` does not tell whether other graphs that the rules judge still wait.
-        let mut pending = false;
-        for graph in &receipt.repair_graphs {
-            pending |= self.store.shacl_graph_pending(graph)?;
-        }
-        receipt.repairs.shacl = match (settled, pending) {
+        receipt.repairs.shacl = match (settled, self.rules_wait(&receipt)?) {
             (true, false) => crate::sync::RepairOutcome::Complete,
             (true, true) => crate::sync::RepairOutcome::Pending,
             (false, _) => crate::sync::RepairOutcome::Failed(crate::CraqleErrorKind::Storage),
@@ -4279,6 +4283,31 @@ mod tests {
             panic!("the receipt is lost");
         };
         assert_eq!(receipt.repairs.shacl, crate::sync::RepairOutcome::Complete);
+    }
+
+    /// The same holds for a change that is written to the rules themselves.
+    #[test]
+    fn rules_change_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, engine, data, binding) = pending_engine(dir.path(), ShaclWritePolicy::Advisory);
+        engine.replay_pending_bindings().unwrap();
+        let graph = binding.shapes_graph;
+        let change = MaterializedQuadChange::Insert {
+            graph: graph.clone(),
+            subject: EncodedTerm("<urn:test:more>".to_owned()),
+            predicate: EncodedTerm("<urn:test:is>".to_owned()),
+            object: EncodedTerm("<urn:test:there>".to_owned()),
+        };
+        engine.arm_settle_failure();
+        let batch = engine
+            .apply_changes_unchecked(&graph, vec![change])
+            .unwrap();
+        assert!(store.shacl_graph_pending(&data).unwrap());
+        let status = engine.receipt_for_batch(&batch).unwrap();
+        let crate::sync::MutationStatus::Known(receipt) = status else {
+            panic!("the receipt is lost");
+        };
+        assert_eq!(receipt.repairs.shacl, crate::sync::RepairOutcome::Pending);
     }
 
     #[test]
