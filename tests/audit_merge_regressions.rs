@@ -265,7 +265,10 @@ fn counts_past_snapshot() {
     node.install_graph_snapshot(&own).unwrap();
     assert_eq!(objects(&node, &graph).len(), 2);
 
-    // A repair from an earlier state takes writes away, and their counters stay used.
+    // A repair from an earlier state takes writes away, and their counters stay used, also those
+    // that only a snapshot brought.
+    let ahead = snap(&graph, &state(clock(&[(14, 4)]), Vec::new()));
+    node.install_graph_snapshot(&ahead).unwrap();
     let snapshot = snap(&graph, &state(clock(&[(14, 1)]), Vec::new()));
     let digest = *blake3::hash(&postcard::to_allocvec(&snapshot).unwrap()).as_bytes();
     let source = ReconcileSource::HealthySnapshot {
@@ -284,7 +287,7 @@ fn counts_past_snapshot() {
     let quads = vec![(later.subject, later.predicate, later.object)];
     node.insert_quads(&AllowAllAuthorizer, &graph, quads)
         .unwrap();
-    assert_eq!(node.vector_clock(&graph).unwrap(), clock(&[(14, 4)]));
+    assert_eq!(node.vector_clock(&graph).unwrap(), clock(&[(14, 5)]));
 }
 
 #[test]
