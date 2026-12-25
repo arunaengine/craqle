@@ -649,6 +649,8 @@ const QV_UNION_TAG: u8 = b'U';
 const QV_DEBT_TAG: u8 = b'W';
 const QV_BUILD_KEY: &[u8] = b"B";
 const QV_CLEANUP_KEY: &[u8] = b"C";
+/// Stays from the removal of an index of an earlier release until the new one is complete.
+const QV_RETIRED_KEY: &[u8] = b"R";
 /// Database sequence of the last commit up to which the active index is complete.
 const QV_POSITION_KEY: &[u8] = b"S";
 const QV_DELTA_TAG: u8 = b'D';
@@ -2481,7 +2483,7 @@ fn decode_counter_key(bytes: &[u8]) -> CounterKeyRead {
         Some(QV_DEBT_TAG) if bytes.len() == 9 => CounterKeyRead::ProjectionDebt,
         Some(QV_DEBT_TAG) if bytes.len() == 25 => CounterKeyRead::Control,
         Some(QV_DEBT_TAG) => CounterKeyRead::InvalidLength,
-        Some(b'B' | b'C' | b'S') if bytes.len() == 1 => CounterKeyRead::Control,
+        Some(b'B' | b'C' | b'R' | b'S') if bytes.len() == 1 => CounterKeyRead::Control,
         Some(QV_DELTA_TAG) if bytes.len() == 9 => CounterKeyRead::Control,
         Some(_) => CounterKeyRead::UnknownTag,
         None => CounterKeyRead::InvalidLength,
@@ -4586,7 +4588,8 @@ impl GraphStore {
             Some(u32::from_be_bytes(*version))
         });
         if version.is_none_or(|version| version >= QV_SCHEMA_VERSION) {
-            return Ok(false);
+            // The opening that removed it may have ended before the new index was complete.
+            return Ok(self.qv2_meta.contains_key(QV_RETIRED_KEY)?);
         }
         for slot in [IndexSlot::Primary, IndexSlot::Secondary] {
             let spaces = self.query_spaces(slot);
@@ -4618,6 +4621,7 @@ impl GraphStore {
         }
         let mut batch = self.buffered_batch();
         batch.remove(&self.qv2_meta, QV_HEADER_KEY);
+        batch.insert(&self.qv2_meta, QV_RETIRED_KEY, []);
         self.commit_fjall_batch(batch)?;
         Ok(true)
     }
@@ -8427,6 +8431,9 @@ impl GraphStore {
         if had_older {
             tracing::info!("building the query index of an earlier release again");
             store.rebuild_query_indexes()?;
+            let mut batch = store.buffered_batch();
+            batch.remove(&store.qv2_meta, QV_RETIRED_KEY);
+            store.commit_fjall_batch(batch)?;
         }
         store.rebuild_search_order()?;
         store.repair_literal_aliases()?;

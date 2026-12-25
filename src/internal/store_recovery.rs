@@ -358,6 +358,35 @@ fn cap_abandons_rebuild() {
     );
 }
 
+/// The first opening after an upgrade builds the index again. If it ends early, the next one does.
+#[test]
+fn stopped_upgrade_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = GraphId::new(TEST_GRAPH);
+    let store = setup_store(dir.path());
+    let mut header = store.qv2_meta.get(QV_HEADER_KEY).unwrap().unwrap().to_vec();
+    header[4..8].copy_from_slice(&(QV_SCHEMA_VERSION - 1).to_be_bytes());
+    let mut batch = store.buffered_batch();
+    batch.insert(&store.qv2_meta, QV_HEADER_KEY, header);
+    store.commit_fjall_batch(batch).unwrap();
+
+    assert!(store.retire_old_index("").unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&stop);
+    let hook = store.install_rebuild_hook(Arc::new(move |phase| {
+        asked.fetch_or(phase == RebuildPhase::ScanPage, Ordering::SeqCst);
+    }));
+    let stopped = store.rebuild_query_with(&stop);
+    assert!(matches!(stopped, Err(StoreError::Cancelled)));
+    drop(hook);
+    store.persist().unwrap();
+    drop(store);
+
+    let reopened = GraphStore::open(dir.path()).unwrap();
+    assert_exact(&reopened, &graph, &["base"]);
+    assert!(!reopened.qv2_meta.contains_key(QV_RETIRED_KEY).unwrap());
+}
+
 fn parse_phase(value: &str) -> RebuildPhase {
     match value {
         "build-create" => RebuildPhase::BuildCreate,
