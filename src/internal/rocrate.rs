@@ -41,11 +41,11 @@ const WORKFLOW_CONTEXT_URL: &str = "https://w3id.org/ro/terms/workflow-run/conte
 const ROCRATE_SPEC_11: &str = "https://w3id.org/ro/crate/1.1";
 const ROCRATE_SPEC_12: &str = "https://w3id.org/ro/crate/1.2";
 const ROCRATE_SPEC_13: &str = "https://w3id.org/ro/crate/1.3";
-const ROCRATE_CONTEXT_URL: &str = ROCRATE_CONTEXT_13;
+pub(crate) const ROCRATE_CONTEXT_URL: &str = ROCRATE_CONTEXT_13;
 #[cfg(test)]
 const ROCRATE_SPEC_URL: &str = ROCRATE_SPEC_13;
 const ROCRATE_FAMILY_PREFIX: &str = "https://w3id.org/ro/crate/";
-const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
+pub(crate) const JSONLD_BASE_IRI: &str = "https://craqle.invalid/";
 const WORKFLOW_RUN_CONTEXT: &[u8] = include_bytes!("../workflow_run.jsonld");
 const XSD_BOOLEAN_IRI: &str = "http://www.w3.org/2001/XMLSchema#boolean";
 const XSD_DOUBLE_IRI: &str = "http://www.w3.org/2001/XMLSchema#double";
@@ -3184,7 +3184,7 @@ static CONTEXT_KEYWORDS: LazyLock<HashMap<&'static str, Vec<String>>> = LazyLock
 
 /// Replaces top-level embedded contexts with the definitions this document can use.
 /// Unused definitions cannot change expansion, and each full context has thousands.
-fn inline_used_context(document: &mut serde_json::Value) {
+pub(crate) fn inline_used_context(document: &mut serde_json::Value) {
     let Some(object) = document.as_object_mut() else {
         return;
     };
@@ -3296,7 +3296,9 @@ fn collect_import_usage(quad: &Quad, blank_nodes: &mut HashSet<String>, literal_
     }
 }
 
-fn load_context(url: &str) -> Result<RemoteDocument, Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn load_context(
+    url: &str,
+) -> Result<RemoteDocument, Box<dyn std::error::Error + Send + Sync>> {
     let document = match url {
         WORKFLOW_CONTEXT_URL => WORKFLOW_RUN_CONTEXT,
         _ => match context_version(url) {
@@ -3317,7 +3319,7 @@ fn load_context(url: &str) -> Result<RemoteDocument, Box<dyn std::error::Error +
     })
 }
 
-fn label_blank_nodes(
+pub(crate) fn label_blank_nodes(
     value: &mut serde_json::Value,
     pointer: &str,
     document: bool,
@@ -4323,7 +4325,7 @@ fn insert_context_term(map: &mut HashMap<String, String>, term: &str, iri: Strin
 
 /// Collect context term mappings in order, with later definitions taking precedence.
 /// Optionally warn about unsupported references, definitions, and remapped duplicates.
-fn collect_context_terms(
+pub(crate) fn collect_context_terms(
     context: &serde_json::Value,
     map: &mut HashMap<String, String>,
     warn: bool,
