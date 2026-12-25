@@ -5,7 +5,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use oxjsonld::JsonLdParser;
-use oxrdf::{BlankNodeRef, Literal, NamedNodeRef, NamedOrBlankNode, Quad, Term, vocab::rdf};
+use oxrdf::{
+    BlankNodeRef, Literal, NamedNodeRef, NamedOrBlankNode as SubjectNode, Quad, Term, vocab::rdf,
+};
 use serde_json::{Value, json};
 
 use crate::rocrate::{
@@ -41,10 +43,8 @@ pub enum InvalidKind {
     Property,
 }
 
-/// Reads `jsonld` as an import does and names what the import would leave out. It checks nothing
-/// else: the import itself refuses a document that is broken or too large, and invalid ids are
-/// not named here. A type like `my_ns:Type` without a definition of `my_ns` is not named either,
-/// since `./my_ns:Type` reads the same and is kept.
+/// Names what an import of `jsonld` would leave out, except invalid ids and types with an undefined
+/// prefix like `my_ns:Type`. The import itself refuses a document that is broken or too large.
 pub fn dropped_values(jsonld: &str) -> Result<DroppedValues, RoCrateError> {
     let mut document: Value = serde_json::from_str(jsonld)?;
     let Some(object) = document.as_object_mut() else {
@@ -119,14 +119,14 @@ impl DroppedValues {
 
     fn invalid_value(&mut self, quad: &Quad, kind: InvalidKind, value: &str) {
         let entity = match &quad.subject {
-            NamedOrBlankNode::NamedNode(node) => {
+            SubjectNode::NamedNode(node) => {
                 let id = node.as_str();
                 match id.strip_prefix(JSONLD_BASE_IRI).unwrap_or(id) {
                     "" => "./".to_owned(),
                     id => id.to_owned(),
                 }
             }
-            NamedOrBlankNode::BlankNode(node) => format!("_:{}", node.as_str()),
+            SubjectNode::BlankNode(node) => format!("_:{}", node.as_str()),
         };
         self.invalid.insert(InvalidValue {
             entity,
