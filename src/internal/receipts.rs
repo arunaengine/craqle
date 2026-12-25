@@ -251,16 +251,33 @@ impl GraphStore {
         {
             return Err(StoreError::ReceiptConflict);
         }
+        // An update prepared before a sync does not take back what the sync reached.
+        if stored.persistence == crate::sync::PersistenceOutcome::Pending {
+            stored.persistence = previous.persistence;
+        }
         self.replace_receipt(stored)
+    }
+
+    /// Lets nobody find a receipt any more, as after enough later ones. Test-only.
+    #[cfg(all(test, feature = "shacl-core"))]
+    pub(crate) fn expire_receipt(&self, id: &MutationId) {
+        self.receipt_names().ids.remove(id);
     }
 
     /// Commits a receipt in place of its earlier state, whose guard the caller has.
     fn replace_receipt(&self, receipt: MutationReceipt) -> Result<MutationReceipt> {
         let known = self.read_receipt(receipt.admission_sequence)?;
-        let mut batch = self.new_batch();
+        // The commit reaches a new persistence before anybody can read of it.
+        let earlier = known.as_ref().map(|(earlier, _)| earlier.persistence);
+        let advanced = earlier != Some(receipt.persistence);
+        let durability = self.stated_durability(advanced.then_some(&receipt));
+        let mut batch = self.new_batch().durability(durability);
         let name = known.and_then(|(_, name)| name);
         self.write_receipt(&mut batch, (receipt.clone(), name))?;
         self.commit(batch)?;
+        #[cfg(test)]
+        self.receipt_persists
+            .fetch_add(u64::from(advanced), Ordering::Relaxed);
         Ok(receipt)
     }
 

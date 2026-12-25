@@ -1343,6 +1343,43 @@ mod rules {
         assert_eq!(receipt.persistence, PersistenceOutcome::FullySynced);
     }
 
+    /// Rules are judged also for changes whose receipts are gone by then.
+    #[test]
+    fn expired_receipts_followed() {
+        let database = Database::memory();
+        let node = open_node(&database, "graphs/").unwrap();
+        let [one, two, shapes] =
+            ["one", "two", "shapes"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        for graph in [&one, &two] {
+            node.apply_unchecked(graph, vec![value(graph)]).unwrap();
+            let binding = ShaclBinding {
+                policy: ShaclWritePolicy::Advisory,
+                ..binding(graph, &shapes, false)
+            };
+            node.bind_shacl(&AllowAllAuthorizer, &binding).unwrap();
+        }
+        let mut change = node.begin_change([one.clone(), two.clone()]).unwrap();
+        let mut tx = database.transaction().unwrap();
+        let batches = [&one, &two].map(|graph| {
+            let added = insert(graph, ["urn:test:focus", "urn:test:value", "urn:test:two"]);
+            write(&mut change, &mut tx, (graph, vec![added])).unwrap()
+        });
+        tx.commit().unwrap();
+        let published = change.publish();
+        for batch in &batches {
+            let status = node.replication.receipt_for_batch(batch).unwrap();
+            let crate::MutationStatus::Known(receipt) = status else {
+                panic!("a staged change has a receipt");
+            };
+            node.store.expire_receipt(&receipt.id);
+        }
+        published.follow_up().unwrap();
+        for graph in [&one, &two] {
+            assert_eq!(state(&node, graph), ShaclValidationState::Valid);
+        }
+    }
+
     /// The receipt of a staged snapshot is pending until its rules are settled, and is synced
     /// together with their verdict.
     #[test]

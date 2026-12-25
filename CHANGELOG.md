@@ -128,6 +128,11 @@ All notable changes to Craqle are documented here.
 - `install_graph_snapshot` and the first merge into a graph create the graph together with its
   content. If the node stopped or the store refused in between, an empty graph was left. An empty
   snapshot still creates its graph.
+- A mutation receipt states a persistence only after the store has reached it. Before, it could show
+  `FullySynced` shortly before the sync, also if that sync then failed. A status question that ran
+  at the same time could also set the persistence back to `Pending`.
+- The receipt of a snapshot with SHACL rules stays `Pending` while a graph that these rules judge
+  still waits for its validation. Before, it could already say `Complete`.
 - A change is no longer lost for the text search. If a pass ran at the moment at which a change was
   stored, it could index the earlier text and note the change as done. The search then showed the
   earlier text, missed a new document or still found a removed text, until the document changed

@@ -700,7 +700,9 @@ impl ReplicationEngine {
         receipt.persistence = persistence;
         receipt.updated_unix_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
         let receipt = self.store.update_receipt(&receipt)?;
-        self.store.persist_receipts()?;
+        if !persistence_changed {
+            self.store.persist_receipts()?;
+        }
         Ok(Some(receipt))
     }
 
@@ -3148,16 +3150,19 @@ impl ReplicationEngine {
         id: crate::sync::MutationId,
         settled: bool,
     ) -> crate::store::Result<()> {
+        // The rules are judged also if later changes took over the place of the receipt.
         let Some(mut receipt) = self.store.mutation_receipt(&id)? else {
-            return Err(crate::store::StoreError::InvalidEncoding {
-                context: "mutation receipt",
-                message: "accepted source has no receipt".to_owned(),
-            });
+            return Ok(());
         };
-        receipt.repairs.shacl = if settled {
-            crate::sync::RepairOutcome::Complete
-        } else {
-            crate::sync::RepairOutcome::Failed(crate::CraqleErrorKind::Storage)
+        // `settled` does not tell whether other graphs that the rules judge still wait.
+        let mut pending = false;
+        for graph in &receipt.repair_graphs {
+            pending |= self.store.shacl_graph_pending(graph)?;
+        }
+        receipt.repairs.shacl = match (settled, pending) {
+            (true, false) => crate::sync::RepairOutcome::Complete,
+            (true, true) => crate::sync::RepairOutcome::Pending,
+            (false, _) => crate::sync::RepairOutcome::Failed(crate::CraqleErrorKind::Storage),
         };
         receipt.updated_unix_nanos = Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX);
         self.store.update_receipt(&receipt)?;
@@ -4204,6 +4209,76 @@ mod tests {
         let after = store.receipt_work();
         assert_eq!(after.writes - before.writes, 1);
         assert_eq!(after.persists - before.persists, 1);
+    }
+
+    /// The commit that first states a persistence reaches it. A later update costs no sync.
+    #[test]
+    fn stated_persistence_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _engine) = engine_at(dir.path());
+        let graph = GraphId::new("urn:test:receipt-stated");
+        let receipt = settled_receipt(&store, &graph, crate::sync::PersistenceOutcome::Pending);
+        store_receipt(&store, &receipt);
+        let mut receipt = store.mutation_receipt(&receipt.id).unwrap().unwrap();
+        receipt.persistence = store.persistence_outcome();
+        for syncs in [1, 0] {
+            let before = store.receipt_work().persists;
+            store.update_receipt(&receipt).unwrap();
+            assert_eq!(store.receipt_work().persists - before, syncs);
+        }
+    }
+
+    /// An update that was prepared before a sync does not take back what the sync reached.
+    #[test]
+    fn late_update_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, engine) = engine_at(dir.path());
+        let graph = GraphId::new("urn:test:receipt-late");
+        let receipt = settled_receipt(&store, &graph, crate::sync::PersistenceOutcome::Pending);
+        store_receipt(&store, &receipt);
+        let late = store.mutation_receipt(&receipt.id).unwrap().unwrap();
+        engine.mark_persisted(&receipt.id).unwrap().unwrap();
+        let stored = store.update_receipt(&late).unwrap();
+        assert_eq!(stored.persistence, store.persistence_outcome());
+        assert_eq!(store.mutation_receipt(&receipt.id).unwrap(), Some(stored));
+    }
+
+    /// The receipt of new rules is complete only after each graph that they judge.
+    #[test]
+    fn receipt_awaits_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, engine, data, binding) = pending_engine(dir.path(), ShaclWritePolicy::Advisory);
+        engine.replay_pending_bindings().unwrap();
+        let mut snapshot = store.graph_snapshot(&binding.shapes_graph).unwrap();
+        let dot = Dot {
+            actor: ActorId::from_bytes([9; 32]),
+            counter: 1,
+        };
+        snapshot.clock.advance(dot.actor, dot.counter);
+        snapshot.quads.push(SnapshotQuadState {
+            subject: EncodedTerm("<urn:test:more>".to_owned()),
+            predicate: EncodedTerm("<urn:test:is>".to_owned()),
+            object: EncodedTerm("<urn:test:there>".to_owned()),
+            dots: vec![dot],
+        });
+        // The graph of the rules is judged first, and nothing fails there.
+        engine.arm_settle_after(1);
+        let installed = engine.install_with_receipt(&snapshot).unwrap();
+        let receipt = installed.receipt.unwrap();
+        assert_eq!(receipt.repair_graphs, [data]);
+        assert_eq!(receipt.repairs.shacl, crate::sync::RepairOutcome::Pending);
+
+        engine.replay_pending_bindings().unwrap();
+        let lookup = crate::sync::MutationLookup {
+            graph: receipt.graph,
+            id: receipt.id,
+            admission_sequence: None,
+        };
+        let status = engine.mutation_status(&lookup).unwrap();
+        let crate::sync::MutationStatus::Known(receipt) = status else {
+            panic!("the receipt is lost");
+        };
+        assert_eq!(receipt.repairs.shacl, crate::sync::RepairOutcome::Complete);
     }
 
     #[test]
