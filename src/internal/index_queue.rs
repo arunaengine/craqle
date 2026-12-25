@@ -363,7 +363,10 @@ impl GraphStore {
             return Ok(newest.sequence());
         }
         let row = newest.snapshot.get(&self.qv2_meta, QV_POSITION_KEY)?;
-        Ok(row.map_or(0, |row| decode_position(&row).0))
+        // Rows copied from another database may name a commit that this one has not reached.
+        let position = row.map(|row| decode_position(&row).0);
+        let position = position.filter(|position| *position <= newest.sequence());
+        Ok(position.unwrap_or(0))
     }
 
     /// Brings the query index and the search queue up to every commit that has ended, and returns
@@ -1270,6 +1273,25 @@ mod tests {
             store.index_position().unwrap(),
             store.db.sequence().unwrap()
         );
+    }
+
+    /// The index is not ready while a commit waits that leaves the number of quads as it was.
+    #[test]
+    fn pending_replacement_builds() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:replacement");
+        store.create_graph(&graph).unwrap();
+        let mut toggles = Toggles::new();
+        toggles.toggle(&store, (&graph, 1));
+        assert_covered(&store, 1);
+        toggles.toggle(&store, (&graph, 1));
+        toggles.toggle(&store, (&graph, 2));
+        // An error that is no damage leaves the index as it is.
+        store.arm_index_failure(0);
+        let state = store.query_index_status().unwrap().state;
+        assert_eq!(state, crate::QueryIndexState::Building);
+        assert_covered(&store, 1);
     }
 
     /// The index equals the graphs however much a pass takes at once, at whichever commit it stops,

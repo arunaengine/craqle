@@ -18,6 +18,9 @@ Craqle has several read boundaries. They are not one transaction across indexes.
   and waits as above for a larger one.
 - [`CraqleNode::wait_query_index`] does the same wait and returns the covered database
   sequence. [`CraqleNode::query_index_position`] returns that sequence without waiting.
+  Both also answer while the index is missing, failed or being built: queries read the
+  graphs then, so a later query still sees at least that state. The wait fails with
+  `Conflict` if others keep the index for two minutes. Its own work has no limit.
 - Text search reads the last published search view, which can lag behind
   durable writes. Hits are rechecked against a store snapshot before they return.
 - [`CraqleNode::flush_search`] waits until search covers every write accepted

@@ -4416,7 +4416,9 @@ impl GraphStore {
                     && ospg_well_formed
                     && gosp_well_formed
                     && total_matches_header;
-                if matches!(header.state, StoredIndexState::Ready) && !ready_matches_snapshot {
+                if matches!(header.state, StoredIndexState::Ready)
+                    && (behind || !ready_matches_snapshot)
+                {
                     let state = match behind {
                         true => QueryIndexState::Building,
                         false => QueryIndexState::Failed("ready-status-mismatch".to_owned()),
@@ -16192,11 +16194,18 @@ mod tests {
             store.query_index_status().unwrap().state,
             QueryIndexState::Failed("open-admission-failed".to_owned())
         );
+        let next = encode_quad(
+            &store,
+            &graph,
+            ("urn:test:s", "urn:test:p", "urn:test:next"),
+        );
+        commit_unsettled(&store, next);
+        assert!(store.index_position().unwrap() <= store.db.sequence().unwrap());
         let search = Arc::new(crate::search::SearchIndex::open_in_memory().unwrap());
         let options = crate::CraqleOptions::default();
         let node = crate::CraqleNode::from_store_and_search(store.clone(), search, options);
         spin_until(|| store.query_index_status().unwrap().state == QueryIndexState::Ready);
-        assert_index_ready(&store, 1);
+        assert_index_ready(&store, 2);
         let text = "SELECT ?s WHERE { ?s <urn:test:p> <urn:test:o> }";
         let crate::QueryResults::Solutions(rows) =
             node.query(&crate::AllowAllAuthorizer, text).unwrap()
