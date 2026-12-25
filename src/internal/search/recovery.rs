@@ -2569,9 +2569,8 @@ fn assert_complete(index: &SearchIndex, graphs: &[(GraphId, u64)], case: &str) {
     }
 }
 
-/// Graphs that come during a rebuild lose no text, wherever the rebuild stands: while its list is
-/// made, after it, around a restart, when it begins anew, and beside a graph that keeps it from its
-/// end. Once the list is made they are indexed text by text, as without a rebuild.
+/// Graphs that come during a rebuild lose no text, wherever it stands and also if it never ends.
+/// Once it has listed all graphs, they are indexed text by text, as without a rebuild.
 #[test]
 fn late_graphs_complete() {
     let term = |graph: &GraphId| crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
