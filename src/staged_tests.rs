@@ -286,50 +286,33 @@ fn old_creates_built() {
 }
 
 /// A raw document that was accepted before is built from the log of its caller, whatever the rules
-/// for its form are by now. A new one is refused, and so is one that was never accepted.
+/// for its date and its version are by now. A new one is refused, and so is each other fault.
 #[test]
 fn old_documents_built() {
     let dir = tempfile::tempdir().unwrap();
     let node = CraqleNode::open(dir.path()).unwrap();
-    let context = "https://w3id.org/ro/crate/1.2/context";
+    let version = |number: &str| format!("https://w3id.org/ro/crate/{number}");
     let changed = |name: &str, change: &dyn Fn(&mut serde_json::Value)| {
         let graph = GraphId::new(&format!("https://example.org/{name}/"));
         let mut text = serde_json::from_str(&document(&graph, "Old document")).unwrap();
         change(&mut text);
         (graph, text.to_string())
     };
-    let unlisted = serde_json::json!({"@id": "a.txt", "@type": "File", "name": "A"});
     let old = [
-        changed("date", &|text| {
+        changed("year", &|text| {
             text["@graph"][1]["datePublished"] = "2024".into()
         }),
         changed("number", &|text| {
             text["@graph"][1]["datePublished"] = 2024.into()
         }),
-        changed("unlisted", &|text| {
-            text["@graph"]
-                .as_array_mut()
-                .unwrap()
-                .push(unlisted.clone());
+        changed("context", &|text| {
+            text["@context"] = version("1.1/context").into()
         }),
-        changed("versions", &|text| {
-            text["@context"] = "https://w3id.org/ro/crate/1.1/context".into();
-        }),
-        changed("unknown", &|text| {
-            text["@graph"][0]["conformsTo"]["@id"] = "https://w3id.org/ro/crate/9.9".into();
-        }),
-        changed("missing", &|text| {
-            text.as_object_mut().unwrap().remove("@context");
-        }),
-        changed("foreign", &|text| {
-            text["@context"] = "https://schema.org/".into()
-        }),
-        changed("both", &|text| {
-            text["@context"] = serde_json::json!(["https://schema.org/", {"own": "urn:own:"}]);
-            text["@graph"][1]["own:word"] = "kept".into();
+        changed("descriptor", &|text| {
+            text["@graph"][0]["conformsTo"]["@id"] = version("1.1").into();
         }),
     ];
-    let never = [
+    let refused_always = [
         changed("list", &|text| *text = serde_json::json!([])),
         changed("root", &|text| text["@graph"][1]["@type"] = "Person".into()),
         changed("untitled", &|text| {
@@ -338,15 +321,21 @@ fn old_documents_built() {
         changed("dates", &|text| {
             text["@graph"][1]["datePublished"] = serde_json::json!(["2024", "2025"]);
         }),
-        changed("graph", &|text| {
-            text.as_object_mut().unwrap().remove("@graph");
+        changed("unlisted", &|text| {
+            let file = serde_json::json!({"@id": "a.txt", "@type": "File", "name": "A"});
+            text["@graph"].as_array_mut().unwrap().push(file);
         }),
-        changed("name", &|text| {
-            text["@graph"][1].as_object_mut().unwrap().remove("@id");
+        changed("missing", &|text| {
+            text.as_object_mut().unwrap().remove("@context");
         }),
-        changed("prefix", &|text| {
-            text["@context"] = context.into();
-            text["@graph"][1]["@id"] = serde_json::json!({"no": "name"});
+        changed("foreign", &|text| {
+            text["@context"] = "https://schema.org/".into()
+        }),
+        changed("later", &|text| {
+            text["@context"] = version("9.9/context").into()
+        }),
+        changed("unknown", &|text| {
+            text["@graph"][0]["conformsTo"]["@id"] = version("9.9").into();
         }),
     ];
     let build = |graph: &GraphId, jsonld: &str, durability| {
@@ -360,7 +349,7 @@ fn old_documents_built() {
         };
         node.apply_rocrate_with(&AllowAllAuthorizer, write)
     };
-    let refused = |graph: &GraphId, jsonld: &str| {
+    let assert_refused = |graph: &GraphId, jsonld: &str| {
         build(graph, jsonld, CraqleRequestDurability::Durable).unwrap_err();
         node.apply_rocrate_document(&AllowAllAuthorizer, graph.clone(), jsonld)
             .unwrap_err();
@@ -372,38 +361,19 @@ fn old_documents_built() {
         )
         .unwrap_err();
     };
-    let (graph, jsonld) = changed("later", &|text| {
-        text["@context"] = "https://w3id.org/ro/crate/9.9/context".into();
-    });
-    let unknown = build(&graph, &jsonld, CraqleRequestDurability::Durable).unwrap_err();
-    assert!(matches!(
-        unknown,
-        CraqleError::RoCrate(crate::RoCrateError::UnknownVersion(_))
-    ));
-    build(&graph, &jsonld, WAL).unwrap();
     for (graph, jsonld) in &old {
-        refused(graph, jsonld);
+        assert_refused(graph, jsonld);
         assert!(!node.contains_graph(graph).unwrap());
         assert!(
             !build(graph, jsonld, WAL).unwrap().ops.is_empty(),
             "{graph}"
         );
         assert!(build(graph, jsonld, WAL).unwrap().ops.is_empty(), "{graph}");
-        refused(graph, jsonld);
-        // Its descriptor names a version that is not known here, or another one than its context.
-        let exported = node.export_rocrate(&AllowAllAuthorizer, graph);
-        let unclear = ["unknown/", "both/"]
-            .iter()
-            .any(|name| graph.as_str().ends_with(name));
-        assert_eq!(exported.is_err(), unclear, "{graph}");
-        // A file that is not listed stays hidden, as in each document that lost its link to it.
-        assert!(!exported.unwrap_or_default().contains("a.txt"), "{graph}");
-        let stored = format!("{:?}", node.graph_snapshot(graph).unwrap());
-        assert!(stored.contains("Old document"), "{graph}");
-        assert_eq!(stored.contains("kept"), graph.as_str().ends_with("both/"));
+        assert_refused(graph, jsonld);
+        node.export_rocrate(&AllowAllAuthorizer, graph).unwrap();
     }
-    for (graph, jsonld) in &never {
-        refused(graph, jsonld);
+    for (graph, jsonld) in &refused_always {
+        assert_refused(graph, jsonld);
         build(graph, jsonld, WAL).unwrap_err();
         assert!(!node.contains_graph(graph).unwrap(), "{graph}");
     }

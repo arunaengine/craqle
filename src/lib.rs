@@ -420,7 +420,7 @@ pub enum CraqleRequestDurability {
     #[default]
     Durable,
     /// Apply locally but let the caller's already-durable WAL drive recovery. A document in that log
-    /// counts as accepted, so the rules for its form are not checked again.
+    /// counts as accepted, so its date may have any form and its versions may differ.
     WalAlreadyDurable,
 }
 

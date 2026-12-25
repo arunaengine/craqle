@@ -474,7 +474,7 @@ pub(crate) struct RoCrateManager {
     /// What a new or replaced document settles together with its content.
     settings: crate::replication::CommitSettings,
     /// Whether a crate comes from the log of the caller. It was accepted before, maybe by older
-    /// rules, so its form is not checked again.
+    /// rules for its date and its version, so these are not checked again.
     replays_log: bool,
 }
 
@@ -1105,18 +1105,7 @@ impl RoCrateManager {
         graph_id: GraphId,
         jsonld: &str,
     ) -> Result<Batch, RoCrateError> {
-        let source = (jsonld, self.replays_log);
-        let mut document =
-            self.prepare_source(&graph_id, source, &PrepareRoCrateOptions::default())?;
-        if self.replays_log {
-            // Only these rules became stricter since the first documents were accepted.
-            let stricter = [
-                "invalid_date_published_lexical_value",
-                "orphaned_data_entity",
-            ];
-            let findings = &mut document.structural_findings;
-            findings.retain(|finding| !stricter.contains(&finding.code));
-        }
+        let document = self.prepare_jsonld(&graph_id, jsonld, &PrepareRoCrateOptions::default())?;
         if !document.structural_findings.is_empty() {
             return Err(RoCrateError::Update(
                 crate::replication::UpdateError::ValidationFailed(
@@ -1169,17 +1158,6 @@ impl RoCrateManager {
         jsonld: &str,
         options: &PrepareRoCrateOptions,
     ) -> Result<PreparedRoCrateDocument, RoCrateError> {
-        self.prepare_source(graph_id, (jsonld, false), options)
-    }
-
-    /// Prepares a new document, or one that was `accepted` before, maybe by older rules. Of that
-    /// one only what cannot be read or stored is refused.
-    fn prepare_source(
-        &self,
-        graph_id: &GraphId,
-        (jsonld, accepted): (&str, bool),
-        options: &PrepareRoCrateOptions,
-    ) -> Result<PreparedRoCrateDocument, RoCrateError> {
         enforce_import_limit(
             "max_input_bytes",
             jsonld.len(),
@@ -1187,27 +1165,19 @@ impl RoCrateManager {
         )?;
 
         let parse_started = Instant::now();
-        let mut value: serde_json::Value = serde_json::from_str(jsonld)?;
+        let value: serde_json::Value = serde_json::from_str(jsonld)?;
         validate_import_limits(&value, &options.limits)?;
-        if accepted && let Some(document) = value.as_object_mut() {
-            supply_context(
-                document
-                    .entry("@context")
-                    .or_insert(serde_json::Value::Null),
-            );
-        }
         validate_jsonld_import(&value)?;
         let parse_time = parse_started.elapsed();
 
         let encode_started = Instant::now();
-        let known = |version: Result<_, _>| match version {
-            Err(_) if accepted => Ok(None),
-            version => version,
-        };
-        let context_version = known(detect_document_version(&value))?;
+        let context_version = detect_document_version(&value)?;
         let target = jsonld_triples_limited(graph_id, &value, &options.limits)?;
-        let detected_version =
-            known(validate_crate_version(graph_id, &target, context_version).map(Some))?;
+        let detected_version = match validate_crate_version(graph_id, &target, context_version) {
+            // Until 0.2 the descriptor could name another version than the context.
+            Err(RoCrateError::VersionMismatch { second, .. }) if self.replays_log => second,
+            version => version?,
+        };
         let document_digest = prepared_triple_digest(&target);
         let encoded_triples = target.len() as u64;
         let license = extract_raw_license(&value);
@@ -1225,7 +1195,13 @@ impl RoCrateManager {
 
         let structural_started = Instant::now();
         let pointers = SubmittedPointers::new(&value, graph_id);
-        let structural_findings = complete_import_violations(graph_id, &target, Some(&pointers));
+        let mut structural_findings =
+            complete_import_violations(graph_id, &target, Some(&pointers));
+        if self.replays_log {
+            // Until 0.2 a date could have any form.
+            structural_findings
+                .retain(|finding| finding.code != "invalid_date_published_lexical_value");
+        }
         let structural_time = structural_started.elapsed();
 
         let diff_started = Instant::now();
@@ -1247,7 +1223,7 @@ impl RoCrateManager {
         Ok(PreparedRoCrateDocument {
             graph: graph_id.clone(),
             base,
-            detected_version: detected_version.unwrap_or_default(),
+            detected_version,
             document_digest,
             statistics: PreparedRoCrateStatistics {
                 parse_count: 1,
@@ -2871,18 +2847,6 @@ fn parse_two_digits(bytes: &[u8]) -> Option<u8> {
         return None;
     }
     Some((bytes[0] - b'0') * 10 + (bytes[1] - b'0'))
-}
-
-/// Puts the context of RO-Crate 1.1 where a document has none or one that is not known here.
-fn supply_context(context: &mut serde_json::Value) {
-    match context {
-        serde_json::Value::Null => *context = ROCRATE_CONTEXT_11.into(),
-        serde_json::Value::String(url) if load_context(url).is_err() => {
-            *context = ROCRATE_CONTEXT_11.into();
-        }
-        serde_json::Value::Array(entries) => entries.iter_mut().for_each(supply_context),
-        _ => {}
-    }
 }
 
 fn validate_jsonld_import(value: &serde_json::Value) -> Result<(), RoCrateError> {
