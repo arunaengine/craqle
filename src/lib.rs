@@ -13,6 +13,8 @@ mod core;
 mod count_exec;
 #[path = "internal/count_plan.rs"]
 mod count_plan;
+#[path = "internal/dropped_values.rs"]
+mod dropped_values;
 #[path = "internal/graph_distinct.rs"]
 mod graph_distinct;
 #[path = "internal/graph_join.rs"]
@@ -99,6 +101,7 @@ pub use crate::core::{
     TaggedGraphPolicy, UnsupportedRdfStarTerm, VectorClock, vocab,
 };
 pub use crate::core::{Dot, GraphReplicaSnapshot, QuadOp, SnapshotQuadState};
+pub use crate::dropped_values::{DroppedValues, InvalidKind, InvalidValue, dropped_values};
 pub use crate::memory::{MemoryBudget, MemoryBudgetError};
 pub use crate::planner::{JoinKind, JoinMode, PlannedJoin};
 pub use crate::query::context::{QueryCancellation, QueryReadMode, ReadAccessPath, ReadStatistics};

@@ -23,6 +23,8 @@ All notable changes to Craqle are documented here.
   effects. Other subjects stay, also their references to it; other entities are refused.
 - `check_encoded` refuses an encoded term that no merge accepts, for callers that store the batch
   of another node before they merge it.
+- `dropped_values` names what an import of a JSON-LD document leaves out without an error: property
+  names that no context defines, and types, language tags and property addresses that are not valid.
 
 ### Changed
 
