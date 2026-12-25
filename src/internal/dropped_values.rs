@@ -5,22 +5,19 @@
 use std::collections::BTreeSet;
 
 use oxjsonld::JsonLdParser;
-use oxrdf::{Literal, NamedNode, Quad, Term, vocab::rdf};
+use oxrdf::{BlankNodeRef, Literal, NamedNodeRef, NamedOrBlankNode, Quad, Term, vocab::rdf};
 use serde_json::{Value, json};
 
 use crate::rocrate::{
     JSONLD_BASE_IRI, ROCRATE_CONTEXT_URL, RoCrateError, inline_used_context, load_context,
 };
 
-/// The vocabulary that a name without a definition gets during the check.
-const UNKNOWN_VOCABULARY: &str = "https://craqle.invalid/unknown/";
-
 /// What an import of a JSON-LD document would leave out without an error.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DroppedValues {
     /// Property names that no context of the document defines.
     pub unknown_properties: BTreeSet<String>,
-    /// Values that are no valid RDF.
+    /// Types, language tags and property addresses that are no valid RDF.
     pub invalid: BTreeSet<InvalidValue>,
 }
 
@@ -43,8 +40,9 @@ pub enum InvalidKind {
     Property,
 }
 
-/// Reads `jsonld` as an import does and names what the import would leave out. The document needs
-/// no root entity; one that cannot be read at all is an error.
+/// Reads `jsonld` as an import does and names what the import would leave out. It checks nothing
+/// else: the import itself refuses a document that is broken or too large, and invalid ids are
+/// not named here.
 pub fn dropped_values(jsonld: &str) -> Result<DroppedValues, RoCrateError> {
     let mut document: Value = serde_json::from_str(jsonld)?;
     let Some(object) = document.as_object_mut() else {
@@ -57,17 +55,11 @@ pub fn dropped_values(jsonld: &str) -> Result<DroppedValues, RoCrateError> {
         *context = json!(ROCRATE_CONTEXT_URL);
     }
     inline_used_context(&mut document);
-    // A vocabulary of the document's own comes later and wins, so it leaves no name unknown.
-    let mut contexts = vec![json!({ "@vocab": UNKNOWN_VOCABULARY })];
-    match document["@context"].take() {
-        Value::Array(own) => contexts.extend(own),
-        own => contexts.push(own),
-    }
-    document["@context"] = Value::Array(contexts);
-
     let bytes = serde_json::to_vec(&document)?;
+    drop(document);
+
     let failed = |error: String| RoCrateError::JsonLd(error);
-    // The lenient reader keeps the values that the usual one drops.
+    // The lenient reader keeps, as they are written, the values that the usual one drops.
     let reader = JsonLdParser::new()
         .with_base_iri(JSONLD_BASE_IRI)
         .map_err(|error| failed(error.to_string()))?
@@ -88,24 +80,30 @@ impl DroppedValues {
 
     fn note(&mut self, quad: &Quad) {
         let property = quad.predicate.as_str();
-        if let Some(name) = property.strip_prefix(UNKNOWN_VOCABULARY) {
-            self.unknown_properties.insert(name.to_owned());
-            return;
-        }
-        if NamedNode::new(property).is_err() {
+        if NamedNodeRef::new(property).is_err() {
+            // A name that no context defines stays a name; an address has a scheme.
+            if !property.contains(':') {
+                self.unknown_properties.insert(property.to_owned());
+                return;
+            }
             self.invalid_value(quad, InvalidKind::Property, property);
         }
         match &quad.object {
             Term::NamedNode(node) if quad.predicate == rdf::TYPE => {
-                // A type without a definition is read relative to the document.
-                let name = node.as_str().strip_prefix(UNKNOWN_VOCABULARY);
-                let address = match name {
-                    Some(name) => format!("{JSONLD_BASE_IRI}{name}"),
-                    None => node.as_str().to_owned(),
-                };
-                if NamedNode::new(address).is_err() {
-                    let value = name.unwrap_or(node.as_str());
-                    self.invalid_value(quad, InvalidKind::Type, value);
+                let name = node.as_str().strip_prefix(JSONLD_BASE_IRI);
+                // The usual reader takes `my_ns:Type` for no address, neither whole nor relative.
+                let prefixed = name.is_some_and(|name| {
+                    name.split('/')
+                        .next()
+                        .is_some_and(|first| first.contains(':'))
+                });
+                if prefixed || NamedNodeRef::new(node.as_str()).is_err() {
+                    self.invalid_value(quad, InvalidKind::Type, name.unwrap_or(node.as_str()));
+                }
+            }
+            Term::BlankNode(node) if quad.predicate == rdf::TYPE => {
+                if BlankNodeRef::new(node.as_str()).is_err() {
+                    self.invalid_value(quad, InvalidKind::Type, &format!("_:{}", node.as_str()));
                 }
             }
             Term::Literal(literal) => {
@@ -120,10 +118,15 @@ impl DroppedValues {
     }
 
     fn invalid_value(&mut self, quad: &Quad, kind: InvalidKind, value: &str) {
-        let subject = quad.subject.to_string();
-        let entity = subject.trim_start_matches('<').trim_end_matches('>');
+        let entity = match &quad.subject {
+            NamedOrBlankNode::NamedNode(node) => {
+                let id = node.as_str();
+                id.strip_prefix(JSONLD_BASE_IRI).unwrap_or(id).to_owned()
+            }
+            NamedOrBlankNode::BlankNode(node) => format!("_:{}", node.as_str()),
+        };
         self.invalid.insert(InvalidValue {
-            entity: entity.replacen(JSONLD_BASE_IRI, "", 1),
+            entity,
             property: quad.predicate.as_str().to_owned(),
             kind,
             value: value.to_owned(),
@@ -204,6 +207,56 @@ mod tests {
         assert!(dropped_values(&bare).unwrap().is_empty());
         assert!(dropped_values("[]").is_err());
         assert!(dropped_values("no document").is_err());
+    }
+
+    // The document's own contexts are read as they are written.
+    #[test]
+    fn own_contexts_kept() {
+        let file = json!({ "@id": "a.csv", "@type": ["File", "Own"], "checksum": "ab" });
+        for vocabulary in ["vocab/", "", "https://example.org/"] {
+            let own = json!([ROCRATE_CONTEXT_URL, { "@vocab": vocabulary }]);
+            let dropped = dropped_values(&document(own, file.clone())).unwrap();
+            assert!(dropped.is_empty(), "{vocabulary}: {dropped:?}");
+        }
+        for own in [
+            json!([ROCRATE_CONTEXT_URL, { "@vocab": null }]),
+            json!([null, ROCRATE_CONTEXT_URL]),
+        ] {
+            let dropped = dropped_values(&document(own, file.clone())).unwrap();
+            assert_eq!(
+                (names(&dropped), dropped.invalid.len()),
+                (vec!["checksum"], 0)
+            );
+        }
+        let nested = json!({
+            "@context": { "@propagate": false, "author": "http://schema.org/author",
+                "name": "http://schema.org/name" },
+            "@id": "./", "author": { "@id": "#p", "name": "A" },
+        });
+        assert_eq!(
+            names(&dropped_values(&nested.to_string()).unwrap()),
+            ["name"]
+        );
+    }
+
+    #[test]
+    fn names_broken_types() {
+        let file = json!({
+            "@id": "a.csv", "urn:example:a b": "c",
+            "@type": ["File", "_:bad type", "my_ns:Type", "//[::1]/T", "zzz:Type"],
+        });
+        let dropped = dropped_values(&document(json!(ROCRATE_CONTEXT_URL), file)).unwrap();
+        let found: Vec<_> = (dropped.invalid.iter())
+            .map(|value| (value.kind, value.value.as_str()))
+            .collect();
+        for expected in [
+            (InvalidKind::Type, "_:bad type"),
+            (InvalidKind::Type, "my_ns:Type"),
+            (InvalidKind::Property, "urn:example:a b"),
+        ] {
+            assert!(found.contains(&expected), "{expected:?} in {found:?}");
+        }
+        assert_eq!((found.len(), dropped.unknown_properties.len()), (3, 0));
     }
 
     // What the check names is what an import leaves out, and nothing else is.
