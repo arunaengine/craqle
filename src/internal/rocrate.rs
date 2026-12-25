@@ -3105,7 +3105,7 @@ pub(crate) fn load_context(
     })
 }
 
-fn label_blank_nodes(
+pub(crate) fn label_blank_nodes(
     value: &mut serde_json::Value,
     pointer: &str,
     document: bool,
@@ -4112,7 +4112,7 @@ fn insert_context_term(map: &mut HashMap<String, String>, term: &str, iri: Strin
 
 /// Collect context term mappings in order, with later definitions taking precedence.
 /// Optionally warn about unsupported references, definitions, and remapped duplicates.
-fn collect_context_terms(
+pub(crate) fn collect_context_terms(
     context: &serde_json::Value,
     map: &mut HashMap<String, String>,
     warn: bool,

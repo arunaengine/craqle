@@ -2,14 +2,15 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use oxjsonld::JsonLdParser;
 use oxrdf::{BlankNodeRef, Literal, NamedNodeRef, NamedOrBlankNode, Quad, Term, vocab::rdf};
 use serde_json::{Value, json};
 
 use crate::rocrate::{
-    JSONLD_BASE_IRI, ROCRATE_CONTEXT_URL, RoCrateError, inline_used_context, load_context,
+    JSONLD_BASE_IRI, ROCRATE_CONTEXT_URL, RoCrateError, collect_context_terms, inline_used_context,
+    label_blank_nodes, load_context,
 };
 
 /// What an import of a JSON-LD document would leave out without an error.
@@ -42,7 +43,8 @@ pub enum InvalidKind {
 
 /// Reads `jsonld` as an import does and names what the import would leave out. It checks nothing
 /// else: the import itself refuses a document that is broken or too large, and invalid ids are
-/// not named here.
+/// not named here. A type like `my_ns:Type` without a definition of `my_ns` is not named either,
+/// since `./my_ns:Type` reads the same and is kept.
 pub fn dropped_values(jsonld: &str) -> Result<DroppedValues, RoCrateError> {
     let mut document: Value = serde_json::from_str(jsonld)?;
     let Some(object) = document.as_object_mut() else {
@@ -54,6 +56,10 @@ pub fn dropped_values(jsonld: &str) -> Result<DroppedValues, RoCrateError> {
     if context.is_null() {
         *context = json!(ROCRATE_CONTEXT_URL);
     }
+    // A context of a type reaches a nested entity only as long as this one has an id.
+    let mut terms = HashMap::new();
+    collect_context_terms(context, &mut terms, false);
+    label_blank_nodes(&mut document, "", true, &terms);
     inline_used_context(&mut document);
     let bytes = serde_json::to_vec(&document)?;
     drop(document);
@@ -90,15 +96,10 @@ impl DroppedValues {
         }
         match &quad.object {
             Term::NamedNode(node) if quad.predicate == rdf::TYPE => {
-                let name = node.as_str().strip_prefix(JSONLD_BASE_IRI);
-                // The usual reader takes `my_ns:Type` for no address, neither whole nor relative.
-                let prefixed = name.is_some_and(|name| {
-                    name.split('/')
-                        .next()
-                        .is_some_and(|first| first.contains(':'))
-                });
-                if prefixed || NamedNodeRef::new(node.as_str()).is_err() {
-                    self.invalid_value(quad, InvalidKind::Type, name.unwrap_or(node.as_str()));
+                let name = node.as_str();
+                if NamedNodeRef::new(name).is_err() {
+                    let name = name.strip_prefix(JSONLD_BASE_IRI).unwrap_or(name);
+                    self.invalid_value(quad, InvalidKind::Type, name);
                 }
             }
             Term::BlankNode(node) if quad.predicate == rdf::TYPE => {
@@ -243,7 +244,7 @@ mod tests {
     fn names_broken_types() {
         let file = json!({
             "@id": "a.csv", "urn:example:a b": "c",
-            "@type": ["File", "_:bad type", "my_ns:Type", "//[::1]/T", "zzz:Type"],
+            "@type": ["File", "_:bad type", "a b", "//[::1]/T", "zzz:Type", "#my:T", "./my_ns:T"],
         });
         let dropped = dropped_values(&document(json!(ROCRATE_CONTEXT_URL), file)).unwrap();
         let found: Vec<_> = (dropped.invalid.iter())
@@ -251,12 +252,27 @@ mod tests {
             .collect();
         for expected in [
             (InvalidKind::Type, "_:bad type"),
-            (InvalidKind::Type, "my_ns:Type"),
+            (InvalidKind::Type, "a b"),
             (InvalidKind::Property, "urn:example:a b"),
         ] {
             assert!(found.contains(&expected), "{expected:?} in {found:?}");
         }
         assert_eq!((found.len(), dropped.unknown_properties.len()), (3, 0));
+    }
+
+    // A nested entity without an id is read with the context of the type around it, as an import
+    // reads it.
+    #[test]
+    fn nested_types_kept() {
+        let own = json!({ "File": {
+            "@id": "http://schema.org/MediaObject",
+            "@context": { "my_ns": "https://example.org/" },
+        } });
+        let nested = json!({ "@type": "my_ns:a b" });
+        let file = json!({ "@id": "a.csv", "@type": "File", "mentions": nested });
+        let dropped = dropped_values(&document(json!([ROCRATE_CONTEXT_URL, own]), file)).unwrap();
+        let found: Vec<_> = (dropped.invalid.iter()).map(|value| &value.value).collect();
+        assert_eq!(found, ["https://example.org/a b"]);
     }
 
     // What the check names is what an import leaves out, and nothing else is.
