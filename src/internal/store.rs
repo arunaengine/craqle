@@ -16065,6 +16065,96 @@ mod tests {
         assert_eq!(snapshot.iter(&store.qv2_gpos).count(), 1);
     }
 
+    /// A damaged row of the index costs a new index and never keeps a store from opening.
+    #[test]
+    fn damaged_block_reopens() {
+        for place in 0..4 {
+            let (dir, store) = setup_store();
+            let graph = GraphId::new("urn:test:reopen");
+            store.create_graph(&graph).unwrap();
+            let first = encode_quad(&store, &graph, ("urn:s1", "urn:p", "urn:o"));
+            commit_add(&store, &graph, first);
+            let spaces = store.query_spaces(IndexSlot::Primary);
+            let rows = [spaces.spog, spaces.posg, spaces.ospg, spaces.query_to_term];
+            damage_test_block(rows[place]);
+            let next = encode_quad(&store, &graph, ("urn:s2", "urn:p", "urn:o"));
+            commit_unsettled(&store, next);
+            store.persist().unwrap();
+            drop(store);
+
+            let store = GraphStore::open(dir.path()).unwrap();
+            let given_up = QueryIndexState::Failed("index-damaged".to_owned());
+            assert_eq!(store.query_index_status().unwrap().state, given_up);
+            store.repair_query_indexes().unwrap();
+            assert_index_ready(&store, 2);
+        }
+    }
+
+    /// The other work of the queue is done although the index is given up: the text of a new term
+    /// and what the search has to do.
+    #[test]
+    fn damaged_index_keeps() {
+        let (dir, store) = setup_store();
+        let graph = GraphId::new("urn:test:kept");
+        store.create_graph(&graph).unwrap();
+        let first = encode_quad(&store, &graph, ("urn:s1", "urn:p", "urn:o"));
+        commit_add(&store, &graph, first);
+        damage_test_block(&store.qv2_spog);
+        let mut batch = store.new_batch();
+        let text = EncodedTerm("<urn:s2>".to_owned());
+        let subject = store.encode_term_internal(Some(&mut batch), &text).unwrap();
+        let (quad, actor) = (EncodedQuad { subject, ..first }, ActorId::random());
+        let dot = Dot { actor, counter: 1 };
+        store
+            .insert_quad(&mut batch, QuadAdd { quad, dot })
+            .unwrap();
+        let work = FtsEnqueue {
+            graph_id: first.graph,
+            subjects: &HashSet::from([subject]),
+        };
+        store.enqueue_fts_subjects(&mut batch, work).unwrap();
+        store.commit_silently(batch);
+        let token = store.queued_token();
+
+        store.catch_up_index().unwrap();
+        assert_eq!(store.waiting_rows(), 0);
+        assert!(store.queued_token() > token);
+        assert_eq!(
+            store.query_index_status().unwrap().state,
+            QueryIndexState::Failed("index-damaged".to_owned())
+        );
+        store.persist().unwrap();
+        drop(store);
+        let store = GraphStore::open(dir.path()).unwrap();
+        assert_eq!(store.decode_term(subject).unwrap(), text);
+        store.repair_query_indexes().unwrap();
+        assert_index_ready(&store, 2);
+    }
+
+    /// A build that runs while the index is given up is not published, and the next one has all
+    /// commits.
+    #[test]
+    fn damage_meets_rebuild() {
+        let (_dir, store) = setup_store();
+        let store = Arc::new(store);
+        let graph = GraphId::new("urn:test:rebuild");
+        store.create_graph(&graph).unwrap();
+        let first = encode_quad(&store, &graph, ("urn:s1", "urn:p", "urn:o"));
+        commit_add(&store, &graph, first);
+        let next = encode_quad(&store, &graph, ("urn:s2", "urn:p", "urn:o"));
+        let (writer, met) = (store.clone(), AtomicBool::new(false));
+        let hook = store.install_rebuild_hook(Arc::new(move |phase| {
+            if phase == RebuildPhase::ScanPage && !met.swap(true, Ordering::SeqCst) {
+                damage_test_block(&writer.qv2_spog);
+                commit_unsettled(&writer, next);
+            }
+        }));
+        assert!(store.rebuild_query_indexes().is_err());
+        drop(hook);
+        store.repair_query_indexes().unwrap();
+        assert_index_ready(&store, 2);
+    }
+
     /// Rows copied into a database with a lower sequence keep their data and repair their index.
     #[test]
     fn copied_index_repairs() {

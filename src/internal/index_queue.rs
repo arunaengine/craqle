@@ -15,8 +15,8 @@ use super::dictionary::{KnownTerm, WaitingTexts};
 use super::{
     EncodedQuad, FtsQueueKey, GraphStore, IndexHeaderRead, IndexSlot, NetQuadTransition,
     PendingFts, QV_DEBT_TAG, QV_POSITION_KEY, QuadMutation, Result, RowBatch, Rows, Snapshot,
-    StoreError, StoreReadSnapshot, TermId, WriteBatch, coalesced_transitions, hash_text,
-    search_failure_key,
+    StoreError, StoreReadSnapshot, StoredIndexState, TermId, WriteBatch, coalesced_transitions,
+    hash_text, is_damage, search_failure_key,
 };
 
 /// Quad changes that one index commit takes at most, so that other commits need not wait long.
@@ -489,6 +489,23 @@ impl GraphStore {
     /// Settles every queue row of one snapshot and returns that snapshot, which the index covers
     /// then. The caller owns index maintenance.
     pub(super) fn settle_index_queue(&self) -> Result<Snapshot> {
+        let settled = self.settle_queue_rows();
+        let Some(error) = settled.as_ref().err().filter(|error| is_damage(error)) else {
+            return settled;
+        };
+        let header = match self.snapshot_index_header(&self.snapshot())? {
+            IndexHeaderRead::Valid(header) if header.state == StoredIndexState::Ready => header,
+            _ => return settled,
+        };
+        // A failed index takes no changes until it is built again, so the queue still ends.
+        tracing::warn!(%error, "gives up the damaged query index until it is built again");
+        let mut batch = self.buffered_batch();
+        self.stage_index_failure(&mut batch, Some(&header), "index-damaged");
+        batch.commit()?;
+        self.settle_queue_rows()
+    }
+
+    fn settle_queue_rows(&self) -> Result<Snapshot> {
         let started = Instant::now();
         let view = self.read_snapshot();
         let source = view.snapshot.clone();
@@ -535,6 +552,7 @@ impl GraphStore {
         let mut pass = IndexPass::read(rows, self.follower.pass_changes())?;
         let snapshot = self.snapshot();
         if let IndexHeaderRead::Valid(header) = self.snapshot_index_header(&snapshot)?
+            && header.state == StoredIndexState::Ready
             && let Some(slot) = IndexSlot::decode(header.active_slot)
         {
             let ids = self.query_spaces(slot).term_to_query;
