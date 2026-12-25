@@ -324,11 +324,18 @@ impl PublishedChange {
     pub fn follow_up(&self) -> Result<()> {
         self.store.follow_change(&self.published);
         #[cfg(feature = "shacl-core")]
-        for work in &self.published.rules {
-            self.engine.settle_rules(work)?;
-            if let Some(id) = work.receipt.filter(|_| self.persisted) {
-                self.engine.mark_persisted(&id)?;
+        {
+            // An error at one graph keeps no other one from its rules.
+            let mut followed = Ok(());
+            for work in &self.published.rules {
+                let id = work.receipt.filter(|_| self.persisted);
+                let settled = self.engine.settle_rules(work).and_then(|()| match id {
+                    Some(id) => self.engine.mark_persisted(&id).map(drop),
+                    None => Ok(()),
+                });
+                followed = followed.and(settled);
             }
+            followed?;
         }
         #[cfg(not(feature = "shacl-core"))]
         let _ = (&self.engine, self.persisted);

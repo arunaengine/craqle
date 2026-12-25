@@ -125,8 +125,7 @@ All notable changes to Craqle are documented here.
 - `export_rocrate` and `export_rocrate_summary` show one state of the graph. If a write came in
   between, an export could show the new title with the old list of files. An export now reads again
   if the graph changed meanwhile. After three tries it lets the writers of the graph wait once. Two
-  states can still mix in the short moment between a commit and the update of the cache, and during
-  a repair that leaves the version of the graph as it was.
+  states can still mix during a repair that leaves the version of the graph as it was.
 - `install_graph_snapshot` and the first merge into a graph create the graph together with its
   content. If the node stopped or the store refused in between, an empty graph was left. An empty
   snapshot still creates its graph.

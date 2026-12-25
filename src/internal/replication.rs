@@ -627,6 +627,10 @@ impl ReplicationEngine {
     pub(crate) fn settle_rules(&self, work: &RuleWork) -> crate::store::Result<()> {
         let settled = self.settle_current_post(&work.graph);
         self.settle_shacl_graphs(&work.concerned, (!settled).then_some(&work.graph));
+        // A graph that was bound to these rules meanwhile is judged too.
+        let mut judged = self.judged_graphs(&work.graph)?;
+        judged.retain(|graph| !work.concerned.contains(graph));
+        self.settle_shacl_graphs(&judged, (!settled).then_some(&work.graph));
         match work.receipt {
             Some(id) => self.complete_shacl(id, settled),
             None => Ok(()),
@@ -680,13 +684,20 @@ impl ReplicationEngine {
     /// names, or one that the rules in its graph judge.
     #[cfg(feature = "shacl-core")]
     fn rules_wait(&self, receipt: &crate::sync::MutationReceipt) -> crate::store::Result<bool> {
-        let judged = self.store.affected_shacl_graphs(&receipt.graph)?;
+        let judged = self.judged_graphs(&receipt.graph)?;
         for graph in receipt.repair_graphs.iter().chain(&judged) {
             if self.store.shacl_graph_pending(graph)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The graphs that the rules in `graph` judge now, while no binding comes or goes.
+    #[cfg(feature = "shacl-core")]
+    fn judged_graphs(&self, graph: &GraphId) -> crate::store::Result<Vec<GraphId>> {
+        let _binding_guard = self.store.binding_read()?;
+        self.store.affected_shacl_graphs(graph)
     }
 
     pub(crate) fn mark_persisted(
@@ -3303,7 +3314,9 @@ impl ReplicationEngine {
             });
         } else if applied {
             let settled = self.settle_current_post(graph);
-            self.settle_shacl_graphs(&repair_graphs, (!settled).then_some(graph));
+            // A graph that was bound to these rules meanwhile is judged too.
+            let judged = self.judged_graphs(graph)?;
+            self.settle_shacl_graphs(&judged, (!settled).then_some(graph));
             if let Err(error) = self.complete_shacl(id, settled) {
                 let Some(receipt) = self.store.mutation_receipt(&id)? else {
                     return Err(MergeError::Store(error));
