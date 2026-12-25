@@ -286,7 +286,7 @@ fn old_creates_built() {
 }
 
 /// A raw document that was accepted before is built from the log of its caller, whatever the rules
-/// for its form are by now. A new one is refused, and so is one that cannot be read at all.
+/// for its form are by now. A new one is refused, and so is one that was never accepted.
 #[test]
 fn old_documents_built() {
     let dir = tempfile::tempdir().unwrap();
@@ -329,8 +329,15 @@ fn old_documents_built() {
             text["@graph"][1]["own:word"] = "kept".into();
         }),
     ];
-    let unreadable = [
+    let never = [
         changed("list", &|text| *text = serde_json::json!([])),
+        changed("root", &|text| text["@graph"][1]["@type"] = "Person".into()),
+        changed("untitled", &|text| {
+            text["@graph"][1].as_object_mut().unwrap().remove("name");
+        }),
+        changed("dates", &|text| {
+            text["@graph"][1]["datePublished"] = serde_json::json!(["2024", "2025"]);
+        }),
         changed("graph", &|text| {
             text.as_object_mut().unwrap().remove("@graph");
         }),
@@ -395,7 +402,7 @@ fn old_documents_built() {
         assert!(stored.contains("Old document"), "{graph}");
         assert_eq!(stored.contains("kept"), graph.as_str().ends_with("both/"));
     }
-    for (graph, jsonld) in &unreadable {
+    for (graph, jsonld) in &never {
         refused(graph, jsonld);
         build(graph, jsonld, WAL).unwrap_err();
         assert!(!node.contains_graph(graph).unwrap(), "{graph}");

@@ -1106,8 +1106,18 @@ impl RoCrateManager {
         jsonld: &str,
     ) -> Result<Batch, RoCrateError> {
         let source = (jsonld, self.replays_log);
-        let document = self.prepare_source(&graph_id, source, &PrepareRoCrateOptions::default())?;
-        if !self.replays_log && !document.structural_findings.is_empty() {
+        let mut document =
+            self.prepare_source(&graph_id, source, &PrepareRoCrateOptions::default())?;
+        if self.replays_log {
+            // Only these rules became stricter since the first documents were accepted.
+            let stricter = [
+                "invalid_date_published_lexical_value",
+                "orphaned_data_entity",
+            ];
+            let findings = &mut document.structural_findings;
+            findings.retain(|finding| !stricter.contains(&finding.code));
+        }
+        if !document.structural_findings.is_empty() {
             return Err(RoCrateError::Update(
                 crate::replication::UpdateError::ValidationFailed(
                     document.structural_findings.clone(),
