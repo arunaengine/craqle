@@ -88,11 +88,10 @@ impl DroppedValues {
         let property = quad.predicate.as_str();
         if NamedNodeRef::new(property).is_err() {
             // A name that no context defines stays a name; an address has a scheme.
-            if !property.contains(':') {
-                self.unknown_properties.insert(property.to_owned());
-                return;
+            match property.contains(':') {
+                true => self.invalid_value(quad, InvalidKind::Property, property),
+                false => _ = self.unknown_properties.insert(property.to_owned()),
             }
-            self.invalid_value(quad, InvalidKind::Property, property);
         }
         match &quad.object {
             Term::NamedNode(node) if quad.predicate == rdf::TYPE => {
@@ -122,7 +121,10 @@ impl DroppedValues {
         let entity = match &quad.subject {
             NamedOrBlankNode::NamedNode(node) => {
                 let id = node.as_str();
-                id.strip_prefix(JSONLD_BASE_IRI).unwrap_or(id).to_owned()
+                match id.strip_prefix(JSONLD_BASE_IRI).unwrap_or(id) {
+                    "" => "./".to_owned(),
+                    id => id.to_owned(),
+                }
             }
             NamedOrBlankNode::BlankNode(node) => format!("_:{}", node.as_str()),
         };
@@ -197,6 +199,19 @@ mod tests {
             assert!(found.contains(&expected), "{expected:?} in {found:?}");
         }
         assert_eq!(found.len(), 3);
+    }
+
+    // A name that no context defines hides no invalid value, and the root entity keeps its id.
+    #[test]
+    fn names_root_values() {
+        let note = json!({ "@value": "x", "@language": "en_US" });
+        let root = json!({ "@id": "./", "@type": "Dataset", "my note": note });
+        let dropped = dropped_values(&document(json!(ROCRATE_CONTEXT_URL), root)).unwrap();
+        assert_eq!(names(&dropped), ["my note"]);
+        let found: Vec<_> = (dropped.invalid.iter())
+            .map(|value| (value.kind, value.entity.as_str(), value.value.as_str()))
+            .collect();
+        assert_eq!(found, [(InvalidKind::Language, "./", "en_US")]);
     }
 
     #[test]
