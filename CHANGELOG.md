@@ -45,6 +45,9 @@ All notable changes to Craqle are documented here.
   `plan_rocrate_document_checked` refuse with `SyncInputRejected` what `merge_batch` rejects for its
   content, such as an address with a space, an invalid language tag or a term of more than 4 MiB.
   Before, the plan succeeded and every later merge of it failed.
+- A write is no longer lost if `install_graph_snapshot` brought earlier writes of the same actor
+  into a store that had none of them, for example a new store with the actor of an old one. The next
+  write got a counter of the snapshot again, and installing that snapshot once more removed it.
 - A change is no longer lost for the text search. If a pass ran at the moment at which a change was
   stored, it could index the earlier text and note the change as done. The search then showed the
   earlier text, missed a new document or still found a removed text, until the document changed

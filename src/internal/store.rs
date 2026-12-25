@@ -9849,13 +9849,21 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Stages the next actor counter while the caller holds the graph guard.
+    /// Stages the next actor counter while the caller holds the graph guard. An installed snapshot
+    /// raises the clock without a log, and no counter of it may be given a second time.
     pub fn next_counter(&self, batch: &mut WriteBatch, key: CounterKey) -> Result<u64> {
         let head = log_head_key(key.graph_id, &key.actor);
-        let counter = match self.log.get(head)? {
-            Some(value) => decode_u64(value.as_ref(), "log head")? + 1,
-            None => 1,
+        let logged = match self.log.get(head)? {
+            Some(value) => decode_u64(value.as_ref(), "log head")?,
+            None => 0,
         };
+        let clock = self.vector_clock_id(key.graph_id)?;
+        let known = clock.0.get(&key.actor).copied().unwrap_or_default();
+        let counter = logged.max(known).checked_add(1);
+        let counter = counter.ok_or_else(|| StoreError::InvalidEncoding {
+            context: "log head",
+            message: "an actor used up its counters".to_string(),
+        })?;
         batch.insert(&self.log, head, counter.to_be_bytes());
         Ok(counter)
     }

@@ -245,6 +245,27 @@ fn join_order_agrees() {
     assert_eq!(right.graph_snapshot(&graph).unwrap(), expected);
 }
 
+// A writer whose earlier writes come in a snapshot goes on counting behind them. The snapshot would
+// take back a write with a counter that it knows.
+#[test]
+fn counts_past_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let node = open(temp.path(), "node", 14);
+    let graph = GraphId::new("urn:test:merge:own-snapshot");
+    let own = snap(
+        &graph,
+        &state(clock(&[(14, 2)]), vec![quad("old", &[(14, 2)])]),
+    );
+    node.install_graph_snapshot(&own).unwrap();
+    let new = quad("new", &[]);
+    let quads = vec![(new.subject, new.predicate, new.object)];
+    node.insert_quads(&AllowAllAuthorizer, &graph, quads)
+        .unwrap();
+    assert_eq!(node.vector_clock(&graph).unwrap(), clock(&[(14, 3)]));
+    node.install_graph_snapshot(&own).unwrap();
+    assert_eq!(objects(&node, &graph).len(), 2);
+}
+
 #[test]
 fn join_keeps_concurrent() {
     let temp = tempfile::tempdir().unwrap();
