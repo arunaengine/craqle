@@ -633,6 +633,9 @@ const QV_HEADER_MAGIC: [u8; 4] = *b"QVI2";
 const QV_HEADER_LEN: usize = 71;
 const QV_FAILURE_BYTES: usize = 256;
 const QV_BUILD_ROWS: usize = 1_024;
+/// Quads that one commit of a new query index holds. Each commit writes the blocks of its rows
+/// again, and a read steps over their older versions, so small commits get slower and slower.
+const QV_SCAN_ROWS: usize = 16_384;
 const QV_SAMPLE_ROWS: u64 = 128;
 const QV_PROBLEM_LIMIT: usize = 32;
 
@@ -5711,7 +5714,7 @@ impl GraphStore {
     fn build_query_rows(&self, ctx: QueryBuildCtx<'_>) -> Result<(u64, u64)> {
         let mut rows = 0u64;
         let mut next_query_id = 0u64;
-        let mut chunk = Vec::with_capacity(QV_BUILD_ROWS);
+        let mut chunk = Vec::with_capacity(QV_SCAN_ROWS);
         for guard in ctx.snapshot.iter(&self.quads) {
             let (key, value) = guard.into_inner()?;
             if dots_empty(value.as_ref()) {
@@ -5729,7 +5732,7 @@ impl GraphStore {
             ctx.build.scan_cursor = Some(key.as_ref().try_into().map_err(|_| {
                 StoreError::IndexVerificationFailed("rebuild-source-key-malformed")
             })?);
-            if chunk.len() == QV_BUILD_ROWS {
+            if chunk.len() == QV_SCAN_ROWS {
                 self.build_index_chunk((ctx.spaces, ctx.snapshot), &chunk, &mut next_query_id)?;
                 self.update_build_cursor(ctx.build.scan_cursor)?;
                 #[cfg(test)]
