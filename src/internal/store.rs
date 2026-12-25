@@ -1649,7 +1649,7 @@ pub struct StoreCore {
     peak_commit_stalls: std::sync::atomic::AtomicUsize,
     /// Makes the next durable batch fail immediately before the database commits.
     #[cfg(test)]
-    commit_failure: std::sync::atomic::AtomicBool,
+    commit_failure: std::sync::atomic::AtomicUsize,
     /// Ends the next wait for a graph as if somebody had it for too long.
     #[cfg(test)]
     turn_failure: std::sync::atomic::AtomicBool,
@@ -6265,7 +6265,13 @@ impl GraphStore {
     /// Make exactly the next durable batch commit fail. Test-only.
     #[cfg(test)]
     pub(crate) fn arm_commit_failure(&self) {
-        self.commit_failure.store(true, Ordering::SeqCst);
+        self.fail_commit_at(1);
+    }
+
+    /// Make only the durable batch commit with this number fail, counted from one. Test-only.
+    #[cfg(test)]
+    pub(crate) fn fail_commit_at(&self, number: usize) {
+        self.commit_failure.store(number, Ordering::SeqCst);
     }
 
     /// Whether somebody holds the commit guard of a graph. Test-only.
@@ -6292,7 +6298,10 @@ impl GraphStore {
 
     #[cfg(test)]
     fn take_commit_failure(&self) -> bool {
-        self.commit_failure.swap(false, Ordering::SeqCst)
+        let counted = |left: usize| left.checked_sub(1);
+        self.commit_failure
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, counted)
+            == Ok(1)
     }
 
     /// Stall a rebuild between its scan and its install. Test-only.
@@ -8350,7 +8359,7 @@ impl GraphStore {
             #[cfg(test)]
             peak_commit_stalls: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            commit_failure: std::sync::atomic::AtomicBool::new(false),
+            commit_failure: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             turn_failure: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -8852,6 +8861,7 @@ impl GraphStore {
 
     /// Self-guarding: takes the graph commit guard itself. Must NOT be called
     /// while a commit guard is held (see [`GraphCommitGuard`]).
+    #[cfg(test)]
     pub fn create_graph(&self, graph: &GraphId) -> Result<()> {
         let _commit_guard = self.graph_commit_guard(graph)?;
         let mut batch = self.new_batch();

@@ -3246,10 +3246,6 @@ impl ReplicationEngine {
             });
         }
         self.store.ask_durability();
-        // Self-guarding, so it must run before the commit guard is taken.
-        if !self.store.contains_graph(graph)? {
-            self.store.create_graph(graph)?;
-        }
 
         #[cfg(feature = "shacl-core")]
         let repair_graphs = self.store.affected_shacl_graphs(graph)?;
@@ -3498,9 +3494,8 @@ impl ReplicationEngine {
                 .chain(&snapshot.quads)
                 .flat_map(|quad| [&quad.subject, &quad.predicate, &quad.object]),
         )?;
-        let graph_id = self
-            .store
-            .resolve_term(&EncodedTerm::from_named_node(&graph.0))?;
+        let missing = !self.store.contains_graph(graph)?;
+        let graph_id = self.store.stage_graph(cx.batch, graph)?;
 
         for (terms, (here, there)) in join_union(&local, snapshot) {
             let joined = join_dots(here, there, (&local.clock, &snapshot.clock));
@@ -3555,9 +3550,12 @@ impl ReplicationEngine {
             affected_subjects.insert(quad.subject);
         }
 
-        // Nothing to commit: the staged term interning is content-addressed, so
+        // Only a new graph is left to commit: the staged term interning is content-addressed, so
         // discarding the batch loses no state.
         if !changed {
+            if missing {
+                self.store.commit(batch)?;
+            }
             return Ok(false);
         }
 
@@ -4102,6 +4100,63 @@ mod tests {
         assert!(store.stage_receipt(&mut batch, receipt).unwrap().is_none());
         store.commit(batch).unwrap();
         store.persist_receipts().unwrap();
+    }
+
+    /// A stop at any commit leaves no graph or the whole one.
+    #[test]
+    fn creates_graph_whole() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let (source, writer) = engine_at(source_dir.path());
+        let graph = GraphId::new("urn:test:whole-graph");
+        let change = MaterializedQuadChange::Insert {
+            graph: graph.clone(),
+            subject: EncodedTerm::from_named_node(&graph.0),
+            predicate: EncodedTerm("<http://schema.org/name>".to_owned()),
+            object: EncodedTerm("\"whole\"".to_owned()),
+        };
+        let batch = writer
+            .apply_changes_unchecked(&graph, vec![change])
+            .unwrap();
+        let whole = source.graph_snapshot(&graph).unwrap();
+        let install = |engine: &ReplicationEngine| engine.install_with_receipt(&whole).is_ok();
+        let merge = |engine: &ReplicationEngine| {
+            engine
+                .merge_batch(&batch, &CommitSettings::default())
+                .is_ok()
+        };
+        type Write<'a> = &'a dyn Fn(&ReplicationEngine) -> bool;
+        let writes: [(&str, Write); 2] = [("install", &install), ("merge", &merge)];
+        for (name, write) in writes {
+            for stop in 1.. {
+                let dir = tempfile::tempdir().unwrap();
+                let (store, engine) = engine_at(dir.path());
+                store.fail_commit_at(stop);
+                let finished = write(&engine);
+                let created = store.contains_graph(&graph).unwrap();
+                if created {
+                    let stored = store.graph_snapshot(&graph).unwrap();
+                    assert_eq!(stored, whole, "{name}, stop {stop}");
+                }
+                if finished {
+                    assert!(created && stop > 1, "{name}");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn install_creates_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, engine) = engine_at(dir.path());
+        let snapshot = GraphReplicaSnapshot {
+            graph: GraphId::new("urn:test:install-empty"),
+            clock: VectorClock::new(),
+            quads: Vec::new(),
+        };
+        let installed = engine.install_with_receipt(&snapshot).unwrap();
+        assert!(!installed.result.applied && installed.receipt.is_none());
+        assert!(store.contains_graph(&snapshot.graph).unwrap());
     }
 
     #[test]
