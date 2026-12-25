@@ -4556,6 +4556,7 @@ impl CraqleNode {
     /// Rebuild search with one commit and persist per graph batch. If graphs cannot be indexed, the
     /// call ends with [`CraqleError::ReindexIncomplete`], which lists them. All others are done then.
     pub fn reindex_search(&self) -> Result<()> {
+        self.search.ensure_available()?;
         let mut covered = Vec::with_capacity(REINDEX_BATCH_GRAPHS);
         let mut failed = Vec::new();
         let mut first = None;

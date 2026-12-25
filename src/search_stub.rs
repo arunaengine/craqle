@@ -242,6 +242,10 @@ mod tests {
             node.flush_search_updates().unwrap_err().kind(),
             crate::CraqleErrorKind::Unsupported
         );
+        assert_eq!(
+            node.reindex_search().unwrap_err().kind(),
+            crate::CraqleErrorKind::Unsupported
+        );
 
         node.wait_query_index().unwrap();
         let owed = node.store.drain_fts_queue(usize::MAX).unwrap();

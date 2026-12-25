@@ -122,6 +122,8 @@ All notable changes to Craqle are documented here.
   again or its graph was indexed anew. The stored documents were always right. The main branch has
   had this fault since 2026-09-23, no release has it. The update does not repair what was lost
   before, `reindex_search` does.
+- `reindex_search` fails in a build without the feature `search`. It answered with success there and
+  took the search work off the queue, so a later build with search did not find these texts.
 - `reindex_search` goes on when it cannot index a graph, for example since one of its texts is too
   large. It ended there before. At the end it returns the new error
   `CraqleError::ReindexIncomplete`, which lists these graphs. The search keeps what was last
