@@ -2556,6 +2556,136 @@ fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
     (store, index)
 }
 
+/// Whether each of these graphs is found by all its needles, of which the count is given.
+fn assert_complete(index: &SearchIndex, graphs: &[(GraphId, u64)], case: &str) {
+    for (graph, needles) in graphs {
+        for needle in 0..*needles {
+            let hits = index
+                .search(&format!("rebuildneedle{needle}"), 1_000)
+                .unwrap();
+            let hits = hits.iter().filter(|hit| hit.graph_id == graph.as_str());
+            assert_eq!(hits.count(), 1, "{case}: {graph} {needle}");
+        }
+    }
+}
+
+/// Graphs that come during a rebuild lose no text, wherever the rebuild stands: while its list is
+/// made, after it, around a restart, when it begins anew, and beside a graph that keeps it from its
+/// end. Once the list is made they are indexed text by text, as without a rebuild.
+#[test]
+fn late_graphs_complete() {
+    let term = |graph: &GraphId| crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    for case in [
+        "listing", "listed", "opened", "damaged", "replaced", "stuck",
+    ] {
+        let dir = tempdir().unwrap();
+        let open = |folder: &str| {
+            let mut index = SearchIndex::open(dir.path().join(folder)).unwrap();
+            index.prepared_bytes = 1 << 20;
+            index
+        };
+        let store = GraphStore::open(dir.path().join("store")).unwrap();
+        let mut graphs: Vec<_> = (0..12)
+            .map(|number| GraphId::new(&format!("urn:test:early:{number}")))
+            .collect();
+        graphs.sort_by_key(&term);
+        write_graphs(&store, &graphs, (2, "early"));
+        for graph in &graphs {
+            (0..2).for_each(|number| write_needle(&store, graph, number));
+        }
+        let mut expected: Vec<_> = graphs.iter().map(|graph| (graph.clone(), 2)).collect();
+        let (mut store, mut index) = (store, open("search"));
+        crate::flush_search_queue(&store, &index).unwrap();
+        drop(index);
+        // Another index lists all graphs again, although their texts left the queue long ago.
+        index = open("other");
+        index.bind_store(&store).unwrap();
+        assert!(store.drain_fts_queue(1).unwrap().is_empty());
+        if case == "stuck" {
+            write_text(&store, &graphs[0], (9, &"word ".repeat(200_000)));
+        }
+        let list = |store: &GraphStore, index: &SearchIndex, rows| {
+            let scan = RebuildScan {
+                index_id: index.index_id,
+                row_limit: rows,
+                byte_limit: 1 << 20,
+            };
+            store.queue_search_rebuild(&scan).unwrap().remaining
+        };
+        assert!(list(&store, &index, 6));
+        // One of these lies before the place that the list has reached, one behind it.
+        let names = (0..).map(|number| GraphId::new(&format!("urn:test:late:{number}")));
+        let place = term(&graphs[5]);
+        let before = names.clone().find(|graph| term(graph) < place).unwrap();
+        let behind = names.clone().find(|graph| term(graph) > place).unwrap();
+        for graph in [&before, &behind] {
+            store.create_graph(graph).unwrap();
+            (0..2).for_each(|number| write_needle(&store, graph, number));
+            expected.push((graph.clone(), 2));
+        }
+        if case == "listing" {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        while list(&store, &index, 6) {}
+        assert!(store.rebuild_listed(index.index_id).unwrap());
+
+        // The first of these comes in one step, the second one in several.
+        let [single, stepped] = ["single", "stepped"].map(|name| {
+            let graph = GraphId::new(&format!("urn:test:{name}"));
+            store.create_graph(&graph).unwrap();
+            graph
+        });
+        (0..3).for_each(|number| write_needle(&store, &single, number));
+        write_needle(&store, &stepped, 0);
+        match case {
+            "opened" => {
+                store.persist().unwrap();
+                drop((store, index));
+                store = GraphStore::open(dir.path().join("store")).unwrap();
+                index = open("other");
+                index.bind_store(&store).unwrap();
+            }
+            "damaged" => index.rebuild_owed.request(),
+            _ => {}
+        }
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+        let whole = store.drain_reindex_queue(100).unwrap();
+        for graph in [&single, &stepped] {
+            assert!(whole.iter().all(|entry| entry.graph != *graph), "{case}");
+            assert!(index.active_generation(graph.as_str()).is_some(), "{case}");
+        }
+        if case == "replaced" {
+            drop(index);
+            index = open("third");
+            index.bind_store(&store).unwrap();
+        }
+        // So many texts come at once that the queue takes the whole graph instead of them.
+        write_needle(&store, &stepped, 1);
+        let texts = store.drain_fts_queue(100).unwrap();
+        let texts: Vec<_> = (texts.into_iter())
+            .filter(|entry| entry.graph == stepped)
+            .collect();
+        store.acknowledge_fts_queue(&texts).unwrap();
+        store.ensure_reindex(&stepped).unwrap();
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+        write_needle(&store, &stepped, 2);
+        expected.extend([(single, 3), (stepped, 3)]);
+
+        let flushed = crate::flush_search_queue(&store, &index);
+        assert_eq!(flushed.is_err(), case == "stuck", "{case}: {flushed:?}");
+        for _ in 0..8 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        assert_eq!(rebuild_bound(&store), case == "stuck", "{case}");
+        let found = if case == "stuck" {
+            &expected[1..]
+        } else {
+            &expected
+        };
+        assert_complete(&index, found, case);
+    }
+}
+
 /// Waits until the background work has done this.
 fn wait_until(done: impl Fn() -> bool, what: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);

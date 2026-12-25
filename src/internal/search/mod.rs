@@ -3534,6 +3534,17 @@ impl SearchIndex {
         let rebuild_pending = pass.store.search_coverage()?.is_none_or(|coverage| {
             coverage.index_id != self.index_id || coverage.rebuild.is_some()
         });
+        // Once a rebuild has listed all graphs, one that does not wait as a whole came later, so all
+        // of its texts are in the queue.
+        let waiting = match rebuild_pending && pass.store.rebuild_listed(self.index_id)? {
+            true => Some(pass.store.waiting_graphs(&page.entries)?),
+            false => None,
+        };
+        let owed = |graph| {
+            waiting
+                .as_ref()
+                .is_none_or(|waiting| waiting.contains(graph))
+        };
         // Nobody else notes a failure or stages one of these graphs while they are locked.
         let failed = pass.store.has_search_failures()?;
         let staged = pass.store.has_search_stages()?;
@@ -3567,7 +3578,10 @@ impl SearchIndex {
                     continue;
                 }
             }
-            if rebuild_pending && self.active_generation(entry.graph.as_str()).is_none() {
+            if rebuild_pending
+                && self.active_generation(entry.graph.as_str()).is_none()
+                && owed(&entry.graph)
+            {
                 let (recovery, queued) =
                     (pass.store).reindex_since(&entry.graph, entry.tokens.oldest)?;
                 pass.progress.recovery = Some(

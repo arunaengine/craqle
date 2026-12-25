@@ -10676,6 +10676,34 @@ impl GraphStore {
         self.reindex_since(graph, u64::MAX)
     }
 
+    /// Whether the pending rebuild of this index has queued all graphs that were there before it.
+    #[cfg(feature = "search")]
+    pub(crate) fn rebuild_listed(&self, index_id: [u8; 16]) -> Result<bool> {
+        let Some(scan) = self.search_meta.get(SEARCH_REBUILD_KEY)? else {
+            return Ok(false);
+        };
+        let scan: SearchRebuildScan = postcard::from_bytes(scan.as_ref())?;
+        Ok(scan.done && scan.index_id == index_id)
+    }
+
+    /// The graphs of these entries that wait to be indexed as a whole.
+    #[cfg(feature = "search")]
+    pub(crate) fn waiting_graphs(&self, entries: &[DirtySubject]) -> Result<HashSet<GraphId>> {
+        let graphs: BTreeMap<_, _> = (entries.iter())
+            .map(|entry| {
+                let term = EncodedTerm::from_named_node(&entry.graph.0);
+                (hash_term(&term), &entry.graph)
+            })
+            .collect();
+        let keys = graphs.keys();
+        let keys = keys.map(|graph| ByteView::from(graph_reindex_key(*graph).as_slice()));
+        let stored = (self.snapshot()).get_sorted(&self.graphs, &keys.collect::<Vec<_>>())?;
+        let waiting = graphs.into_values().zip(stored);
+        Ok(waiting
+            .filter_map(|(graph, stored)| stored.map(|_| graph.clone()))
+            .collect())
+    }
+
     /// Queues a graph as a whole, unless it waits already, and returns when it is due: at `since` at
     /// the latest, the token of the work that asks for it, so that no target has to be raised.
     #[cfg(feature = "search")]
