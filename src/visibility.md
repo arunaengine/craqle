@@ -131,8 +131,9 @@ which states it in receipts and uses it for commits of its own. The steps of a c
   change of its graphs waits, also those of the functions of the node. Changes of other graphs go
   on. A change of a graph that SHACL rules name keeps all other changes waiting. Nothing limits
   how long a change may take, but whoever waits gives up after 60 seconds with an error of the kind
-  `Conflict`. A thread that has a change must not begin another one, so name all graphs at once. If
-  other turns are needed too, such as those of Irokle topics, take them in the same order everywhere.
+  `Conflict`. A call can wait for several turns one after another, each of them for that long.
+  A thread that has a change must not begin another one, so name all graphs at once. If other turns
+  are needed too, such as those of Irokle topics, take them in the same order everywhere.
 - **Conflicts.** The commit fails with `Conflict` if somebody else changed what was read. Refuse the
   change, drop the transaction and begin again. New terms that several documents share are no
   conflict: a term is stored under its hash, never changes and is never removed.
@@ -147,7 +148,9 @@ which states it in receipts and uses it for commits of its own. The steps of a c
   are free at once. The caches of its graphs stay unused until a thread of the node has settled it,
   within about half a second and without a restart. It writes a key that the transaction has read,
   so a transaction that was not committed by then never will be. If it was committed, nothing is
-  missing.
+  missing. If the node could not start that thread, a later commit settles the change instead. A
+  batch that is merged again before the change is settled gets a second receipt, and the status of
+  the first one can be `Unknown`.
 - **Order.** Nothing here has to be decided in commit order, so `prepare` of `commit_joined` stays
   free for the owner. The rows of one graph in the index queue rise with its commits because of its
   turn. Search tokens are given out later by the thread that settles that queue, one after another.
