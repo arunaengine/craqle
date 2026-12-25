@@ -9626,6 +9626,15 @@ impl GraphStore {
             subjects.insert(quad.subject);
             self.write_quad_state(&mut batch, quad, state.dots.clone())?;
         }
+        // Peers may know writes that this state lacks, so their writers go on counting behind them.
+        for dot in crate::sync::missing_dots(&before.clock, &snapshot.clock) {
+            let head = log_head_key(graph_id, &dot.actor);
+            let logged = match self.log.get(head)? {
+                Some(value) => decode_u64(value.as_ref(), "log head")?,
+                None => 0,
+            };
+            batch.insert(&self.log, head, logged.max(dot.counter).to_be_bytes());
+        }
         self.set_vector_clock(
             &mut batch,
             ClockUpdate {
@@ -9849,13 +9858,21 @@ impl GraphStore {
         Ok(())
     }
 
-    /// Stages the next actor counter while the caller holds the graph guard.
+    /// Stages the next actor counter while the caller holds the graph guard. An installed snapshot
+    /// raises the clock without a log, and no counter of it may be given a second time.
     pub fn next_counter(&self, batch: &mut WriteBatch, key: CounterKey) -> Result<u64> {
         let head = log_head_key(key.graph_id, &key.actor);
-        let counter = match self.log.get(head)? {
-            Some(value) => decode_u64(value.as_ref(), "log head")? + 1,
-            None => 1,
+        let logged = match self.log.get(head)? {
+            Some(value) => decode_u64(value.as_ref(), "log head")?,
+            None => 0,
         };
+        let clock = self.vector_clock_id(key.graph_id)?;
+        let known = clock.0.get(&key.actor).copied().unwrap_or_default();
+        let counter = logged.max(known).checked_add(1);
+        let counter = counter.ok_or_else(|| StoreError::InvalidEncoding {
+            context: "log head",
+            message: "an actor used up its counters".to_string(),
+        })?;
         batch.insert(&self.log, head, counter.to_be_bytes());
         Ok(counter)
     }
