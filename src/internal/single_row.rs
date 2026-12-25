@@ -411,7 +411,9 @@ impl QuadList<'_> {
     #[inline]
     fn next_places(&mut self) -> Result<Option<[usize; 3]>> {
         if self.left == 0 {
-            return Ok(None);
+            // The row tells how many quads it has, so bytes behind the last one mean damage.
+            let is_whole = self.at == self.row.bytes.len();
+            return is_whole.then_some(None).ok_or_else(damaged);
         }
         self.left -= 1;
         self.read_places().map(Some).ok_or_else(damaged)
@@ -432,6 +434,9 @@ impl QuadList<'_> {
                 input.number()?;
                 input.number()?;
             }
+        } else if self.at == self.row.quads.start {
+            // The first quad has none before it whose dots it could share.
+            return None;
         }
         self.at = input.at;
         Some(places)
@@ -1628,6 +1633,18 @@ mod tests {
             let row = ByteView::from(whole[..cut].to_vec());
             store.graph_rows.insert(key.clone(), row).unwrap();
             assert!(node.graph_snapshot(&graph).is_err(), "cut at {cut}");
+        }
+        // The fifth number is that of the quads. Behind the places of a quad come the number of its
+        // dots, an actor and a counter.
+        let mut fewer = whole.clone();
+        assert_eq!(std::mem::replace(&mut fewer[4], 0), 1);
+        let mut without_dots = whole[..whole.len() - 2].to_vec();
+        assert_eq!(std::mem::replace(without_dots.last_mut().unwrap(), 0), 1);
+        for row in [fewer, without_dots] {
+            store.graph_rows.insert(key.clone(), row).unwrap();
+            assert!(node.graph_snapshot(&graph).is_err());
+            let policy = GraphPolicy::default();
+            assert!(store.set_graph_policy(&graph, &policy).is_err());
         }
         let mut foreign = whole.clone();
         foreign[0] = ROW_FORMAT + 1;
