@@ -6268,6 +6268,13 @@ impl GraphStore {
         self.commit_failure.store(true, Ordering::SeqCst);
     }
 
+    /// Whether somebody holds the commit guard of a graph. Test-only.
+    #[cfg(test)]
+    pub(crate) fn commit_guard_held(&self, graph: &GraphId) -> bool {
+        self.commit_turns
+            .is_taken(hash_term(&EncodedTerm::from_named_node(&graph.0)))
+    }
+
     /// Make the next wait for a graph fail. Test-only.
     #[cfg(test)]
     pub(crate) fn arm_turn_failure(&self) {

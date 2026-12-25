@@ -58,6 +58,8 @@ const PROF_ARTIFACT_IRI: &str = "http://www.w3.org/ns/dx/prof#hasArtifact";
 const PROF_DESCRIPTOR_IRI: &str = "http://www.w3.org/ns/dx/prof#ResourceDescriptor";
 const METADATA_ID: &str = "ro-crate-metadata.json";
 const EXPORT_CURSOR_VERSION: u8 = 1;
+/// Reads of an export that may meet a writer before one keeps the writers waiting.
+const FREE_READS: usize = 3;
 const EXPORT_CURSOR_PREFIX: &str = "craqle-rocrate-page:";
 static RDF_TYPE: LazyLock<EncodedTerm> =
     LazyLock::new(|| EncodedTerm::from_named_node(&vocab::rdf_type()));
@@ -941,6 +943,33 @@ impl RoCrateManager {
 
     /// Export a graph to RO-Crate JSON-LD.
     pub(crate) fn export_jsonld(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
+        self.read_state(graph_id, || self.render_full(graph_id))
+    }
+
+    /// Export a lightweight partial RO-Crate view without data entities.
+    pub(crate) fn export_jsonld_summary(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
+        self.read_state(graph_id, || self.render_summary(graph_id))
+    }
+
+    /// Reads one state of a graph: again if it changed meanwhile, at last while its writers wait.
+    fn read_state<T>(
+        &self,
+        graph_id: &GraphId,
+        read: impl Fn() -> Result<T, RoCrateError>,
+    ) -> Result<T, RoCrateError> {
+        let store = self.engine.store();
+        for _ in 0..FREE_READS {
+            let version = store.graph_version_digest(graph_id)?;
+            let found = read();
+            if store.graph_version_digest(graph_id)? == version {
+                return found;
+            }
+        }
+        let _commit_guard = store.graph_commit_guard(graph_id)?;
+        read()
+    }
+
+    fn render_full(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
         let cx = self.crate_ctx(graph_id)?;
         // The full export is the same visible sequence as an unbounded page, so
         // both go through one implementation and cannot drift apart.
@@ -960,8 +989,7 @@ impl RoCrateManager {
         )
     }
 
-    /// Export a lightweight partial RO-Crate view without data entities.
-    pub(crate) fn export_jsonld_summary(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
+    fn render_summary(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
         let cx = self.crate_ctx(graph_id)?;
         self.render_export_view(
             &cx,
@@ -1735,6 +1763,8 @@ impl RoCrateManager {
         let raw_context = self.engine.store().graph_context(&cx.graph)?;
         let export = self.export_ctx(cx, raw_context.as_deref())?;
         let ctx = ContextTermMap::from_raw(raw_context.as_deref());
+        #[cfg(test)]
+        tests::pause_export();
         let rocrate = self.build_export_view(
             &export,
             ExportView {
@@ -5049,6 +5079,99 @@ mod tests {
                 ),
                 "expected {expected}, got {error}"
             );
+        }
+    }
+
+    thread_local! {
+        /// Runs in each export of this thread after the page and the context were read.
+        static EXPORT_PAUSE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn pause_export() {
+        EXPORT_PAUSE.with_borrow_mut(|pause| pause.as_mut().map(|pause| pause()));
+    }
+
+    /// Replaces the whole crate: its title, its only file and the term its root uses.
+    fn write_state(manager: &RoCrateManager, graph: &GraphId, number: usize) {
+        let file = format!("file-{number}.txt");
+        let term = format!("term{number}");
+        let document = serde_json::json!({
+            "@context": [
+                ROCRATE_CONTEXT_URL,
+                {(term.clone()): format!("https://example.org/{term}")}
+            ],
+            "@graph": [
+                {
+                    "@id": METADATA_ID,
+                    "@type": "CreativeWork",
+                    "conformsTo": {"@id": ROCRATE_SPEC_URL},
+                    "about": {"@id": graph.as_str()}
+                },
+                {
+                    "@id": graph.as_str(),
+                    "@type": "Dataset",
+                    "name": format!("Title {number}"),
+                    "description": "One state",
+                    "datePublished": "2026-12-25",
+                    "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+                    (term): "used",
+                    "hasPart": [{"@id": file.clone()}]
+                },
+                {"@id": file, "@type": "File", "name": format!("File {number}")}
+            ]
+        });
+        manager
+            .import_jsonld(graph.clone(), &document.to_string())
+            .unwrap();
+    }
+
+    type Export = fn(&RoCrateManager, &GraphId) -> Result<String, RoCrateError>;
+
+    /// Exports while the first `writes` reads are each interrupted by a new state. Returns the
+    /// export and the number of reads that it took.
+    fn export_between(
+        manager: &Arc<RoCrateManager>,
+        graph: &GraphId,
+        writes: usize,
+        export: Export,
+    ) -> (String, usize) {
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (writer, target, counted) = (manager.clone(), graph.clone(), reads.clone());
+        EXPORT_PAUSE.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            if counted.get() <= writes {
+                write_state(&writer, &target, counted.get());
+            } else if counted.get() > 3 {
+                assert!(writer.engine.store().commit_guard_held(&target));
+            }
+        })));
+        let exported = export(manager, graph).unwrap();
+        EXPORT_PAUSE.set(None);
+        (exported, reads.get())
+    }
+
+    /// An export shows one state of its graph, also when each of its reads meets a new one.
+    #[test]
+    fn exports_one_state() {
+        let exports: [(&str, Export); 2] = [
+            ("full", RoCrateManager::export_jsonld),
+            ("summary", RoCrateManager::export_jsonld_summary),
+        ];
+        for (name, export) in exports {
+            for writes in [1, 3] {
+                let (_dir, _store, _flaky, manager) = flaky_manager();
+                let manager = Arc::new(manager);
+                let graph = GraphId::new("urn:test:one-state");
+                write_state(&manager, &graph, 0);
+                let (observed, reads) = export_between(&manager, &graph, writes, export);
+                assert_eq!(
+                    observed,
+                    export(&manager, &graph).unwrap(),
+                    "{name}, {writes} writes"
+                );
+                assert_eq!(reads, writes + 1, "{name}");
+            }
         }
     }
 

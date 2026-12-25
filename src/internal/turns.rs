@@ -49,6 +49,11 @@ impl GraphTurns {
             graphs,
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn is_taken(&self, graph: TermId) -> bool {
+        lock(&self.busy).contains(&graph)
+    }
 }
 
 impl Drop for GraphTurn {

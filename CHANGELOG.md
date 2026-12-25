@@ -122,6 +122,9 @@ All notable changes to Craqle are documented here.
   `plan_rocrate_document_checked` refuse with `SyncInputRejected` what `merge_batch` rejects for its
   content, such as an address with a space, an invalid language tag or a term of more than 4 MiB.
   Before, the plan succeeded and every later merge of it failed.
+- `export_rocrate` and `export_rocrate_summary` show one state of the graph. If a write came in
+  between, an export could show the new title with the old list of files. An export now reads again
+  if the graph changed meanwhile. After three tries it lets the writers of the graph wait once.
 - A change is no longer lost for the text search. If a pass ran at the moment at which a change was
   stored, it could index the earlier text and note the change as done. The search then showed the
   earlier text, missed a new document or still found a removed text, until the document changed
