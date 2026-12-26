@@ -5268,6 +5268,65 @@ mod tests {
         assert_eq!(run(60).unwrap(), 1);
     }
 
+    /// Small default store budgets, such as the 4 GiB fallback or minimum store size, still admit
+    /// selective RDF candidate restrictions instead of hitting the FTS match limit.
+    #[test]
+    #[cfg(feature = "search")]
+    fn candidates_small_budget() {
+        for store_mib in [96_u64, 27] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(GraphStore::open(directory.path()).unwrap());
+            let budget = crate::MemoryBudget::new(4 << 30, store_mib << 20);
+            let search = Arc::new(SearchIndex::memory_with_budget(budget).unwrap());
+            let engine = SparqlEngine::new(store.clone(), search.clone());
+            let graph = GraphId::new("urn:small");
+            let iri = |value: &str| EncodedTerm::from_named_node(&NamedNode::new_unchecked(value));
+            insert_quad(&store, &graph, "urn:s:one", "urn:kind", iri("urn:single"));
+            insert_quad(&store, &graph, "urn:s:one", "urn:kind", iri("urn:wanted"));
+            insert_quad(&store, &graph, "urn:s:two", "urn:kind", iri("urn:wanted"));
+            settle_diagnostics(&store, &graph);
+
+            search
+                .index_resource(graph.as_str(), "urn:s:one", Some("needle"))
+                .unwrap();
+            search
+                .index_resource(graph.as_str(), "urn:s:two", Some("needle"))
+                .unwrap();
+            for index in 0..10_000 {
+                search
+                    .index_resource(
+                        graph.as_str(),
+                        &format!("urn:s:off:{index}"),
+                        Some("needle"),
+                    )
+                    .unwrap();
+            }
+            search.commit().unwrap();
+
+            let text = "SELECT ?g ?s WHERE { SERVICE <urn:craqle:fts> { ?s <urn:craqle:fts:query> \"needle\" ; <urn:craqle:fts:graph> ?g ; <urn:craqle:fts:complete> true } GRAPH ?g { ?s <urn:kind> <urn:wanted> } }";
+            let mut options = QueryOptions::results_only();
+            options.limits.max_intermediate_rows = 50;
+            options.limits.deadline = None;
+            for (kind, count) in [
+                ("<urn:single>", 1),
+                ("<urn:wanted>", 2),
+                ("<urn:missing>", 0),
+            ] {
+                let query = text.replace("<urn:wanted>", kind);
+                let (_, result) = engine
+                    .query_with_options(
+                        QueryRun {
+                            sparql: &query,
+                            options: &options,
+                        },
+                        &|_: &StoreReadSnapshot, _: &GraphId| true,
+                    )
+                    .unwrap();
+                assert_eq!(solution_rows(result.results).len(), count);
+            }
+        }
+    }
+
     #[test]
     #[cfg(feature = "search")]
     fn recheck_budget_caches() {

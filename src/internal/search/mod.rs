@@ -23,7 +23,8 @@ use tantivy::directory::error::OpenReadError;
 use tantivy::index::SegmentId;
 use tantivy::query::{
     AllQuery, Bm25StatisticsProvider as _, Bm25Weight, BooleanQuery, BoostQuery, ConstScoreQuery,
-    EnableScoring, Explanation, Occur, Query, QueryParser, Scorer, TermQuery, TermSetQuery, Weight,
+    EmptyQuery, EnableScoring, Explanation, Occur, Query, QueryParser, Scorer, TermQuery,
+    TermSetQuery, Weight,
 };
 use tantivy::schema::{
     FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder, TEXT,
@@ -2512,20 +2513,15 @@ impl SearchIndex {
             && let Some(subjects) = prepare()?
         {
             (req.check)()?;
-            let bytes = candidate_bytes(&subjects).saturating_add(bitset_bytes(&view.searcher));
             let limit = req.limit.min(crate::MAX_SEARCH_LIMIT);
             // Postings frequency is a whole-index count that could span graphs this caller
             // cannot see, so admission relies only on the already-authorized candidate set.
-            let admitted = bytes <= self.query_bytes() / 4 && subjects.len() <= limit;
-            if admitted {
+            if subjects.len() <= limit
+                && let Some(filter) = self.candidate_query(&view.searcher, &subjects)
+            {
                 query = Box::new(BooleanQuery::new(vec![
                     (Occur::Must, query),
-                    (
-                        Occur::Must,
-                        Box::new(TermSetQuery::new(subjects.iter().map(|subject| {
-                            Term::from_field_bytes(self.f_subject_key, &name_hash(subject))
-                        }))),
-                    ),
+                    (Occur::Must, filter),
                 ]));
             }
         }
@@ -2743,6 +2739,42 @@ impl SearchIndex {
                 .then_with(|| left.subject_iri.cmp(&right.subject_iri))
         });
         Ok(hits)
+    }
+
+    /// Builds a subject restriction within the candidate budget. Small sets use plain term queries
+    /// to avoid the FST builder and segment bitset of `TermSetQuery`.
+    fn candidate_query(&self, searcher: &Searcher, subjects: &[String]) -> Option<Box<dyn Query>> {
+        const SMALL_UNION: usize = 64;
+        const MAX_UNION: usize = 512;
+        const TERM_BYTES: usize = 2_048;
+
+        let budget = self.query_bytes() / 4;
+        if subjects.is_empty() {
+            return Some(Box::new(EmptyQuery));
+        }
+        let term = |subject: &str| Term::from_field_bytes(self.f_subject_key, &name_hash(subject));
+        let union_bytes = subjects.len().saturating_mul(TERM_BYTES);
+        let set_bytes = candidate_bytes(subjects).saturating_add(bitset_bytes(searcher));
+        let prefer_union =
+            subjects.len() <= SMALL_UNION || (subjects.len() <= MAX_UNION && set_bytes > budget);
+        if prefer_union && union_bytes <= budget {
+            return Some(match subjects {
+                [only] => Box::new(TermQuery::new(term(only), IndexRecordOption::Basic)),
+                many => Box::new(BooleanQuery::new(
+                    many.iter()
+                        .map(|subject| {
+                            let query = TermQuery::new(term(subject), IndexRecordOption::Basic);
+                            (Occur::Should, Box::new(query) as Box<dyn Query>)
+                        })
+                        .collect(),
+                )),
+            });
+        }
+        (set_bytes <= budget).then(|| {
+            Box::new(TermSetQuery::new(
+                subjects.iter().map(|subject| term(subject)),
+            )) as Box<dyn Query>
+        })
     }
 
     /// Collects eligible documents without scoring, failing once they outgrow the budget.
