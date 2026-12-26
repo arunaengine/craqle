@@ -1205,7 +1205,7 @@ impl<S: irokle::Storage> IrokleGraphSync<S> {
                 return self.bind_topic(store, GraphTopic { graph, topic_id }, guarded);
             }
 
-            let actor_id = irokle::actor_id_for(topic_id, self.node.peer_id());
+            let actor_id = self.node.own_actor(topic_id);
             let genesis = TopicGenesis {
                 event_type_id: CraqleGraphEvent::TYPE_ID.to_owned(),
                 initial_peers: self.options.initial_peers.clone(),
@@ -1303,7 +1303,7 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
         mut tagged: TaggedGraphPolicy,
     ) -> SyncResult<EventRecord<CraqleGraphEvent>> {
         let topic = self.open_graph_topic(store, graph)?;
-        tagged.tag.actor = actor_from_irokle(irokle::actor_id_for(topic.id(), self.node.peer_id()));
+        tagged.tag.actor = actor_from_irokle(self.node.own_actor(topic.id()));
         Ok(topic.publish_with(
             CraqleGraphEvent::Policy {
                 graph: graph.clone(),
@@ -1413,7 +1413,7 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
             if let Some(topic_id) = self.bind_existing_topic(store, graph)? {
                 return Ok(topic_id);
             }
-            let actor_id = irokle::actor_id_for(topic_id, self.node.peer_id());
+            let actor_id = self.node.own_actor(topic_id);
             let genesis = TopicGenesis {
                 event_type_id: CraqleGraphEvent::TYPE_ID.to_owned(),
                 initial_peers: initial_peers.clone(),
@@ -1735,7 +1735,7 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
             clock: view.clock,
             epoch: view.epoch,
             genesis: view.state.genesis,
-            local: irokle::actor_id_for(topic_id, self.node.peer_id()),
+            local: self.node.own_actor(topic_id),
         })
     }
 
@@ -1946,7 +1946,7 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
             target: Some(view.clock),
         };
         let mut cursor = Some(encode_topic_cursor(&initial)?);
-        let local = irokle::actor_id_for(topic, self.node.peer_id());
+        let local = self.node.peer_id();
         loop {
             let catchup = self.topic_records_since(topic, cursor.as_deref())?;
             let TopicCatchup {
@@ -1958,7 +1958,7 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
                 match record {
                     // A peer record may reuse the id; only this node's record is the prepared one.
                     TopicRecord::Event(record)
-                        if record.meta.actor_id == local
+                        if record.meta.actor_id.belongs_to(topic, local)
                             && matches!(
                                 &record.event,
                                 CraqleGraphEvent::Mutation { id, .. }
@@ -1969,7 +1969,9 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
                         return Ok(Some(record.clone()));
                     }
                     // Only this node publishes its prepared mutation, so peer rejections cannot hide it.
-                    TopicRecord::Rejected(record) if record.meta.actor_id == local => {
+                    TopicRecord::Rejected(record)
+                        if record.meta.actor_id.belongs_to(topic, local) =>
+                    {
                         return Err(CraqleSyncError::InvalidEvent(format!(
                             "prepared mutation search reached rejected record {}",
                             record.meta.op_id
@@ -2041,7 +2043,10 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
         topic_id: irokle::TopicId,
         record: &EventRecord<CraqleGraphEvent>,
     ) -> bool {
-        record.meta.actor_id == irokle::actor_id_for(topic_id, self.node.peer_id())
+        record
+            .meta
+            .actor_id
+            .belongs_to(topic_id, self.node.peer_id())
     }
 
     fn add_peer(
