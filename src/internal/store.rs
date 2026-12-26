@@ -949,6 +949,7 @@ impl Drop for RebuildHook<'_> {
 pub(crate) enum BindingPhase {
     AfterKeys,
     StagePending,
+    BeforeJudged,
 }
 
 #[cfg(all(test, feature = "shacl-core"))]
@@ -9408,6 +9409,31 @@ impl GraphStore {
             return Ok(());
         };
         batch.remove(&self.graphs, shacl_pending_key(data_graph));
+        Ok(())
+    }
+
+    /// Drops the pending mark when no other active binding of `data_graph` still waits.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn clear_idle_pending(
+        &self,
+        batch: &mut WriteBatch,
+        data_graph: &GraphId,
+        skip_shapes: &GraphId,
+    ) -> Result<()> {
+        if !self.shacl_graph_pending(data_graph)? {
+            return Ok(());
+        }
+        let still_pending = self
+            .shacl_binding_statuses(data_graph)?
+            .into_iter()
+            .any(|status| {
+                status.binding.shapes_graph != *skip_shapes
+                    && status.binding.policy != crate::shacl::ShaclWritePolicy::Disabled
+                    && status.state == crate::shacl::ShaclValidationState::Pending
+            });
+        if !still_pending {
+            self.stage_shacl_settled(batch, data_graph)?;
+        }
         Ok(())
     }
 

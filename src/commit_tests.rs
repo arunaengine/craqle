@@ -745,6 +745,7 @@ pub(crate) mod rules {
                 .unwrap()
                 .is_empty()
         );
+        assert!(node.pending_shacl_queue().unwrap().is_empty());
     }
 
     /// Deleting a shapes graph while its binding is removed must not fail as damaged storage.
@@ -848,6 +849,92 @@ pub(crate) mod rules {
         drop(hook);
 
         assert!(!node.contains_graph(&shapes).unwrap());
+    }
+
+    /// Removing a binding right after a snapshot clears its pending mark and completes the receipt.
+    #[test]
+    fn unbind_clears_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:mark:data");
+        let shapes = GraphId::new("urn:test:mark:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let mut snapshot = node.graph_snapshot(&shapes).unwrap();
+        let dot = Dot {
+            actor: ActorId::from_bytes([8; 32]),
+            counter: 1,
+        };
+        snapshot.clock.advance(dot.actor, dot.counter);
+        snapshot.quads.push(SnapshotQuadState {
+            subject: EncodedTerm("<urn:test:extra>".to_owned()),
+            predicate: EncodedTerm("<urn:test:is>".to_owned()),
+            object: EncodedTerm("<urn:test:here>".to_owned()),
+            dots: vec![dot],
+        });
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let pending_after = Arc::new(AtomicBool::new(true));
+        let hook_node = Arc::clone(&node);
+        let hook_data = data.clone();
+        let hook_shapes = shapes.clone();
+        let hook_pending = Arc::clone(&pending_after);
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::BeforeJudged && !fired.swap(true, Ordering::SeqCst) {
+                hook_node
+                    .unbind_shacl(&AllowAllAuthorizer, &hook_data, &hook_shapes)
+                    .unwrap();
+                let pending = hook_node.store.shacl_graph_pending(&hook_data).unwrap();
+                hook_pending.store(pending, Ordering::SeqCst);
+            }
+        }));
+        let installed = node.replication.install_with_receipt(&snapshot).unwrap();
+        drop(hook);
+
+        assert!(!pending_after.load(Ordering::SeqCst));
+        assert!(!node.store.shacl_graph_pending(&data).unwrap());
+        assert!(node.pending_shacl_queue().unwrap().is_empty());
+        assert_eq!(
+            installed.receipt.unwrap().repairs.shacl,
+            RepairOutcome::Complete
+        );
+
+        let other_data = GraphId::new("urn:test:mark:other");
+        let first_shapes = GraphId::new("urn:test:mark:first");
+        let second_shapes = GraphId::new("urn:test:mark:second");
+        let initial = insert(
+            &other_data,
+            ["urn:test:focus", "urn:test:value", "urn:test:one"],
+        );
+        node.apply_unchecked(&other_data, vec![initial]).unwrap();
+        node.apply_unchecked(&first_shapes, shape(&first_shapes))
+            .unwrap();
+        node.apply_unchecked(&second_shapes, shape(&second_shapes))
+            .unwrap();
+        let first_rule = binding(&other_data, &first_shapes, false);
+        let second_rule = binding(&other_data, &second_shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &first_rule).unwrap();
+        node.bind_shacl(&AllowAllAuthorizer, &second_rule).unwrap();
+
+        node.replication.arm_settle_failure();
+        let added = insert(
+            &other_data,
+            ["urn:test:focus", "urn:test:value", "urn:test:two"],
+        );
+        node.apply_unchecked(&other_data, vec![added]).unwrap();
+        assert!(node.store.shacl_graph_pending(&other_data).unwrap());
+
+        node.unbind_shacl(&AllowAllAuthorizer, &other_data, &first_shapes)
+            .unwrap();
+        assert!(node.store.shacl_graph_pending(&other_data).unwrap());
+
+        node.bind_shacl(&AllowAllAuthorizer, &second_rule).unwrap();
+        assert!(!node.store.shacl_graph_pending(&other_data).unwrap());
+        assert!(node.pending_shacl_queue().unwrap().is_empty());
     }
 }
 

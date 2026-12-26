@@ -696,6 +696,9 @@ impl ReplicationEngine {
     /// The graphs that the rules in `graph` judge now, while no binding comes or goes.
     #[cfg(feature = "shacl-core")]
     fn judged_graphs(&self, graph: &GraphId) -> crate::store::Result<Vec<GraphId>> {
+        #[cfg(test)]
+        self.store
+            .run_binding_hook(crate::store::BindingPhase::BeforeJudged);
         let _binding_guard = self.store.binding_read()?;
         self.store.affected_shacl_graphs(graph)
     }
@@ -3320,8 +3323,13 @@ impl ReplicationEngine {
             });
         } else if applied {
             let settled = self.settle_current_post(graph);
-            // A graph that was bound to these rules meanwhile is judged too.
-            let judged = self.judged_graphs(graph).and_then(|judged| {
+            // Settle both graphs queued at commit and any bound to these rules meanwhile.
+            let judged = self.judged_graphs(graph).and_then(|mut judged| {
+                for item in &repair_graphs {
+                    if !judged.contains(item) {
+                        judged.push(item.clone());
+                    }
+                }
                 self.settle_shacl_graphs(&judged, (!settled).then_some(graph));
                 self.complete_shacl(id, settled)
             });
