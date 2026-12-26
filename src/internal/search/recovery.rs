@@ -962,7 +962,7 @@ fn staged_graphs_wait() {
 fn staged_bytes_counted() {
     let held = |index: &SearchIndex| {
         let sources = index.stage_sources.lock().unwrap();
-        let bytes = sources.by_generation.values().map(|source| source.bytes);
+        let bytes = sources.by_generation.values().map(StageRead::bytes);
         assert_eq!(sources.bytes, bytes.sum::<usize>());
         sources.by_generation.len()
     };
@@ -988,9 +988,9 @@ fn staged_bytes_counted() {
         }
         {
             let mut sources = index.stage_sources.lock().unwrap();
-            let (generation, source) = sources.by_generation.iter().next().unwrap();
-            let (generation, source) = (*generation, source.clone());
-            sources.insert(generation, source);
+            let (generation, read) = sources.by_generation.iter().next().unwrap();
+            let (generation, read) = (*generation, read.clone());
+            sources.insert(generation, read);
         }
         held(&index);
         if reopened {
@@ -2147,6 +2147,54 @@ fn cursors_share_commit() {
         store.database().sequence().unwrap() - before
     };
     assert_eq!((commits(2), commits(50)), (1, 1));
+}
+
+/// A graph that is read as a whole holds no state of the store while the index is committed. If the
+/// commit fails, it is read again.
+#[test]
+fn stage_lets_go() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 1, 3);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    let control = DrainControl::default();
+    let (target, _) = store.ensure_reindex(&graphs[0]).unwrap();
+    let work = GraphWork {
+        store: &store,
+        graph: &graphs[0],
+        control: &control,
+        byte_limit: index.work_bytes(),
+    };
+    let stage = || {
+        let bound = StageBound {
+            target,
+            subjects: 10,
+        };
+        index.stage_page(&work, bound).unwrap()
+    };
+    let commit = |fails: bool| {
+        let StagePage::Applied { job, subjects, .. } = stage() else {
+            panic!("the graph has to be read");
+        };
+        assert_eq!(subjects, 3);
+        let sources = index.stage_sources.lock().unwrap();
+        let read = sources.by_generation.get(&job.generation);
+        assert!(matches!(read, Some(StageRead::Whole { .. })));
+        drop(sources);
+        index.hooks.commit_failure.store(fails, Ordering::SeqCst);
+        index.commit_stages(StagedJobs {
+            store: &store,
+            control: &control,
+            jobs: &[job],
+        })
+    };
+    assert!(commit(true).is_err());
+    commit(false).unwrap();
+    assert!(matches!(stage(), StagePage::Covered(_)));
+    for subject in 0..3 {
+        let hits = index.search(&format!("rebuildneedle{subject}"), 10);
+        assert_eq!(hits.unwrap().len(), 1);
+    }
 }
 
 /// Drains until a pass fails, then reports which graphs have a stored stage cursor.
