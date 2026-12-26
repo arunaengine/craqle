@@ -37,7 +37,7 @@ shacl-core = [
 blake3 = "=1.8.9"
 chrono = { version = "0.4.46", features = ["serde"] }
 commonstorage = { version = "0.1.0", features = ["fjall"] }
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "96ac409cd6eaef5aa0952a1aef685ab463502d70", features = [
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "daa5b3deb2bcb860672cd19356337322b925a530", features = [
     "fjall",
 ] }
 oxrdf = { version = "0.3.6", features = ["rdf-12", "serde"] }
@@ -431,3 +431,6 @@ harness = false
 name = "text_prototype"
 path = "benches/text/tests.rs"
 required-features = ["search"]
+
+[patch.crates-io]
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "fc7fa7a7f39ce6d2e14e03af7d028b3195f1c2b5" }
