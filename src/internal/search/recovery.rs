@@ -2150,7 +2150,7 @@ fn cursors_share_commit() {
 }
 
 /// A graph that is read as a whole holds no state of the store while the index is committed. If the
-/// commit fails, it is read again.
+/// commit fails, it is read again as another generation, so that no two states are mixed.
 #[test]
 fn stage_lets_go() {
     let dir = tempdir().unwrap();
@@ -2181,15 +2181,20 @@ fn stage_lets_go() {
         let read = sources.by_generation.get(&job.generation);
         assert!(matches!(read, Some(StageRead::Whole { .. })));
         drop(sources);
+        let generation = job.generation;
         index.hooks.commit_failure.store(fails, Ordering::SeqCst);
-        index.commit_stages(StagedJobs {
+        let staged = index.commit_stages(StagedJobs {
             store: &store,
             control: &control,
             jobs: &[job],
-        })
+        });
+        (generation, staged)
     };
-    assert!(commit(true).is_err());
-    commit(false).unwrap();
+    let (failed, staged) = commit(true);
+    assert!(staged.is_err());
+    let (generation, staged) = commit(false);
+    staged.unwrap();
+    assert_ne!(generation, failed);
     assert!(matches!(stage(), StagePage::Covered(_)));
     for subject in 0..3 {
         let hits = index.search(&format!("rebuildneedle{subject}"), 10);
@@ -2544,6 +2549,7 @@ fn sweep_keeps_staged() {
             graph: staged.clone(),
             target: store.current_dirty_token(),
             session: index.session,
+            anew: false,
         })
         .unwrap();
     write_raw(

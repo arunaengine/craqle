@@ -81,6 +81,8 @@ pub(crate) struct StageRequest {
     pub(crate) graph: GraphId,
     pub(crate) target: u64,
     pub(crate) session: [u8; 16],
+    /// Gives up the stored stage, whatever it is.
+    pub(crate) anew: bool,
 }
 
 #[derive(Clone, Debug)]
