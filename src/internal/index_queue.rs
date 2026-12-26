@@ -2,7 +2,7 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,14 +79,14 @@ struct OpenRows {
     /// a change takes its number while it has the turn of the graph.
     last: u64,
     graphs: BTreeMap<u64, TermId>,
-    /// How many of them each graph has.
-    counts: HashMap<TermId, usize>,
+    /// Open row numbers of each graph.
+    by_graph: HashMap<TermId, BTreeSet<u64>>,
 }
 
 impl OpenRows {
     fn insert(&mut self, number: u64, graph: TermId) {
         if self.graphs.insert(number, graph).is_none() {
-            *self.counts.entry(graph).or_default() += 1;
+            self.by_graph.entry(graph).or_default().insert(number);
         }
     }
 
@@ -94,10 +94,10 @@ impl OpenRows {
         let Some(graph) = self.graphs.remove(&number) else {
             return;
         };
-        if let Some(count) = self.counts.get_mut(&graph) {
-            *count -= 1;
-            if *count == 0 {
-                self.counts.remove(&graph);
+        if let Some(numbers) = self.by_graph.get_mut(&graph) {
+            numbers.remove(&number);
+            if numbers.is_empty() {
+                self.by_graph.remove(&graph);
             }
         }
     }
@@ -107,9 +107,8 @@ impl OpenRows {
 #[derive(Clone, Copy)]
 pub(super) struct GraphQueue {
     graph: TermId,
-    waits: bool,
-    /// Rows with a higher number came later and have to be looked up.
-    last: u64,
+    /// No row of `graph` below this number waits in a snapshot opened afterwards.
+    first: u64,
 }
 
 /// The queue rows of one commit and how much they hold.
@@ -212,11 +211,12 @@ impl Follower {
 
     fn graph_queue(&self, graph: TermId) -> GraphQueue {
         let rows = self.rows();
-        GraphQueue {
-            graph,
-            waits: rows.counts.contains_key(&graph),
-            last: rows.last,
-        }
+        let first = rows
+            .by_graph
+            .get(&graph)
+            .and_then(|numbers| numbers.first().copied())
+            .unwrap_or(rows.last + 1);
+        GraphQueue { graph, first }
     }
 
     /// Takes note of a commit that the index lacks and has the worker settle it.
@@ -469,13 +469,7 @@ impl GraphStore {
         let Some(queue) = view.queue else {
             return self.queue_waits(view);
         };
-        if queue.waits {
-            return Ok(true);
-        }
-        for row in view
-            .snapshot
-            .range(&self.qv2_meta, rows_from(queue.last + 1))
-        {
+        for row in view.snapshot.range(&self.qv2_meta, rows_from(queue.first)) {
             if queue_graph(&row.key()?) == Some(queue.graph) {
                 return Ok(true);
             }
@@ -1576,5 +1570,26 @@ mod tests {
         );
         assert!(report.unwrap().valid);
         assert_covered(&store, 2);
+    }
+
+    /// An open row in memory that is already gone from the snapshot does not block its index.
+    #[test]
+    fn open_row_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = GraphStore::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:queue:absent");
+        store.create_graph(&graph).unwrap();
+        store.catch_up_index().unwrap();
+        let graph_id = store
+            .lookup_term(&crate::core::EncodedTerm::from_named_node(&graph.0))
+            .unwrap()
+            .unwrap();
+        let row = store.follower.open_row(graph_id);
+        let view = store.graph_view(graph_id);
+        assert!(!store.view_waits(&view).unwrap());
+        assert!(view.query_index_admission(&store).unwrap().trusted);
+        let mut closed = QueuedRows::default();
+        closed.push(row);
+        store.follower.close_rows(&closed);
     }
 }
