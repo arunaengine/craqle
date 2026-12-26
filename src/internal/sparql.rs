@@ -4164,6 +4164,14 @@ fn map_eval_error(error: QueryEvaluationError, clock: &RequestClock) -> SparqlEr
             };
             error.clone().into()
         }
+        // A read that failed, or an index that is behind, says nothing about the query.
+        QueryEvaluationError::Dataset(error) => {
+            match error.downcast::<StoreDatasetError>().map(|error| *error) {
+                Ok(StoreDatasetError::Store(error)) => error.into(),
+                Ok(error) => SparqlError::Evaluation(error.to_string()),
+                Err(error) => SparqlError::Evaluation(error.to_string()),
+            }
+        }
         error => SparqlError::Evaluation(error.to_string()),
     }
 }
