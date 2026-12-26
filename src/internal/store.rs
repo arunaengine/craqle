@@ -11664,6 +11664,7 @@ impl GraphStore {
             return Err(StoreError::GraphNotFound(req.graph.to_string()));
         }
         if let Some(stored) = self.stored_search_stage(&req.graph)?
+            && !req.anew
             && stored.format == SEARCH_META_FORMAT
             && stored.index_id == req.index_id
             && stored.job.target == req.target
@@ -14074,6 +14075,7 @@ mod tests {
                 graph: graph.clone(),
                 target: 4,
                 session: [1; 16],
+                anew: false,
             })
             .unwrap();
         let second = store
@@ -14082,6 +14084,7 @@ mod tests {
                 graph: graph.clone(),
                 target: 4,
                 session: [2; 16],
+                anew: false,
             })
             .unwrap();
         assert_ne!(first.generation, second.generation);
@@ -14107,6 +14110,7 @@ mod tests {
                 graph,
                 target: 4,
                 session: [3; 16],
+                anew: false,
             })
             .unwrap();
         assert_eq!(reused.generation, second.generation);

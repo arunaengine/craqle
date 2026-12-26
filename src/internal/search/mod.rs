@@ -753,12 +753,17 @@ impl StageSources {
         self.bytes -= read.map_or(0, |read| read.bytes());
     }
 
-    /// How far the graph of a stored job is read. After a failed commit the job is behind a graph
-    /// that was read as a whole, so it has to be read again.
+    /// How far the graph of a stored job is read, or `None` if its stage was given up.
     fn read(&self, job: &StageJob) -> Option<StageRead> {
         let read = self.by_generation.get(&job.generation)?;
-        let behind = matches!(read, StageRead::Whole { last, .. } if job.cursor != Some(*last));
-        (!behind).then(|| read.clone())
+        (!self.is_behind(job)).then(|| read.clone())
+    }
+
+    /// Whether the commit failed after which the job would have come to the end of its graph. The
+    /// state is gone that its next documents would have to come from.
+    fn is_behind(&self, job: &StageJob) -> bool {
+        let read = self.by_generation.get(&job.generation);
+        matches!(read, Some(StageRead::Whole { last, .. }) if job.cursor != Some(*last))
     }
 }
 
@@ -3962,17 +3967,21 @@ impl SearchIndex {
             return Ok(StagePage::Covered(target));
         };
         // A stage whose source is gone was given up, and what it applied must not be published.
-        let resumed = prior.as_ref().filter(|job| {
+        let (resumed, anew) = {
             let sources = self.stage_sources.lock();
             let sources = sources.unwrap_or_else(PoisonError::into_inner);
-            job.complete || sources.read(job).is_some()
-        });
-        let stage_target = resumed.map_or(target, |job| job.target);
+            let resumed = (prior.as_ref())
+                .filter(|job| job.complete || sources.read(job).is_some())
+                .map(|job| job.target);
+            let behind = |job: &StageJob| !job.complete && sources.is_behind(job);
+            (resumed, prior.as_ref().is_some_and(behind))
+        };
         let mut job = work.store.begin_search_stage(&StageRequest {
             index_id: self.index_id,
             graph: work.graph.clone(),
-            target: stage_target,
+            target: resumed.unwrap_or(target),
             session: self.session,
+            anew,
         })?;
         if let Some(prior) = prior.filter(|prior| prior.generation != job.generation) {
             self.stage_sources
