@@ -1313,7 +1313,7 @@ impl ReplicationEngine {
         };
         let digest = encoded_digest(&tombstone)?;
         #[cfg(feature = "shacl-core")]
-        let repair_graphs = self.store.affected_shacl_graphs(graph)?;
+        let repair_graphs = self.judged_graphs(graph)?;
         #[cfg(not(feature = "shacl-core"))]
         let repair_graphs = Vec::new();
 
@@ -1398,7 +1398,7 @@ impl ReplicationEngine {
         }
         let digest = encoded_digest(tombstone)?;
         #[cfg(feature = "shacl-core")]
-        let repair_graphs = self.store.affected_shacl_graphs(&tombstone.graph)?;
+        let repair_graphs = self.judged_graphs(&tombstone.graph)?;
         #[cfg(not(feature = "shacl-core"))]
         let repair_graphs = Vec::new();
         let receipt = crate::sync::MutationReceipt {

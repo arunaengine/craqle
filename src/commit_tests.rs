@@ -461,11 +461,12 @@ fn receipt_awaits_index() {
 pub(crate) mod rules {
     use super::{TYPE, insert, open_node};
     use crate::store::BindingPhase;
+    use crate::sync::CraqleGraphEvent;
     use crate::{
-        ActorId, AllowAllAuthorizer, CraqleError, Dot, EncodedTerm, GraphId, GraphReplicaSnapshot,
-        MaterializedQuadChange, MutationId, ReconcileRequest, ReconcileSource, RepairMode,
-        RepairOutcome, ShaclBinding, ShaclBindingOptions, ShaclError, ShaclValidationState,
-        ShaclWritePolicy, SnapshotQuadState,
+        ActorId, AllowAllAuthorizer, CraqleError, Dot, EncodedTerm, EventId, GraphId,
+        GraphReplicaSnapshot, GraphTombstone, MaterializedQuadChange, MutationId, ReconcileRequest,
+        ReconcileSource, RepairMode, RepairOutcome, ShaclBinding, ShaclBindingOptions, ShaclError,
+        ShaclValidationState, ShaclWritePolicy, SnapshotQuadState, VectorClock,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex, mpsc};
@@ -744,6 +745,109 @@ pub(crate) mod rules {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Deleting a shapes graph while its binding is removed must not fail as damaged storage.
+    #[test]
+    fn delete_survives_unbind() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:del:data");
+        let shapes = GraphId::new("urn:test:del:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::AfterKeys && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let unbind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                node.unbind_shacl(&AllowAllAuthorizer, data, shapes)
+                    .unwrap();
+                let _ = tx_out.send(());
+            });
+            node.delete_graph(&AllowAllAuthorizer, shapes).unwrap();
+            unbind.join().unwrap();
+        });
+        drop(hook);
+
+        assert!(!node.contains_graph(&shapes).unwrap());
+    }
+
+    /// Applying a replicated delete record while its binding is removed must not fail as damage.
+    #[test]
+    fn tombstone_survives_unbind() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:tomb:data");
+        let shapes = GraphId::new("urn:test:tomb:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let actor = ActorId::from_bytes([7; 32]);
+        let mut clock = VectorClock::default();
+        clock.advance(actor, 1);
+        let tombstone = GraphTombstone {
+            graph: shapes.clone(),
+            delete_event: EventId::graph_delete(&shapes, actor, &clock),
+            delete_actor: actor,
+            delete_clock: clock,
+        };
+        let record = irokle::reducer::EventRecord {
+            event: CraqleGraphEvent::GraphDeleted { tombstone },
+            meta: irokle::reducer::OpMeta {
+                op_id: irokle::OpId::from_bytes([7; 32]),
+                actor_id: irokle::ActorId::from_bytes([7; 32]),
+                actor_seq: 1,
+                observed_clock: irokle::ActorClock::default(),
+            },
+        };
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::AfterKeys && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let unbind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                node.unbind_shacl(&AllowAllAuthorizer, data, shapes)
+                    .unwrap();
+                let _ = tx_out.send(());
+            });
+            node.replication.apply_delete_record(&record).unwrap();
+            unbind.join().unwrap();
+        });
+        drop(hook);
+
+        assert!(!node.contains_graph(&shapes).unwrap());
     }
 }
 

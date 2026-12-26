@@ -947,6 +947,7 @@ impl Drop for RebuildHook<'_> {
 #[cfg(all(test, feature = "shacl-core"))]
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum BindingPhase {
+    AfterKeys,
     StagePending,
 }
 
@@ -9285,7 +9286,10 @@ impl GraphStore {
             return Ok(Vec::new());
         };
         let mut graphs = Vec::new();
-        for key in self.binding_keys(changed_graph)? {
+        let keys = self.binding_keys(changed_graph)?;
+        #[cfg(test)]
+        self.run_binding_hook(BindingPhase::AfterKeys);
+        for key in keys {
             let Some(value) = self.graphs.get(key)? else {
                 return Err(StoreError::InvalidEncoding {
                     context: "SHACL reverse binding key",
