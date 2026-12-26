@@ -713,23 +713,52 @@ struct StageSource {
     bytes: usize,
 }
 
+/// How far a staged graph is read. It counts the same room until it is published.
+#[derive(Clone)]
+enum StageRead {
+    Open(Arc<StageSource>),
+    /// All subjects up to this last one are applied. The state of the store is let go, as the
+    /// commit of the index can take long and an old state keeps the store from tidying up.
+    Whole {
+        last: [u8; 64],
+        bytes: usize,
+    },
+}
+
+impl StageRead {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Open(source) => source.bytes,
+            Self::Whole { bytes, .. } => *bytes,
+        }
+    }
+}
+
 /// The sources of all staged graphs and the sum of their bytes, which each further graph asks for.
 #[derive(Default)]
 struct StageSources {
-    by_generation: HashMap<GenerationId, Arc<StageSource>>,
+    by_generation: HashMap<GenerationId, StageRead>,
     bytes: usize,
 }
 
 impl StageSources {
-    fn insert(&mut self, generation: GenerationId, source: Arc<StageSource>) {
+    fn insert(&mut self, generation: GenerationId, read: StageRead) {
         self.remove(&generation);
-        self.bytes = self.bytes.saturating_add(source.bytes);
-        self.by_generation.insert(generation, source);
+        self.bytes = self.bytes.saturating_add(read.bytes());
+        self.by_generation.insert(generation, read);
     }
 
     fn remove(&mut self, generation: &GenerationId) {
-        let source = self.by_generation.remove(generation);
-        self.bytes -= source.map_or(0, |source| source.bytes);
+        let read = self.by_generation.remove(generation);
+        self.bytes -= read.map_or(0, |read| read.bytes());
+    }
+
+    /// How far the graph of a stored job is read. After a failed commit the job is behind a graph
+    /// that was read as a whole, so it has to be read again.
+    fn read(&self, job: &StageJob) -> Option<StageRead> {
+        let read = self.by_generation.get(&job.generation)?;
+        let behind = matches!(read, StageRead::Whole { last, .. } if job.cursor != Some(*last));
+        (!behind).then(|| read.clone())
     }
 }
 
@@ -3936,7 +3965,7 @@ impl SearchIndex {
         let resumed = prior.as_ref().filter(|job| {
             let sources = self.stage_sources.lock();
             let sources = sources.unwrap_or_else(PoisonError::into_inner);
-            job.complete || sources.by_generation.contains_key(&job.generation)
+            job.complete || sources.read(job).is_some()
         });
         let stage_target = resumed.map_or(target, |job| job.target);
         let mut job = work.store.begin_search_stage(&StageRequest {
@@ -3965,10 +3994,11 @@ impl SearchIndex {
                 .stage_sources
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            sources.by_generation.get(&job.generation).cloned()
+            sources.read(&job)
         };
         let source = match source {
-            Some(source) => source,
+            Some(StageRead::Open(source)) => source,
+            Some(StageRead::Whole { .. }) => return self.finish_stage(work, job),
             None => {
                 let snapshot = work.store.search_snapshot();
                 let mut sources = self
@@ -4020,7 +4050,7 @@ impl SearchIndex {
                     orphaned,
                     bytes,
                 });
-                sources.insert(job.generation, source.clone());
+                sources.insert(job.generation, StageRead::Open(source.clone()));
                 source
             }
         };
@@ -4042,15 +4072,17 @@ impl SearchIndex {
                 });
             }
             let Some(quad) = page.entries.first().copied() else {
-                if subjects > 0 {
-                    break;
+                if subjects == 0 {
+                    return self.finish_stage(work, job);
                 }
-                job.complete = true;
-                work.store.finish_search_stage(&job)?;
-                #[cfg(test)]
-                self.hooks.stage.run();
-                self.check_cancel(work.control)?;
-                return self.switch_stage(work.store, &job);
+                if let Some(last) = job.cursor {
+                    let bytes = source.bytes;
+                    self.stage_sources
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(job.generation, StageRead::Whole { last, bytes });
+                }
+                break;
             };
 
             let prepared = self.prepare_stage(StageSubject {
@@ -4082,6 +4114,16 @@ impl SearchIndex {
             subjects,
             indexed,
         })
+    }
+
+    /// Publishes a graph whose subjects are all applied and committed.
+    fn finish_stage(&self, work: &GraphWork<'_>, mut job: StageJob) -> Result<StagePage> {
+        job.complete = true;
+        work.store.finish_search_stage(&job)?;
+        #[cfg(test)]
+        self.hooks.stage.run();
+        self.check_cancel(work.control)?;
+        self.switch_stage(work.store, &job)
     }
 
     fn switch_stage(&self, store: &GraphStore, job: &StageJob) -> Result<StagePage> {
