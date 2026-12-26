@@ -460,11 +460,17 @@ fn receipt_awaits_index() {
 #[cfg(feature = "shacl-core")]
 pub(crate) mod rules {
     use super::{TYPE, insert, open_node};
+    use crate::store::BindingPhase;
+    use crate::sync::CraqleGraphEvent;
     use crate::{
-        AllowAllAuthorizer, CraqleError, GraphId, MaterializedQuadChange, ShaclBinding,
-        ShaclBindingOptions, ShaclError, ShaclValidationState, ShaclWritePolicy,
+        ActorId, AllowAllAuthorizer, CraqleError, Dot, EncodedTerm, EventId, GraphId,
+        GraphReplicaSnapshot, GraphTombstone, MaterializedQuadChange, MutationId, ReconcileRequest,
+        ReconcileSource, RepairMode, RepairOutcome, ShaclBinding, ShaclBindingOptions, ShaclError,
+        ShaclValidationState, ShaclWritePolicy, SnapshotQuadState, VectorClock,
     };
-    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Mutex, mpsc};
+    use std::time::Duration;
 
     const SHACL: &str = "http://www.w3.org/ns/shacl#";
 
@@ -598,6 +604,337 @@ pub(crate) mod rules {
                 "round {round}"
             );
         }
+    }
+
+    /// A snapshot of rules cannot mark its receipt complete while a concurrent bind kept old rules.
+    #[test]
+    fn binding_sees_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:snap:data");
+        let shapes = GraphId::new("urn:test:snap:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+
+        let mut snapshot = node.graph_snapshot(&shapes).unwrap();
+        let dot = Dot {
+            actor: ActorId::from_bytes([9; 32]),
+            counter: 1,
+        };
+        snapshot.clock.advance(dot.actor, dot.counter);
+        let term = |value: &str| match value.starts_with('"') {
+            true => EncodedTerm(value.to_owned()),
+            false => EncodedTerm(format!("<{value}>")),
+        };
+        let closed = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+        for triple in [
+            ["urn:test:other", TYPE, &format!("{SHACL}PropertyShape")],
+            [
+                "urn:test:other",
+                &format!("{SHACL}targetNode"),
+                "urn:test:focus",
+            ],
+            ["urn:test:other", &format!("{SHACL}path"), "urn:test:value"],
+            ["urn:test:other", &format!("{SHACL}minCount"), closed],
+        ] {
+            snapshot.quads.push(SnapshotQuadState {
+                subject: term(triple[0]),
+                predicate: term(triple[1]),
+                object: term(triple[2]),
+                dots: vec![dot],
+            });
+        }
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::StagePending && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        let installed = std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let bind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                let rule = binding(data, shapes, false);
+                node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+                let _ = tx_out.send(());
+            });
+            let installed = node.replication.install_with_receipt(&snapshot).unwrap();
+            bind.join().unwrap();
+            installed
+        });
+        drop(hook);
+
+        let receipt = installed.receipt.unwrap();
+        assert_eq!(receipt.repairs.shacl, RepairOutcome::Complete);
+        let statuses = node.store.shacl_binding_statuses(&data).unwrap();
+        let version = node.store.graph_version_digest(&shapes).unwrap();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].shapes_version, version);
+        assert_eq!(statuses[0].state, ShaclValidationState::Invalid);
+    }
+
+    /// A repair of a shapes graph cannot resurrect a binding removed at the same time.
+    #[test]
+    fn unbind_survives_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:repair:data");
+        let shapes = GraphId::new("urn:test:repair:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let empty = node
+            .graph_snapshot(&GraphId::new("urn:test:repair:absent"))
+            .unwrap();
+        let snapshot = GraphReplicaSnapshot {
+            graph: shapes.clone(),
+            ..empty
+        };
+        let digest = *blake3::hash(&postcard::to_allocvec(&snapshot).unwrap()).as_bytes();
+        let request = ReconcileRequest {
+            id: MutationId::new(),
+            graph: shapes.clone(),
+            mode: RepairMode::Apply,
+            source: ReconcileSource::HealthySnapshot {
+                source: "peer".to_owned(),
+                digest,
+                snapshot,
+            },
+        };
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::StagePending && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let unbind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                node.unbind_shacl(&AllowAllAuthorizer, data, shapes)
+                    .unwrap();
+                let _ = tx_out.send(());
+            });
+            node.reconcile_graph(&AllowAllAuthorizer, request).unwrap();
+            unbind.join().unwrap();
+        });
+        drop(hook);
+
+        assert!(
+            node.shacl_bindings(&AllowAllAuthorizer, &data)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(node.pending_shacl_queue().unwrap().is_empty());
+    }
+
+    /// Deleting a shapes graph while its binding is removed must not fail as damaged storage.
+    #[test]
+    fn delete_survives_unbind() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:del:data");
+        let shapes = GraphId::new("urn:test:del:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::AfterKeys && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let unbind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                node.unbind_shacl(&AllowAllAuthorizer, data, shapes)
+                    .unwrap();
+                let _ = tx_out.send(());
+            });
+            node.delete_graph(&AllowAllAuthorizer, shapes).unwrap();
+            unbind.join().unwrap();
+        });
+        drop(hook);
+
+        assert!(!node.contains_graph(&shapes).unwrap());
+    }
+
+    /// Applying a replicated delete record while its binding is removed must not fail as damage.
+    #[test]
+    fn tombstone_survives_unbind() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:tomb:data");
+        let shapes = GraphId::new("urn:test:tomb:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let actor = ActorId::from_bytes([7; 32]);
+        let mut clock = VectorClock::default();
+        clock.advance(actor, 1);
+        let tombstone = GraphTombstone {
+            graph: shapes.clone(),
+            delete_event: EventId::graph_delete(&shapes, actor, &clock),
+            delete_actor: actor,
+            delete_clock: clock,
+        };
+        let record = irokle::reducer::EventRecord {
+            event: CraqleGraphEvent::GraphDeleted { tombstone },
+            meta: irokle::reducer::OpMeta {
+                op_id: irokle::OpId::from_bytes([7; 32]),
+                actor_id: irokle::ActorId::from_bytes([7; 32]),
+                actor_seq: 1,
+                observed_clock: irokle::ActorClock::default(),
+            },
+        };
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::AfterKeys && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let unbind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                node.unbind_shacl(&AllowAllAuthorizer, data, shapes)
+                    .unwrap();
+                let _ = tx_out.send(());
+            });
+            node.replication.apply_delete_record(&record).unwrap();
+            unbind.join().unwrap();
+        });
+        drop(hook);
+
+        assert!(!node.contains_graph(&shapes).unwrap());
+    }
+
+    /// Removing a binding right after a snapshot clears its pending mark and completes the receipt.
+    #[test]
+    fn unbind_clears_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:mark:data");
+        let shapes = GraphId::new("urn:test:mark:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let mut snapshot = node.graph_snapshot(&shapes).unwrap();
+        let dot = Dot {
+            actor: ActorId::from_bytes([8; 32]),
+            counter: 1,
+        };
+        snapshot.clock.advance(dot.actor, dot.counter);
+        snapshot.quads.push(SnapshotQuadState {
+            subject: EncodedTerm("<urn:test:extra>".to_owned()),
+            predicate: EncodedTerm("<urn:test:is>".to_owned()),
+            object: EncodedTerm("<urn:test:here>".to_owned()),
+            dots: vec![dot],
+        });
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let pending_after = Arc::new(AtomicBool::new(true));
+        let hook_node = Arc::clone(&node);
+        let hook_data = data.clone();
+        let hook_shapes = shapes.clone();
+        let hook_pending = Arc::clone(&pending_after);
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::BeforeJudged && !fired.swap(true, Ordering::SeqCst) {
+                hook_node
+                    .unbind_shacl(&AllowAllAuthorizer, &hook_data, &hook_shapes)
+                    .unwrap();
+                let pending = hook_node.store.shacl_graph_pending(&hook_data).unwrap();
+                hook_pending.store(pending, Ordering::SeqCst);
+            }
+        }));
+        let installed = node.replication.install_with_receipt(&snapshot).unwrap();
+        drop(hook);
+
+        assert!(!pending_after.load(Ordering::SeqCst));
+        assert!(!node.store.shacl_graph_pending(&data).unwrap());
+        assert!(node.pending_shacl_queue().unwrap().is_empty());
+        assert_eq!(
+            installed.receipt.unwrap().repairs.shacl,
+            RepairOutcome::Complete
+        );
+
+        let other_data = GraphId::new("urn:test:mark:other");
+        let first_shapes = GraphId::new("urn:test:mark:first");
+        let second_shapes = GraphId::new("urn:test:mark:second");
+        let initial = insert(
+            &other_data,
+            ["urn:test:focus", "urn:test:value", "urn:test:one"],
+        );
+        node.apply_unchecked(&other_data, vec![initial]).unwrap();
+        node.apply_unchecked(&first_shapes, shape(&first_shapes))
+            .unwrap();
+        node.apply_unchecked(&second_shapes, shape(&second_shapes))
+            .unwrap();
+        let first_rule = binding(&other_data, &first_shapes, false);
+        let second_rule = binding(&other_data, &second_shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &first_rule).unwrap();
+        node.bind_shacl(&AllowAllAuthorizer, &second_rule).unwrap();
+
+        node.replication.arm_settle_failure();
+        let added = insert(
+            &other_data,
+            ["urn:test:focus", "urn:test:value", "urn:test:two"],
+        );
+        node.apply_unchecked(&other_data, vec![added]).unwrap();
+        assert!(node.store.shacl_graph_pending(&other_data).unwrap());
+
+        node.unbind_shacl(&AllowAllAuthorizer, &other_data, &first_shapes)
+            .unwrap();
+        assert!(node.store.shacl_graph_pending(&other_data).unwrap());
+
+        node.bind_shacl(&AllowAllAuthorizer, &second_rule).unwrap();
+        assert!(!node.store.shacl_graph_pending(&other_data).unwrap());
+        assert!(node.pending_shacl_queue().unwrap().is_empty());
     }
 }
 

@@ -696,6 +696,9 @@ impl ReplicationEngine {
     /// The graphs that the rules in `graph` judge now, while no binding comes or goes.
     #[cfg(feature = "shacl-core")]
     fn judged_graphs(&self, graph: &GraphId) -> crate::store::Result<Vec<GraphId>> {
+        #[cfg(test)]
+        self.store
+            .run_binding_hook(crate::store::BindingPhase::BeforeJudged);
         let _binding_guard = self.store.binding_read()?;
         self.store.affected_shacl_graphs(graph)
     }
@@ -1313,7 +1316,7 @@ impl ReplicationEngine {
         };
         let digest = encoded_digest(&tombstone)?;
         #[cfg(feature = "shacl-core")]
-        let repair_graphs = self.store.affected_shacl_graphs(graph)?;
+        let repair_graphs = self.judged_graphs(graph)?;
         #[cfg(not(feature = "shacl-core"))]
         let repair_graphs = Vec::new();
 
@@ -1398,7 +1401,7 @@ impl ReplicationEngine {
         }
         let digest = encoded_digest(tombstone)?;
         #[cfg(feature = "shacl-core")]
-        let repair_graphs = self.store.affected_shacl_graphs(&tombstone.graph)?;
+        let repair_graphs = self.judged_graphs(&tombstone.graph)?;
         #[cfg(not(feature = "shacl-core"))]
         let repair_graphs = Vec::new();
         let receipt = crate::sync::MutationReceipt {
@@ -3267,43 +3270,49 @@ impl ReplicationEngine {
         }
         self.store.ask_durability();
 
-        #[cfg(feature = "shacl-core")]
-        let repair_graphs = self.store.affected_shacl_graphs(graph)?;
-        #[cfg(not(feature = "shacl-core"))]
-        let repair_graphs = Vec::new();
         let id = new_mutation();
         let request_digest = snapshot_digest(snapshot)?;
-        let source_receipt = crate::sync::MutationReceipt {
-            id,
-            admission_sequence: 0,
-            graph: graph.clone(),
-            request_digest,
-            event_id: None,
-            topic: None,
-            publish_after: None,
-            topic_epoch: None,
-            topic_genesis: None,
-            search_token: None,
-            repair_graphs: repair_graphs.clone(),
-            source: crate::sync::SourceOutcome::Applied,
-            // Rules that are settled after the commit are synced together with the receipt.
-            persistence: self.stated_persistence(self.store.is_view() && repair_graphs.is_empty()),
-            repairs: crate::sync::RepairState {
-                diagnostics: crate::sync::RepairOutcome::Pending,
-                #[cfg(feature = "shacl-core")]
-                shacl: crate::sync::RepairOutcome::Pending,
-                #[cfg(not(feature = "shacl-core"))]
-                shacl: crate::sync::RepairOutcome::NotRequired,
-                search: crate::sync::RepairOutcome::Pending,
-                query_view: crate::sync::RepairOutcome::Pending,
-            },
-            source_version: clock_digest(&snapshot.clock)?,
-            updated_unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
-        };
-        let applied = {
+        let (applied, repair_graphs) = {
             let _commit_guard = self.store.graph_commit_guard(graph)?;
-            self.join_snapshot(snapshot, Some(&source_receipt))?
+            #[cfg(feature = "shacl-core")]
+            let _binding_guard = self.store.rules_guard(graph)?;
+            #[cfg(feature = "shacl-core")]
+            let repair_graphs = self.store.affected_shacl_graphs(graph)?;
+            #[cfg(not(feature = "shacl-core"))]
+            let repair_graphs = Vec::new();
+            let source_receipt = crate::sync::MutationReceipt {
+                id,
+                admission_sequence: 0,
+                graph: graph.clone(),
+                request_digest,
+                event_id: None,
+                topic: None,
+                publish_after: None,
+                topic_epoch: None,
+                topic_genesis: None,
+                search_token: None,
+                repair_graphs: repair_graphs.clone(),
+                source: crate::sync::SourceOutcome::Applied,
+                // Rules that are settled after the commit are synced together with the receipt.
+                persistence: self
+                    .stated_persistence(self.store.is_view() && repair_graphs.is_empty()),
+                repairs: crate::sync::RepairState {
+                    diagnostics: crate::sync::RepairOutcome::Pending,
+                    #[cfg(feature = "shacl-core")]
+                    shacl: crate::sync::RepairOutcome::Pending,
+                    #[cfg(not(feature = "shacl-core"))]
+                    shacl: crate::sync::RepairOutcome::NotRequired,
+                    search: crate::sync::RepairOutcome::Pending,
+                    query_view: crate::sync::RepairOutcome::Pending,
+                },
+                source_version: clock_digest(&snapshot.clock)?,
+                updated_unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
+            };
+            let applied = self.join_snapshot(snapshot, Some(&source_receipt))?;
+            (applied, repair_graphs)
         };
+        #[cfg(not(feature = "shacl-core"))]
+        let _ = repair_graphs;
 
         #[cfg(feature = "shacl-core")]
         if applied && self.store.is_view() {
@@ -3314,8 +3323,13 @@ impl ReplicationEngine {
             });
         } else if applied {
             let settled = self.settle_current_post(graph);
-            // A graph that was bound to these rules meanwhile is judged too.
-            let judged = self.judged_graphs(graph).and_then(|judged| {
+            // Settle both graphs queued at commit and any bound to these rules meanwhile.
+            let judged = self.judged_graphs(graph).and_then(|mut judged| {
+                for item in &repair_graphs {
+                    if !judged.contains(item) {
+                        judged.push(item.clone());
+                    }
+                }
                 self.settle_shacl_graphs(&judged, (!settled).then_some(graph));
                 self.complete_shacl(id, settled)
             });

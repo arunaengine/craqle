@@ -2233,6 +2233,8 @@ impl CraqleNode {
             })?;
         let mut batch = self.store.new_batch();
         self.store.stage_binding_status(&mut batch, &status)?;
+        self.store
+            .clear_idle_pending(&mut batch, &binding.data_graph, &binding.shapes_graph)?;
         self.store.commit(batch)?;
         self.persist_store()?;
         Ok(status)
@@ -2251,6 +2253,8 @@ impl CraqleNode {
         let mut batch = self.store.new_batch();
         self.store
             .stage_binding_remove(&mut batch, data_graph, shapes_graph)?;
+        self.store
+            .clear_idle_pending(&mut batch, data_graph, shapes_graph)?;
         self.store.commit(batch)?;
         self.persist_store()?;
         Ok(())
