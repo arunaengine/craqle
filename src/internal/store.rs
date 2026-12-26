@@ -10393,6 +10393,8 @@ impl GraphStore {
     ) -> Result<()> {
         let _write = self.graph_write_guard(&snapshot.graph)?;
         let _commit = self.graph_commit_guard(&snapshot.graph)?;
+        #[cfg(feature = "shacl-core")]
+        let _binding_guard = self.rules_guard(&snapshot.graph)?;
         if self.graph_tombstoned(&snapshot.graph)? {
             return Err(StoreError::ReceiptConflict);
         }

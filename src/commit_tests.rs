@@ -462,9 +462,10 @@ pub(crate) mod rules {
     use super::{TYPE, insert, open_node};
     use crate::store::BindingPhase;
     use crate::{
-        ActorId, AllowAllAuthorizer, CraqleError, Dot, EncodedTerm, GraphId,
-        MaterializedQuadChange, RepairOutcome, ShaclBinding, ShaclBindingOptions, ShaclError,
-        ShaclValidationState, ShaclWritePolicy, SnapshotQuadState,
+        ActorId, AllowAllAuthorizer, CraqleError, Dot, EncodedTerm, GraphId, GraphReplicaSnapshot,
+        MaterializedQuadChange, MutationId, ReconcileRequest, ReconcileSource, RepairMode,
+        RepairOutcome, ShaclBinding, ShaclBindingOptions, ShaclError, ShaclValidationState,
+        ShaclWritePolicy, SnapshotQuadState,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier, Mutex, mpsc};
@@ -678,6 +679,71 @@ pub(crate) mod rules {
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].shapes_version, version);
         assert_eq!(statuses[0].state, ShaclValidationState::Invalid);
+    }
+
+    /// A repair of a shapes graph cannot resurrect a binding removed at the same time.
+    #[test]
+    fn unbind_survives_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let node = open_node(directory.path());
+        let data = GraphId::new("urn:test:repair:data");
+        let shapes = GraphId::new("urn:test:repair:shapes");
+        let value = insert(&data, ["urn:test:focus", "urn:test:value", "urn:test:one"]);
+        node.apply_unchecked(&data, vec![value]).unwrap();
+        node.apply_unchecked(&shapes, shape(&shapes)).unwrap();
+        let rule = binding(&data, &shapes, false);
+        node.bind_shacl(&AllowAllAuthorizer, &rule).unwrap();
+
+        let empty = node
+            .graph_snapshot(&GraphId::new("urn:test:repair:absent"))
+            .unwrap();
+        let snapshot = GraphReplicaSnapshot {
+            graph: shapes.clone(),
+            ..empty
+        };
+        let digest = *blake3::hash(&postcard::to_allocvec(&snapshot).unwrap()).as_bytes();
+        let request = ReconcileRequest {
+            id: MutationId::new(),
+            graph: shapes.clone(),
+            mode: RepairMode::Apply,
+            source: ReconcileSource::HealthySnapshot {
+                source: "peer".to_owned(),
+                digest,
+                snapshot,
+            },
+        };
+
+        let (tx_in, rx_in) = mpsc::channel();
+        let (tx_out, rx_out) = mpsc::channel();
+        let rx_out = Arc::new(Mutex::new(rx_out));
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook = node.store.set_binding_hook(Arc::new(move |phase| {
+            if phase == BindingPhase::StagePending && !fired.swap(true, Ordering::SeqCst) {
+                let _ = tx_in.send(());
+                let _ = rx_out
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(150));
+            }
+        }));
+        std::thread::scope(|scope| {
+            let (node, data, shapes) = (&node, &data, &shapes);
+            let unbind = scope.spawn(move || {
+                rx_in.recv().unwrap();
+                node.unbind_shacl(&AllowAllAuthorizer, data, shapes)
+                    .unwrap();
+                let _ = tx_out.send(());
+            });
+            node.reconcile_graph(&AllowAllAuthorizer, request).unwrap();
+            unbind.join().unwrap();
+        });
+        drop(hook);
+
+        assert!(
+            node.shacl_bindings(&AllowAllAuthorizer, &data)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
