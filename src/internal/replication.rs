@@ -3315,9 +3315,11 @@ impl ReplicationEngine {
         } else if applied {
             let settled = self.settle_current_post(graph);
             // A graph that was bound to these rules meanwhile is judged too.
-            let judged = self.judged_graphs(graph)?;
-            self.settle_shacl_graphs(&judged, (!settled).then_some(graph));
-            if let Err(error) = self.complete_shacl(id, settled) {
+            let judged = self.judged_graphs(graph).and_then(|judged| {
+                self.settle_shacl_graphs(&judged, (!settled).then_some(graph));
+                self.complete_shacl(id, settled)
+            });
+            if let Err(error) = judged {
                 let Some(receipt) = self.store.mutation_receipt(&id)? else {
                     return Err(MergeError::Store(error));
                 };
