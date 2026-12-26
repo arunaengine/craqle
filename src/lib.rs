@@ -6803,8 +6803,13 @@ mod tests {
     }
 
     fn signed_irokle(seed: u8) -> irokle::Irokle {
+        series_irokle(seed, 0)
+    }
+
+    fn series_irokle(seed: u8, series: u32) -> irokle::Irokle {
         irokle::Irokle::builder()
             .with_signer(irokle::Ed25519Signer::from_bytes(&[seed; 32]))
+            .with_author_series(series)
             .build()
             .unwrap()
     }
@@ -6979,12 +6984,12 @@ mod tests {
 
     /// After a reset, a rejoin whose source lacks an own record keeps publication fenced until
     /// the topic holds that record again, so Irokle never reuses its sequence.
-    fn rejoin_without_own(seed: u8, consumed: bool) {
+    fn rejoin_without_own(seed: u8, consumed: bool, series: u32) {
         use irokle::Storage as _;
         let dir = tempfile::tempdir().unwrap();
         let (source_irokle, replica_irokle, holder_irokle) = (
             signed_irokle(seed),
-            signed_irokle(seed + 1),
+            series_irokle(seed + 1, series),
             signed_irokle(seed + 2),
         );
         let (source_id, replica_id, holder_id) = (
@@ -7051,12 +7056,51 @@ mod tests {
 
     #[test]
     fn rejoin_missing_consumed() {
-        rejoin_without_own(103, true);
+        rejoin_without_own(103, true, 0);
+    }
+
+    /// Other nodes take a policy only from the author that its record names, so that of a node
+    /// restored from a backup names the series the node writes in since.
+    #[test]
+    fn restored_policy_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_irokle, replica_irokle) = (series_irokle(140, 3), signed_irokle(141));
+        let replica_id = replica_irokle.peer_id();
+        let origin = member_node(&dir.path().join("origin"), &origin_irokle, &[replica_id]);
+        let options = CraqleIrokleOptions::new().with_initial_peers([origin_irokle.peer_id()]);
+        let options = CraqleOptions::new()
+            .with_search_storage(SearchStorage::Memory)
+            .with_remote_policy_authorizer(Arc::new(|_: &GraphId, _: &ActorId, _: &GraphPolicy| {
+                true
+            }))
+            .with_irokle(replica_irokle.clone(), options);
+        let replica = CraqleNode::open_with_options(dir.path().join("replica"), options).unwrap();
+        let graph = GraphId::new("urn:test:restored-policy");
+        let request = crate_request(&graph, "policy");
+        origin.create_crate(&writer_auth(), request).unwrap();
+        let topic = origin.irokle_topic_id(&graph).unwrap().unwrap();
+        for paths in [vec!["/open".to_owned()], Vec::new()] {
+            let policy = GraphPolicy {
+                public: false,
+                permission_paths: paths,
+            };
+            let set = origin.set_graph_policy(&AllowAllAuthorizer, &graph, policy.clone());
+            set.unwrap();
+            push_topic(&origin_irokle, &replica_irokle, topic);
+            replica.reconcile_irokle().unwrap();
+            assert_eq!(replica.graph_policy(&graph).unwrap(), policy);
+        }
+    }
+
+    /// A node restored from a backup writes in another series, which counts just the same.
+    #[test]
+    fn rejoin_missing_restored() {
+        rejoin_without_own(117, true, 3);
     }
 
     #[test]
     fn rejoin_missing_applied() {
-        rejoin_without_own(110, false);
+        rejoin_without_own(110, false, 0);
     }
 
     /// A child append reconciles first, so a same-genesis epoch change does not block it.

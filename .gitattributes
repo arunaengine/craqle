@@ -1,2 +1,0 @@
-# The tests compare these files byte by byte.
-tests/fixtures/*.golden text eol=lf

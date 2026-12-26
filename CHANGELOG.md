@@ -44,7 +44,7 @@ All notable changes to Craqle are documented here.
 
 ### Changed
 
-- Integrates Irokle 0.3.2 at revision `da7b75ccd7e0a36fa941d7f63ac52d454d304582`.
+- Integrates Irokle 0.3.2 at revision `8f3259b05c4f2bd621aa1a815076065e4ab399ba`.
 - `CraqlePersistMode` replaces `CraqleFjallPersistMode`, and `CraqleNode::persist_store` replaces
   `persist_fjall`. The old names still work and are deprecated.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
