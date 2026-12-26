@@ -944,6 +944,31 @@ impl Drop for RebuildHook<'_> {
     }
 }
 
+#[cfg(all(test, feature = "shacl-core"))]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum BindingPhase {
+    StagePending,
+}
+
+#[cfg(all(test, feature = "shacl-core"))]
+pub(crate) type BindingCallback = Arc<dyn Fn(BindingPhase) + Send + Sync>;
+
+#[cfg(all(test, feature = "shacl-core"))]
+pub(crate) struct BindingHook<'a> {
+    store: &'a GraphStore,
+}
+
+#[cfg(all(test, feature = "shacl-core"))]
+impl Drop for BindingHook<'_> {
+    fn drop(&mut self) {
+        *self
+            .store
+            .binding_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct DeltaLimitGuard<'a> {
     store: &'a GraphStore,
@@ -1673,6 +1698,8 @@ pub struct StoreCore {
     rebuild_stalled: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     rebuild_hook: RwLock<Option<RebuildCallback>>,
+    #[cfg(all(test, feature = "shacl-core"))]
+    binding_hook: RwLock<Option<BindingCallback>>,
     #[cfg(test)]
     delta_row_limit: AtomicU64,
     #[cfg(test)]
@@ -6362,6 +6389,27 @@ impl GraphStore {
         }
     }
 
+    #[cfg(all(test, feature = "shacl-core"))]
+    pub(crate) fn set_binding_hook(&self, hook: BindingCallback) -> BindingHook<'_> {
+        *self
+            .binding_hook
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+        BindingHook { store: self }
+    }
+
+    #[cfg(all(test, feature = "shacl-core"))]
+    pub(crate) fn run_binding_hook(&self, phase: BindingPhase) {
+        let hook = self
+            .binding_hook
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(phase);
+        }
+    }
+
     fn delta_limits(&self) -> (u64, u64) {
         #[cfg(test)]
         {
@@ -8381,6 +8429,8 @@ impl GraphStore {
             rebuild_stalled: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             rebuild_hook: RwLock::new(None),
+            #[cfg(all(test, feature = "shacl-core"))]
+            binding_hook: RwLock::new(None),
             #[cfg(test)]
             delta_row_limit: AtomicU64::new(QV_DELTA_ROWS),
             #[cfg(test)]
@@ -9364,35 +9414,35 @@ impl GraphStore {
         changed_graph: &GraphId,
         data_version: [u8; 32],
     ) -> Result<()> {
-        if !self.rules_present.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let Some(changed_graph_id) = self.graph_id_for(changed_graph)? else {
-            return Ok(());
-        };
-        for key in self.binding_keys(changed_graph_id)? {
-            let Some(value) = self.graphs.get(key)? else {
-                return Err(StoreError::InvalidEncoding {
-                    context: "SHACL reverse binding key",
-                    message: "binding target is missing".to_owned(),
-                });
-            };
-            let mut status: crate::shacl::ShaclBindingStatus =
-                postcard::from_bytes(value.as_ref())?;
-            if status.binding.data_graph == *changed_graph {
-                status.data_version = data_version;
-            }
-            if status.binding.policy == crate::shacl::ShaclWritePolicy::Disabled {
+        if self.rules_present.load(Ordering::Acquire)
+            && let Some(changed_graph_id) = self.graph_id_for(changed_graph)?
+        {
+            for key in self.binding_keys(changed_graph_id)? {
+                let Some(value) = self.graphs.get(key)? else {
+                    return Err(StoreError::InvalidEncoding {
+                        context: "SHACL reverse binding key",
+                        message: "binding target is missing".to_owned(),
+                    });
+                };
+                let mut status: crate::shacl::ShaclBindingStatus =
+                    postcard::from_bytes(value.as_ref())?;
                 if status.binding.data_graph == *changed_graph {
-                    self.stage_binding_status(batch, &status)?;
+                    status.data_version = data_version;
                 }
-                continue;
+                if status.binding.policy == crate::shacl::ShaclWritePolicy::Disabled {
+                    if status.binding.data_graph == *changed_graph {
+                        self.stage_binding_status(batch, &status)?;
+                    }
+                    continue;
+                }
+                status.state = crate::shacl::ShaclValidationState::Pending;
+                status.report = None;
+                status.error = None;
+                self.stage_binding_pending(batch, &status)?;
             }
-            status.state = crate::shacl::ShaclValidationState::Pending;
-            status.report = None;
-            status.error = None;
-            self.stage_binding_pending(batch, &status)?;
         }
+        #[cfg(test)]
+        self.run_binding_hook(BindingPhase::StagePending);
         Ok(())
     }
 
