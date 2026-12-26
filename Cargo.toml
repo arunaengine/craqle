@@ -37,7 +37,7 @@ shacl-core = [
 blake3 = "=1.8.9"
 chrono = { version = "0.4.46", features = ["serde"] }
 commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", features = ["fjall"] }
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "da7b75ccd7e0a36fa941d7f63ac52d454d304582", features = [
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "8f3259b05c4f2bd621aa1a815076065e4ab399ba", features = [
     "fjall",
 ] }
 oxrdf = { version = "0.3.6", features = ["rdf-12", "serde"] }
