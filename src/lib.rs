@@ -4607,12 +4607,12 @@ impl CraqleNode {
         })
     }
 
-    // Commit before acknowledgement so a crash cannot erase unindexed work.
+    // Each graph is committed by now, so a crash cannot erase unindexed work. One more commit here
+    // could fail beside the worker and take back what that has staged.
     fn commit_reindexed_graphs(&self, covered: &mut Vec<ScannedGraph>) -> Result<()> {
         if covered.is_empty() {
             return Ok(());
         }
-        self.search.commit()?;
         for scanned in covered.drain(..) {
             self.store.clear_graph_queue(&scanned.graph, scanned.upto)?;
         }
