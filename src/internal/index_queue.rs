@@ -1466,6 +1466,48 @@ mod tests {
         assert_eq!(ask(&graphs[0]), (199, None));
     }
 
+    /// A query that needs the index while it is behind is told to come back, not that it is wrong.
+    #[test]
+    fn lagging_index_refuses() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = GraphStore::open(directory.path()).unwrap();
+        let core = Arc::get_mut(&mut store.core).expect("no other handle is open");
+        core.qv_commit_wait = Duration::from_millis(50);
+        let store = Arc::new(store);
+        let search = Arc::new(crate::search::SearchIndex::open_in_memory().unwrap());
+        let engine = crate::sparql::SparqlEngine::new(store.clone(), search);
+        let actor = ActorId::from_bytes([9; 32]);
+        for counter in 1..3 {
+            let graph = GraphId::new(&format!("urn:test:queue:{counter}"));
+            store.create_graph(&graph).unwrap();
+            commit_queued(&store, |batch| {
+                let quad = quad(&store, &graph, "row");
+                let dot = Dot { actor, counter };
+                store.insert_quad(batch, QuadAdd { quad, dot }).unwrap();
+            });
+        }
+        let ask = |sparql| engine.query_with_visibility(sparql, &|_: &GraphId| true);
+        let queries = [
+            "SELECT ?s WHERE { ?s <urn:test:predicate> ?o }",
+            "SELECT DISTINCT ?s WHERE { ?s <urn:test:predicate> ?o FILTER(?s != ?o) }",
+        ];
+        let held = store.qv_gate.try_acquire().unwrap();
+        for sparql in queries {
+            let error = ask(sparql).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                crate::CraqleErrorKind::CorruptDerivedData,
+                "{error}"
+            );
+        }
+        held.finish();
+        for sparql in queries {
+            assert!(
+                matches!(ask(sparql), Ok(crate::QueryResults::Solutions(rows)) if rows.len() == 1)
+            );
+        }
+    }
+
     /// While others commit, the state that a pass covers shows the same commits in its source and
     /// in its index.
     #[test]
