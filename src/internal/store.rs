@@ -13064,7 +13064,6 @@ mod tests {
     use super::*;
     use crate::query::context::{QueryCost, QueryReadMode, ReadContext};
     use crate::rdf_read::{GraphSelector, QuadPattern, RdfReadView, StoreReadView};
-    use std::os::unix::fs::PermissionsExt;
 
     /// A store that keeps every order for every graph, so that tests see all rows of few quads.
     fn setup_store() -> (tempfile::TempDir, GraphStore) {
@@ -14465,11 +14464,16 @@ mod tests {
         assert_eq!(cgroup_memory_limit(&dir.path().join("absent"), &root), None);
 
         // Denied read.
-        let denied = root.join("only/memory.max");
-        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let observed = cgroup_memory_limit(&mapping, &root);
-        std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(observed, None, "a denied read contributes no ceiling");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let denied = root.join("only/memory.max");
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let observed = cgroup_memory_limit(&mapping, &root);
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(observed, None, "a denied read contributes no ceiling");
+        }
     }
 
     #[test]
