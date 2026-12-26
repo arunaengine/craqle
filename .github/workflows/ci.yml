@@ -6,7 +6,7 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, "test/**"]
   pull_request:
 
 permissions:
@@ -104,3 +104,20 @@ jobs:
         with:
           toolchain: 1.97.1
       - run: cargo check --locked --all-features --all-targets
+
+  systems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@9983c65e42da123ff25d1f78505eb6de315aa172
+        with:
+          tool: cargo-nextest@0.9.140
+      - run: cargo nextest run --profile ci --locked --no-default-features --features search,iroh,shacl-core,sqlite
