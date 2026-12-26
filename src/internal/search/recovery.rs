@@ -2202,6 +2202,68 @@ fn stage_lets_go() {
     }
 }
 
+/// A reindex by hand that ends between a stage of the worker and its commit takes nothing back.
+#[test]
+fn rollback_preserves_graph() {
+    let dir = tempdir().unwrap();
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    assert!(node.search_worker.shutdown());
+    let (store, index) = (&*node.store, &*node.search);
+    let graph = GraphId::new(RAW_GRAPH);
+    store.create_graph(&graph).unwrap();
+    write_needle(store, &graph, 0);
+    let upto = store.current_dirty_token();
+    let index_id = index.index_id;
+    store
+        .bind_search_rebuild(&RebuildRequest {
+            index_id,
+            index_revision: index.index_revision().unwrap(),
+        })
+        .unwrap();
+    index.reindex_from_store(store, &graph).unwrap();
+    let mut scanned = vec![crate::ScannedGraph {
+        graph: graph.clone(),
+        upto,
+    }];
+    let page = store
+        .queue_search_rebuild(&RebuildScan {
+            index_id,
+            row_limit: 10,
+            byte_limit: index.work_bytes(),
+        })
+        .unwrap();
+    assert!(!page.remaining);
+
+    let control = DrainControl::default();
+    let work = GraphWork {
+        store,
+        graph: &graph,
+        control: &control,
+        byte_limit: index.work_bytes(),
+    };
+    let bound = StageBound {
+        target: page.target,
+        subjects: 10,
+    };
+    let StagePage::Applied { job, .. } = index.stage_page(&work, bound).unwrap() else {
+        panic!("the graph has to be staged");
+    };
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    let manual = node.commit_reindexed_graphs(&mut scanned);
+    let worker = index.commit_stages(StagedJobs {
+        store,
+        control: &control,
+        jobs: &[job],
+    });
+    assert_ne!(manual.is_err(), worker.is_err());
+
+    let target = drain_all(index, store);
+    index.complete_coverage(store, target).unwrap();
+    assert!(!rebuild_bound(store));
+    assert_eq!(index.search("rebuildneedle0", 10).unwrap().len(), 1);
+}
+
 /// Drains until a pass fails, then reports which graphs have a stored stage cursor.
 fn failed_stages(index: &SearchIndex, store: &GraphStore, graphs: &[GraphId]) -> Vec<bool> {
     index.bind_store(store).unwrap();
