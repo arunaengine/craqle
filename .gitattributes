@@ -1,5 +1,0 @@
-# Keeps the files that tests compare byte by byte as they are on every system.
-# Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
-# SPDX-License-Identifier: MIT
-
-tests/fixtures/*.golden text eol=lf
