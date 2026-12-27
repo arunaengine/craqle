@@ -2011,13 +2011,21 @@ impl<S: irokle::Storage> CraqleGraphSync for IrokleGraphSync<S> {
         // The cursor also covers records that reconciliation quarantined.
         let consumed = match store.applied_topic_clock(topic.as_bytes())? {
             Some(bytes) => match applied_clock(topic, &bytes, &frontier)? {
-                Some(clock) => clock.get(&local),
+                Some(clock) => clock,
                 // Another branch's cursor: reconcile first, and publish nothing until it is repaired.
                 None => return Ok(Some(0)),
             },
-            None => 0,
+            None => irokle::ActorClock::default(),
         };
-        let mut after = applied.max(consumed);
+        // After a restore, peers bring back what this node wrote in an earlier series.
+        let own = self.node.peer_id();
+        let mut clock = frontier.clock.iter();
+        if clock.any(|(actor, sequence)| {
+            *actor != local && actor.belongs_to(topic, own) && *sequence > consumed.get(actor)
+        }) {
+            return Ok(Some(0));
+        }
+        let mut after = applied.max(consumed.get(&local));
         loop {
             let page = self
                 .node
