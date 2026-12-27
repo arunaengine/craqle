@@ -7092,6 +7092,50 @@ mod tests {
         }
     }
 
+    /// What a node wrote after its backup comes back from its peers, and applies before it writes.
+    #[test]
+    fn returned_policy_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_irokle, replica_irokle) = (signed_irokle(150), signed_irokle(151));
+        let restored_irokle = series_irokle(150, 3);
+        let (origin_id, replica_id) = (origin_irokle.peer_id(), replica_irokle.peer_id());
+        let origin = member_node(&dir.path().join("origin"), &origin_irokle, &[replica_id]);
+        let restored = member_node(
+            &dir.path().join("restored"),
+            &restored_irokle,
+            &[replica_id],
+        );
+        let _replica = member_node(&dir.path().join("replica"), &replica_irokle, &[origin_id]);
+        let graph = GraphId::new("urn:test:returned-policy");
+        let request = crate_request(&graph, "policy");
+        origin.create_crate(&writer_auth(), request).unwrap();
+        let topic = origin.irokle_topic_id(&graph).unwrap().unwrap();
+        let bring = || {
+            push_topic(&origin_irokle, &replica_irokle, topic);
+            push_topic(&replica_irokle, &restored_irokle, topic);
+        };
+        bring();
+        restored.reconcile_irokle().unwrap();
+        let policy = GraphPolicy {
+            public: false,
+            permission_paths: Vec::new(),
+        };
+        let set = origin.set_graph_policy(&AllowAllAuthorizer, &graph, policy.clone());
+        set.unwrap();
+        bring();
+        let late = restored.insert_quads(
+            &writer_auth(),
+            &graph,
+            vec![(
+                EncodedTerm::from_named_node(&graph.0),
+                EncodedTerm::from_named_node(&vocab::schema_keywords()),
+                keyword_object("late"),
+            )],
+        );
+        assert!(late.is_err());
+        assert_eq!(restored.graph_policy(&graph).unwrap(), policy);
+    }
+
     /// A node restored from a backup writes in another series, which counts just the same.
     #[test]
     fn rejoin_missing_restored() {
