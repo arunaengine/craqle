@@ -542,7 +542,8 @@ impl TopicRecord {
 }
 
 const TOPIC_PAGE_RECORDS: usize = 1024;
-const TOPIC_PAGE_BYTES: usize = 8 * 1024 * 1024;
+/// As much as Irokle takes in one frame, since a record that is never read would stop its topic.
+const TOPIC_PAGE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecordCandidate {
