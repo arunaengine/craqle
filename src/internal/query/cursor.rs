@@ -7,15 +7,15 @@ use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::ops::Bound::{Excluded, Included};
 use std::rc::Rc;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
-use fjall::{Keyspace, Readable, Snapshot};
+use commonstorage::ErrorKind;
 
 use crate::query::context::{QueryCost, ReadContext};
 use crate::rdf_read::{GraphVisibilityInput, QuadPattern, graph_orphans};
 use crate::store::{
-    EncodedQuad, GraphStore, IndexCursorOrder, QueryTermId, Result, SourceCache, StoreReadSnapshot,
-    TermId,
+    EncodedQuad, GraphStore, IndexCursorOrder, Keyspace, QueryTermId, Result, Rows, SmallGraphs,
+    Snapshot, SourceCache, StoreReadSnapshot, TermId,
 };
 use crate::validation_delta::DeltaQuadCursor;
 
@@ -53,12 +53,12 @@ enum SourceIterator {
     Durable {
         _snapshot: Snapshot,
         _keyspace: Keyspace,
-        iterator: fjall::Iter,
+        iterator: Rows,
     },
     QueryIndex {
         snapshot: Snapshot,
         query_to_term: Keyspace,
-        iterator: fjall::Iter,
+        iterator: IndexKeys,
         order: IndexCursorOrder,
     },
     Empty,
@@ -172,6 +172,7 @@ pub(crate) struct RawIndexScan<'a> {
     pub(crate) query_to_term: &'a Keyspace,
     pub(crate) order: IndexCursorOrder,
     pub(crate) prefix: Vec<u8>,
+    pub(crate) small: Option<Arc<SmallGraphs>>,
     pub(crate) pattern: RawIndexPattern,
     pub(crate) query_id_limit: u64,
 }
@@ -181,6 +182,47 @@ pub(crate) struct QueryIndexScan<'a> {
     pub(crate) query_to_term: &'a Keyspace,
     pub(crate) order: IndexCursorOrder,
     pub(crate) prefix: Vec<u8>,
+    pub(crate) small: Option<Arc<SmallGraphs>>,
+}
+
+/// Keys of one range: rows of the index, or those that it leaves out for a small graph.
+enum IndexKeys {
+    Stored(Rows),
+    Made(std::vec::IntoIter<[u8; 32]>),
+}
+
+impl IndexKeys {
+    fn open(
+        (snapshot, keyspace): (&Snapshot, &Keyspace),
+        (order, prefix): (IndexCursorOrder, &[u8]),
+        small: Option<&Arc<SmallGraphs>>,
+    ) -> Result<Self> {
+        if let Some(small) = small.filter(|_| order.begins_with_graph())
+            && let Some(keys) = small.keys(order, prefix)?
+        {
+            return Ok(Self::Made(keys.into_iter()));
+        }
+        Ok(Self::Stored(match prefix.is_empty() {
+            true => snapshot.iter(keyspace),
+            false => snapshot.prefix(keyspace, prefix),
+        }))
+    }
+
+    #[inline]
+    fn next(&mut self) -> Option<Result<[u8; 32]>> {
+        match self {
+            Self::Stored(rows) => rows.next_order().map(|key| {
+                key.map_err(|error| match error.kind() {
+                    ErrorKind::Damaged => crate::store::StoreError::InvalidIndexEncoding {
+                        context: "query index block",
+                        message: error.to_string(),
+                    },
+                    _ => error.into(),
+                })
+            }),
+            Self::Made(keys) => keys.next().map(Ok),
+        }
+    }
 }
 
 impl RawIndexPattern {
@@ -278,6 +320,7 @@ pub(crate) struct RawIndexCursor {
     snapshot: Snapshot,
     keyspace: Keyspace,
     query_to_term: Keyspace,
+    small: Option<Arc<SmallGraphs>>,
     iterator: KeyRead,
     order: IndexCursorOrder,
     prefix: Vec<u8>,
@@ -290,7 +333,7 @@ pub(crate) struct RawIndexCursor {
 /// Index keys opened on first read; a fully bound prefix is one point read.
 enum KeyRead {
     Unopened,
-    Range(fjall::Iter),
+    Range(IndexKeys),
     Merged(Vec<(RawIndexCursor, Option<RawIndexKey>)>),
     Done,
 }
@@ -324,6 +367,7 @@ impl RawIndexCursor {
             snapshot,
             keyspace: scan.keyspace.clone(),
             query_to_term: scan.query_to_term.clone(),
+            small: scan.small,
             iterator,
             order: scan.order,
             prefix: scan.prefix,
@@ -336,6 +380,15 @@ impl RawIndexCursor {
 
     pub(crate) fn count_grouping(&self) -> CountGrouping {
         self.count_grouping
+    }
+
+    /// Whether the keys are made for a small graph, or that cannot be told.
+    fn reads_small(&self) -> bool {
+        let small = self
+            .small
+            .as_ref()
+            .filter(|_| self.order.begins_with_graph());
+        small.is_some_and(|small| !matches!(small.keys(self.order, &self.prefix), Ok(None)))
     }
 
     pub(crate) fn into_scalar_partitions(
@@ -355,6 +408,8 @@ impl RawIndexCursor {
             || prefix_terms >= columns.len()
             || columns[prefix_terms] == 0
             || self.query_id_limit < 2
+            // A small graph is not worth it, and the index has no rows to part.
+            || self.reads_small()
         {
             return Err(Box::new(self));
         }
@@ -363,6 +418,7 @@ impl RawIndexCursor {
             snapshot,
             keyspace,
             query_to_term,
+            small,
             iterator: _,
             order,
             prefix,
@@ -386,12 +442,13 @@ impl RawIndexCursor {
                 lower.extend_from_slice(&start.to_be_bytes());
                 let mut upper = prefix.clone();
                 upper.extend_from_slice(&end.to_be_bytes());
-                let iterator =
-                    KeyRead::Range(snapshot.range(&keyspace, (Included(lower), Excluded(upper))));
+                let rows = snapshot.range(&keyspace, (Included(lower), Excluded(upper)));
+                let iterator = KeyRead::Range(IndexKeys::Stored(rows));
                 Some(Self {
                     snapshot: snapshot.clone(),
                     keyspace: keyspace.clone(),
                     query_to_term: query_to_term.clone(),
+                    small: small.clone(),
                     iterator,
                     order,
                     prefix: prefix.clone(),
@@ -425,51 +482,38 @@ impl RawIndexCursor {
             return ranges[next].1.take().map(Ok);
         }
         if matches!(self.iterator, KeyRead::Unopened) {
-            if self.prefix.len() == 32 {
+            if self.prefix.len() == 32 && !self.order.begins_with_graph() {
                 self.iterator = KeyRead::Done;
-                return match self.snapshot.get(&self.keyspace, &self.prefix) {
-                    Ok(Some(value)) => Some(self.index_key(&self.prefix, &value)),
-                    Ok(None) => None,
+                let bytes = *self.prefix.first_chunk::<32>()?;
+                return match self.snapshot.contains_key(&self.keyspace, bytes) {
+                    Ok(found) => found.then(|| Ok(self.index_key(bytes))),
                     Err(error) => Some(Err(error.into())),
                 };
             }
-            self.iterator = KeyRead::Range(if self.prefix.is_empty() {
-                self.snapshot.iter(&self.keyspace)
-            } else {
-                self.snapshot.prefix(&self.keyspace, &self.prefix)
-            });
+            let range = (self.order, self.prefix.as_slice());
+            let space = (&self.snapshot, &self.keyspace);
+            match IndexKeys::open(space, range, self.small.as_ref()) {
+                Ok(keys) => self.iterator = KeyRead::Range(keys),
+                Err(error) => {
+                    self.iterator = KeyRead::Done;
+                    return Some(Err(error));
+                }
+            }
         }
         let KeyRead::Range(iterator) = &mut self.iterator else {
             return None;
         };
-        let (key, value) = match iterator.next()?.into_inner() {
-            Ok(entry) => entry,
-            Err(error) => return Some(Err(error.into())),
-        };
-        Some(self.index_key(&key, &value))
+        let key = iterator.next()?;
+        Some(key.map(|key| self.index_key(key)))
     }
 
-    fn index_key(&self, key: &[u8], value: &[u8]) -> Result<RawIndexKey> {
-        if !value.is_empty() {
-            return Err(crate::store::StoreError::InvalidIndexEncoding {
-                context: "qv2 query index value",
-                message: format!("expected empty value, found {} bytes", value.len()),
-            });
-        }
-        let bytes = match <[u8; 32]>::try_from(key) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                return Err(crate::store::StoreError::InvalidIndexEncoding {
-                    context: "qv2 query index key",
-                    message: format!("expected 32 bytes, found {}", key.len()),
-                });
-            }
-        };
-        Ok(RawIndexKey {
+    #[inline]
+    fn index_key(&self, bytes: [u8; 32]) -> RawIndexKey {
+        RawIndexKey {
             bytes,
             order: self.order,
-            bytes_read: (key.len() + value.len()) as u64,
-        })
+            bytes_read: bytes.len() as u64,
+        }
     }
 
     pub(crate) fn track_costs(mut self, costs: QueryCost) -> Self {
@@ -493,6 +537,7 @@ impl RawIndexCursor {
                             query_to_term: &self.query_to_term,
                             order: self.order,
                             prefix: Vec::new(),
+                            small: self.small.clone(),
                             pattern,
                             query_id_limit: self.query_id_limit,
                         },
@@ -566,7 +611,7 @@ impl RawIndexCursor {
                 costs: self.costs.clone(),
                 space: DenseSpace {
                     generation,
-                    snapshot: self.snapshot.seqno(),
+                    snapshot: self.snapshot.sequence(),
                     scope: request.scope,
                 },
                 sources: RefCell::new(crate::cache::BoundedCache::new(
@@ -720,7 +765,7 @@ impl<'store, 'context, 'visibility> DenseCursor<'store, 'context, 'visibility> {
     pub(crate) fn new(input: DenseInput<'store, 'context, 'visibility>) -> Self {
         let space = DenseSpace {
             generation: input.generation,
-            snapshot: input.raw.snapshot.seqno(),
+            snapshot: input.raw.snapshot.sequence(),
             scope: input.scope,
         };
         let resolver = match input.resolver {
@@ -984,13 +1029,13 @@ impl RawQuadCursor {
         }
     }
 
-    pub(crate) fn query_index(snapshot: Snapshot, scan: QueryIndexScan<'_>) -> Self {
-        let iterator = if scan.prefix.is_empty() {
-            snapshot.iter(scan.keyspace)
-        } else {
-            snapshot.prefix(scan.keyspace, scan.prefix)
-        };
-        Self {
+    pub(crate) fn query_index(snapshot: Snapshot, scan: QueryIndexScan<'_>) -> Result<Self> {
+        let iterator = IndexKeys::open(
+            (&snapshot, scan.keyspace),
+            (scan.order, &scan.prefix),
+            scan.small.as_ref(),
+        )?;
+        Ok(Self {
             source: SourceIterator::QueryIndex {
                 snapshot,
                 query_to_term: scan.query_to_term.clone(),
@@ -998,7 +1043,7 @@ impl RawQuadCursor {
                 order: scan.order,
             },
             costs: QueryCost::default(),
-        }
+        })
     }
 
     pub(crate) fn empty() -> Self {
@@ -1041,17 +1086,10 @@ impl RawQuadCursor {
                 iterator,
                 order,
             } => {
-                let guard = iterator.next()?;
-                let (key, value) = match guard.into_inner() {
-                    Ok(entry) => entry,
-                    Err(error) => return Some(Err(error.into())),
+                let key = match iterator.next()? {
+                    Ok(key) => key,
+                    Err(error) => return Some(Err(error)),
                 };
-                if !value.as_ref().is_empty() {
-                    return Some(Err(crate::store::StoreError::InvalidIndexEncoding {
-                        context: "qv2 query index value",
-                        message: format!("expected empty value, found {} bytes", value.len()),
-                    }));
-                }
                 let query_quad = match GraphStore::decode_query_key(*order, key.as_ref()) {
                     Ok(quad) => quad,
                     Err(error) => return Some(Err(error)),
@@ -1077,7 +1115,7 @@ impl RawQuadCursor {
                     quad,
                     live: true,
                     storage: CandidateStorage::QueryIndex,
-                    bytes_read: (key.len() + value.len()) as u64,
+                    bytes_read: key.len() as u64,
                     key_fields_extracted: 4,
                     encoded_quad_constructed: true,
                 }))

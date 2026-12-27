@@ -55,18 +55,20 @@ pub struct GraphSetQuery<'a> {
     pub limit: usize,
 }
 
+pub(crate) type IndexedFn<'a, E> = dyn Fn(&str, &[u8]) -> std::result::Result<bool, E> + 'a;
+
 pub(crate) struct AuthorizedQuery<'a> {
     pub query: &'a str,
     pub limit: usize,
     pub subject: Option<&'a str>,
-    pub allows: &'a dyn Fn(&str) -> crate::Result<bool>,
+    pub allows: &'a IndexedFn<'a, crate::CraqleError>,
 }
 
 pub(crate) struct FilterQuery<'a, E> {
     pub query: &'a str,
     pub limit: usize,
     pub subject: Option<&'a str>,
-    pub allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    pub allows: &'a IndexedFn<'a, E>,
     pub check: &'a dyn Fn() -> std::result::Result<(), E>,
     #[allow(dead_code, reason = "the disabled search ignores candidate filters")]
     pub candidates: Option<&'a CandidateSource<'a, E>>,
@@ -240,7 +242,12 @@ mod tests {
             node.flush_search_updates().unwrap_err().kind(),
             crate::CraqleErrorKind::Unsupported
         );
+        assert_eq!(
+            node.reindex_search().unwrap_err().kind(),
+            crate::CraqleErrorKind::Unsupported
+        );
 
+        node.wait_query_index().unwrap();
         let owed = node.store.drain_fts_queue(usize::MAX).unwrap();
         assert!(
             !owed.is_empty(),

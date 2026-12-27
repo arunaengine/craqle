@@ -5,6 +5,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use super::tests::{
     write_raw, write_text,
 };
 use super::*;
-use crate::core::{GraphId, GraphPolicy};
+use crate::core::{ActorId, EventId, GraphId, GraphPolicy, GraphTombstone, VectorClock};
 use crate::search::queue::{CleanupScan, GenerationRequest};
 use crate::store::GraphStore;
 use crate::{AllowAllAuthorizer, CraqleNode, CreateCrateRequest, SearchRequest};
@@ -358,6 +359,144 @@ fn search_crash_cuts() {
     }
 }
 
+fn hit_count(node: &CraqleNode, query: &str) -> usize {
+    let request = SearchRequest { query, limit: 10 };
+    node.search(&AllowAllAuthorizer, request).unwrap().len()
+}
+
+fn copy_folder(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+    }
+}
+
+/// A power loss may keep the acknowledgement and still bring back an older commit file.
+#[test]
+fn lost_commit_rebuilds() {
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new("urn:test:lost-commit");
+    let (search, older) = (dir.path().join("search"), dir.path().join("older"));
+    {
+        let node = CraqleNode::open(dir.path()).unwrap();
+        node.create_crate(
+            &AllowAllAuthorizer,
+            crate_request(&graph, "oldneedle", true),
+        )
+        .unwrap();
+        node.flush_search_updates().unwrap();
+    }
+    copy_folder(&search, &older);
+    {
+        let node = CraqleNode::open(dir.path()).unwrap();
+        node.update_property(
+            &AllowAllAuthorizer,
+            &graph,
+            graph.as_str(),
+            "http://schema.org/description",
+            Some("oldneedle"),
+            "newneedle",
+        )
+        .unwrap();
+        node.flush_search_updates().unwrap();
+        assert_eq!(
+            (0, 1),
+            (hit_count(&node, "oldneedle"), hit_count(&node, "newneedle"))
+        );
+    }
+    std::fs::remove_dir_all(&search).unwrap();
+    std::fs::rename(&older, &search).unwrap();
+
+    {
+        let store = GraphStore::open(dir.path().join("store")).unwrap();
+        let index = SearchIndex::open(&search).unwrap();
+        assert!(!index.needs_rebuild(), "the older files are a valid index");
+        assert!(index.bind_store(&store).unwrap().is_some());
+    }
+    let node = CraqleNode::open(dir.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    assert_eq!(
+        (0, 1),
+        (hit_count(&node, "oldneedle"), hit_count(&node, "newneedle"))
+    );
+    assert!(!rebuild_bound(&node.store));
+}
+
+/// The first index file with this extension.
+fn segment_file(search: &Path, extension: &str) -> std::path::PathBuf {
+    std::fs::read_dir(search)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|found| found == extension))
+        .unwrap()
+}
+
+#[test]
+fn unreadable_index_recreated() {
+    type Damage = fn(&Path);
+    let cases: [(&str, Damage); 6] = [
+        ("broken commit file", |search| {
+            std::fs::write(search.join("meta.json"), "{").unwrap();
+        }),
+        ("empty commit file", |search| {
+            std::fs::write(search.join("meta.json"), "").unwrap();
+        }),
+        ("broken file list", |search| {
+            std::fs::write(search.join(".managed.json"), "[").unwrap();
+        }),
+        ("missing segment", |search| {
+            std::fs::remove_file(segment_file(search, "term")).unwrap();
+        }),
+        ("zeroed segment", |search| {
+            std::fs::write(segment_file(search, "fast"), [0; 64]).unwrap();
+        }),
+        // Tantivy panics on a file that is shorter than its footer length.
+        ("cut segment", |search| {
+            std::fs::write(segment_file(search, "store"), [0; 5]).unwrap();
+        }),
+    ];
+    let dir = tempdir().unwrap();
+    let graph = GraphId::new("urn:test:unreadable");
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    let request = crate_request(&graph, "keptneedle", true);
+    node.create_crate(&AllowAllAuthorizer, request).unwrap();
+    node.flush_search_updates().unwrap();
+    for (name, damage) in cases {
+        let before = node.search.index_id();
+        drop(node);
+        damage(&dir.path().join("search"));
+        node = CraqleNode::open(dir.path()).unwrap_or_else(|error| panic!("{name}: {error}"));
+        node.flush_search_updates().unwrap();
+        assert_ne!(before, node.search.index_id(), "{name}");
+        assert_eq!(1, hit_count(&node, "keptneedle"), "{name}");
+    }
+}
+
+#[test]
+fn machine_failures_kept() {
+    let io = |kind| TantivyError::IoError(Arc::new(std::io::Error::from(kind)));
+    assert!(index_damaged(&io(std::io::ErrorKind::InvalidData)));
+    for kind in [
+        std::io::ErrorKind::PermissionDenied,
+        std::io::ErrorKind::StorageFull,
+    ] {
+        assert!(!index_damaged(&io(kind)));
+        let read = OpenReadError::wrap_io_error(kind.into(), "meta.json".into());
+        assert!(!index_damaged(&read.into()));
+    }
+
+    // A folder in the place of the commit file cannot be read, but is no damaged content.
+    let dir = tempdir().unwrap();
+    let commit = dir.path().join("meta.json");
+    std::fs::create_dir(&commit).unwrap();
+    assert!(SearchIndex::open(dir.path()).is_err());
+    assert!(
+        commit.is_dir(),
+        "a failure of the machine must not delete the index"
+    );
+}
+
 /// A bound store and index with settled coverage and an empty raw graph.
 fn settled(dir: &Path) -> (GraphStore, SearchIndex) {
     let store = GraphStore::open(dir).unwrap();
@@ -419,7 +558,7 @@ fn oldest_documents_first() {
     let dir = tempdir().unwrap();
     let (store, mut index) = settled(dir.path());
     index.prepared_bytes = 16 * 1_024;
-    for round in 0..12 {
+    for round in 0..16 {
         write_needles(&store, round * 20..(round + 1) * 20);
         index.drain_queues(&store, whole_queue(&store)).unwrap();
     }
@@ -444,7 +583,7 @@ fn large_document_passed() {
     }
     write_needles(&store, 5..60);
     let mut failures = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..20 {
         let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
         failures.extend(progress.failures);
     }
@@ -458,6 +597,194 @@ fn large_document_passed() {
     }
     drain_all(&index, &store);
     assert_eq!(found(&mut index, "largeneedle"), 10);
+}
+
+/// A pass that is repeated, since the store never heard of the first one, adds nothing twice.
+#[test]
+fn repeated_pass_unique() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let count = || index.pin_view().searcher.num_docs();
+    write_needles(&store, 0..5);
+    // The generation of the graph is there, so the first commit takes the entries off the queue.
+    store.arm_commit_failure();
+    index.drain_queues(&store, whole_queue(&store)).unwrap_err();
+    assert_eq!(count(), 5);
+    drain_all(&index, &store);
+    assert_eq!(count(), 5);
+    let token = store.current_dirty_token();
+    drain_all(&index, &store);
+    assert_eq!((count(), store.current_dirty_token()), (5, token));
+}
+
+/// Creates graphs with settled diagnostics and gives each a number of subjects with this text.
+fn write_graphs(store: &GraphStore, graphs: &[GraphId], (subjects, text): (u64, &str)) {
+    for graph in graphs {
+        if !store.contains_graph(graph).unwrap() {
+            store.create_graph(graph).unwrap();
+            let diagnostics = crate::GraphDiagnostics::default();
+            store.set_graph_diagnostics(graph, &diagnostics).unwrap();
+        }
+        for number in 0..subjects {
+            write_text(store, graph, (number, text));
+        }
+    }
+}
+
+/// Entries that are prepared in several parts are each found once, also those that found no room
+/// in the share of their part and stayed queued.
+#[test]
+fn parts_cover_queue() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 64 * 1_024;
+    index.hooks.parts.store(3, Ordering::SeqCst);
+    let graphs: Vec<_> = (0..20)
+        .map(|number| GraphId::new(&format!("urn:test:parts:{number}")))
+        .collect();
+    let text = format!("partneedle {}", "word ".repeat(80));
+    write_graphs(&store, &graphs, (3, &text));
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "partneedle"), 60);
+    assert_eq!(index.pin_view().searcher.num_docs(), 60);
+
+    // A pass acknowledges only what it prepared.
+    write_graphs(&store, &graphs, (3, "partneedle again"));
+    write_graphs(&store, &graphs, (3, &text.replace("word", "longer words")));
+    let mut covered = 0;
+    let mut passes = 0;
+    while covered < 60 {
+        let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+        assert!(progress.covered > 0 && progress.failures.is_empty());
+        covered += progress.covered;
+        passes += 1;
+        assert_eq!(found(&mut index, "again"), covered);
+    }
+    assert!(passes > 2, "{passes} passes");
+    assert_eq!(index.pin_view().searcher.num_docs(), 60);
+}
+
+/// A pass takes several pages, of which each is committed while the next one is prepared. When a
+/// commit fails, nothing leaves the queue for it.
+#[test]
+fn pages_follow_on() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let few = || {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 50;
+        request
+    };
+    write_needles(&store, 0..100);
+    let progress = index.drain_queues(&store, few()).unwrap();
+    assert_eq!(progress.covered, 100);
+    assert_eq!(found(&mut index, "fullneedle"), 100);
+
+    write_needles(&store, 100..200);
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    index.drain_queues(&store, few()).unwrap_err();
+    assert_eq!(found(&mut index, "fullneedle"), 100);
+    assert_eq!(store.drain_fts_queue(1_000).unwrap().len(), 100);
+    drain_all(&index, &store);
+    assert_eq!(found(&mut index, "fullneedle"), 200);
+    assert_eq!(index.pin_view().searcher.num_docs(), 200);
+}
+
+/// A pass that takes long goes on with what was queued since, which is read once.
+#[test]
+fn long_pass_continues() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let store = Arc::new(store);
+    write_needles(&store, 0..20);
+    let later = store.clone();
+    let mut first = true;
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        if std::mem::take(&mut first) {
+            write_needles(&later, 20..50);
+        }
+    }));
+    let mut request = whole_queue(&store);
+    request.control.overlap = Some(Duration::ZERO);
+    let progress = index.drain_queues(&store, request).unwrap();
+    assert_eq!((progress.covered, progress.remaining), (50, false));
+    assert_eq!(found(&mut index, "fullneedle"), 50);
+    assert_eq!(index.pin_view().searcher.num_docs(), 50);
+    assert!(store.drain_fts_queue(100).unwrap().is_empty());
+}
+
+/// Texts and policy of a graph come from one state, also when they change while a pass in several
+/// parts prepares it. So nobody finds an old text by the new policy.
+#[test]
+fn graph_stays_whole() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let store = Arc::new(store);
+    let graphs: Vec<_> = (0..12)
+        .map(|number| GraphId::new(&format!("urn:test:whole:{number}")))
+        .collect();
+    write_graphs(&store, &graphs, (8, "oldneedle"));
+    index.hooks.parts.store(3, Ordering::SeqCst);
+    let (changed, changes) = (store.clone(), graphs.clone());
+    let mut snapshots = 0;
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        snapshots += 1;
+        // The graph of the oldest entry is read before, the graphs of other parts are not.
+        if snapshots == 2 {
+            write_graphs(&changed, &changes, (8, "newneedle"));
+            let policy = GraphPolicy {
+                public: true,
+                permission_paths: Vec::new(),
+            };
+            for graph in &changes {
+                changed.set_graph_policy(graph, &policy).unwrap();
+            }
+        }
+    }));
+    let progress = index.drain_queues(&store, whole_queue(&store)).unwrap();
+    assert!(progress.covered >= 96);
+    let hits = |query: &str, public: bool| {
+        let allows = |_: &str, policy: &[u8]| Ok(!public || GraphPolicy::from_index(policy).public);
+        let request = AuthorizedQuery {
+            query,
+            limit: 1_000,
+            subject: None,
+            allows: &allows,
+        };
+        let mut counts = BTreeMap::<String, usize>::new();
+        for hit in index.search_authorized(request).unwrap() {
+            *counts.entry(hit.graph_id).or_default() += 1;
+        }
+        counts
+    };
+    assert_eq!(hits("oldneedle", false).values().sum::<usize>(), 96);
+    let new = hits("newneedle", false);
+    assert!((1..12).contains(&new.len()), "{new:?}");
+    assert!(new.values().all(|count| *count == 8), "{new:?}");
+    assert_eq!(hits("oldneedle", true), new);
+    drain_all(&index, &store);
+    assert_eq!(hits("newneedle", true).values().sum::<usize>(), 96);
+}
+
+/// What changes while its graph is indexed as a whole waits for that and is not lost.
+#[test]
+fn staged_graph_updates() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    let graph = GraphId::new(RAW_GRAPH);
+    write_needles(&store, 0..40);
+    drain_all(&index, &store);
+    store.ensure_reindex(&graph).unwrap();
+    let mut few = whole_queue(&store);
+    few.bound.chunk = 50;
+    index.drain_queues(&store, few).unwrap();
+    assert!(store.has_search_stages().unwrap());
+    for number in 0..40 {
+        write_text(&store, &graph, (number, "laterneedle"));
+    }
+    drain_all(&index, &store);
+    assert!(!store.has_search_stages().unwrap());
+    assert_eq!(found(&mut index, "laterneedle"), 40);
 }
 
 /// Unreachable entities that a pass could not read keep no document out once it can, whether there
@@ -505,6 +832,83 @@ fn readable_list_retried() {
     }
 }
 
+/// Graphs with too many unreachable entities keep no other graph out that is prepared beside them.
+#[test]
+fn unlisted_graphs_passed() {
+    for parts in 1..=4 {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = settled(dir.path());
+        index.prepared_bytes = 16 * 1_024;
+        index.hooks.parts.store(parts, Ordering::SeqCst);
+        for number in 0..24 {
+            let graph = GraphId::new(&format!("urn:test:beside:{}", number % 8));
+            store.create_graph(&graph).unwrap();
+            write_needle(&store, &graph, number);
+            let entities = [1, 2].map(|entity| format!("urn:test:rebuild-writes#s{entity}"));
+            let entities = match number % 2 {
+                0 => entities.into(),
+                _ => Vec::new(),
+            };
+            let diagnostics = crate::GraphDiagnostics::from_orphaned_entities(entities);
+            store.set_graph_diagnostics(&graph, &diagnostics).unwrap();
+        }
+        for _ in 0..60 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        assert_eq!(found(&mut index, "rebuildneedle"), 12, "{parts} parts");
+        crate::flush_search_queue(&store, &index).unwrap_err();
+    }
+}
+
+/// A graph that fails in each pass keeps no other out whose text was queued at the same time.
+#[test]
+fn tied_subjects_progress() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = settled(dir.path());
+    index.prepared_bytes = 16 * 1_024;
+    index.hooks.parts.store(2, Ordering::SeqCst);
+
+    let first = GraphId::new(RAW_GRAPH);
+    let part = |g: &GraphId| GenerationView::part_of(g.as_str()) % 2;
+    let second = (0..)
+        .map(|n| GraphId::new(&format!("urn:test:other:{n}")))
+        .find(|g| part(g) != part(&first))
+        .unwrap();
+    store.create_graph(&second).unwrap();
+
+    write_needle(&store, &first, 0);
+    store.catch_up_index().unwrap();
+    let old = store.drain_fts_queue(1).unwrap();
+    let text = format!("healthyneedle {}", "word ".repeat(260));
+    write_text(&store, &second, (1, &text));
+    write_text(&store, &first, (0, &text));
+    store.catch_up_index().unwrap();
+    store.acknowledge_fts_queue(&old).unwrap();
+
+    let page = store
+        .scan_fts_subjects(&QueueScan {
+            after: None,
+            max_token: None,
+            row_limit: 2,
+            byte_limit: 2_048,
+        })
+        .unwrap();
+    let rows = page.entries;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].tokens.oldest, rows[1].tokens.oldest);
+
+    let names = (0..3).map(|n| format!("urn:test:orphan:{n}")).collect();
+    let diagnostics = crate::GraphDiagnostics::from_orphaned_entities(names);
+    store
+        .set_graph_diagnostics(&rows[0].graph, &diagnostics)
+        .unwrap();
+
+    for _ in 0..4 {
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+    }
+    assert_eq!(found(&mut index, "healthyneedle"), 1);
+}
+
 /// The unreachable entities of a graph have the same room whichever document asks for them first, so
 /// one with a long name keeps no other out.
 #[test]
@@ -550,6 +954,60 @@ fn staged_graphs_wait() {
     }
     drain_all(&index, &store);
     assert_eq!(found(&mut index, "rebuildneedle"), 100);
+}
+
+/// The sum of what staged graphs hold is right after each step that adds or removes one, and starts
+/// anew when the index opens again.
+#[test]
+fn staged_bytes_counted() {
+    let held = |index: &SearchIndex| {
+        let sources = index.stage_sources.lock().unwrap();
+        let bytes = sources.by_generation.values().map(StageRead::bytes);
+        assert_eq!(sources.bytes, bytes.sum::<usize>());
+        sources.by_generation.len()
+    };
+    let dir = tempdir().unwrap();
+    let (mut store, mut index) = first_rebuild(dir.path());
+    Arc::get_mut(&mut index).unwrap().prepared_bytes = 16 * 1_024;
+    let graphs = [0, 1, 2, 3].map(|number| queue_graph(&store, number, number as u64));
+    write_text(&store, &graphs[0], (0, &"word ".repeat(1_000)));
+    let pass = |store: &GraphStore, index: &SearchIndex| {
+        index.drain_queues(store, whole_queue(store)).unwrap();
+        held(index)
+    };
+    // The graph with the too large text is given up, and others are staged together.
+    let staged = (0..4).map(|_| pass(&store, &index)).max();
+    assert!(staged >= Some(2), "{staged:?}");
+    for reopened in [false, true] {
+        let again = GraphId::new("urn:test:held:again");
+        store.create_graph(&again).unwrap();
+        write_needle(&store, &again, 4);
+        store.ensure_reindex(&again).unwrap();
+        while held(&index) == 0 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        {
+            let mut sources = index.stage_sources.lock().unwrap();
+            let (generation, read) = sources.by_generation.iter().next().unwrap();
+            let (generation, read) = (*generation, read.clone());
+            sources.insert(generation, read);
+        }
+        held(&index);
+        if reopened {
+            store.persist().unwrap();
+            drop((store, index));
+            store = Arc::new(GraphStore::open(dir.path().join("store")).unwrap());
+            index = Arc::new(SearchIndex::open(dir.path().join("search")).unwrap());
+            index.bind_store(&store).unwrap();
+            assert_eq!(held(&index), 0);
+        } else {
+            store.delete_graph(&again).unwrap();
+        }
+        for _ in 0..8 {
+            pass(&store, &index);
+        }
+        assert_eq!(held(&index), 0);
+    }
 }
 
 /// Runs passes as a flush does it, or says that they never end. A pass may raise the target.
@@ -799,8 +1257,15 @@ fn larger_budget_retries() {
     let open = |kibibytes: u64| {
         let memory = MemoryBudget::new(1 << 30, 256 << 20).with_prepared_work(kibibytes << 10);
         let folder = dir.path().join("store");
-        let store =
-            GraphStore::open_with_budget(folder, fjall::PersistMode::Buffer, memory).unwrap();
+        let store = GraphStore::open_with_budget(
+            folder,
+            crate::store::StoreOptions {
+                kind: Default::default(),
+                persist_mode: commonstorage::Durability::Buffer,
+                memory,
+            },
+        )
+        .unwrap();
         let index = SearchIndex::open_with_budget(dir.path().join("search"), memory).unwrap();
         index.bind_store(&store).unwrap();
         (store, index)
@@ -1114,6 +1579,10 @@ fn deletion_meanwhile_passed() {
         store.create_graph(graph).unwrap();
         write_needle(&store, graph, 0);
     }
+    // More than one page of so small a pass.
+    for number in 1..4 {
+        write_needle(&store, &kept, number);
+    }
     let guard = index.lock_graph(gone.as_str());
     let passed = std::thread::scope(|scope| {
         let pass = scope.spawn(|| {
@@ -1160,7 +1629,7 @@ fn leftover_entries_counted() {
     for graph in [&gone, &kept] {
         store.create_graph(graph).unwrap();
     }
-    for number in 0..12 {
+    for number in 0..80 {
         write_needle(&store, &gone, number);
     }
     store.delete_graph(&gone).unwrap();
@@ -1168,7 +1637,8 @@ fn leftover_entries_counted() {
     drain_all(&index, &store);
     write_text(&store, &kept, (0, &"word ".repeat(1_000)));
     let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
-    for number in 0..12 {
+    // More than one pass of so small a size reads.
+    for number in 0..80 {
         let subject = format!("urn:test:rebuild-writes#s{number}");
         let late = crate::store::FtsSubject {
             graph_id: term(EncodedTerm::from_named_node(&gone.0)),
@@ -1238,32 +1708,35 @@ fn alternating_failures_settle() {
     let graphs = [RAW_GRAPH, "urn:test:second"].map(GraphId::new);
     store.create_graph(&graphs[1]).unwrap();
     // A graph is indexed in the order of the ids, so the large text comes last.
-    let mut subjects = [0, 1];
+    let mut subjects = [0, 1, 2, 3];
     subjects.sort_by_key(|number| {
         let name = format!("urn:test:rebuild-writes#s{number}");
         crate::store::hash_term(&EncodedTerm::from_subject_id(&name))
     });
-    let [small, large] = subjects;
-    for graph in &graphs {
-        write_needle(&store, graph, small);
-        write_text(&store, graph, (large, &"word ".repeat(1_000)));
+    for (graph, large) in graphs.iter().zip([2, 3]) {
+        for number in &subjects[..large] {
+            write_needle(&store, graph, *number);
+        }
+        write_text(&store, graph, (subjects[large], &"word ".repeat(1_000)));
     }
     crate::flush_search_queue(&store, &index).unwrap();
     index.prepared_bytes = 16 * 1_024;
-    // The first graph is one pass ahead of the second one.
     store.ensure_reindex(&graphs[0]).unwrap();
-    index.drain_queues(&store, whole_queue(&store)).unwrap();
     let (target, _) = store.ensure_reindex(&graphs[1]).unwrap();
     let (mut pending, answer) = waiting_flush(target);
-    for number in 0..3 {
+    for number in 0..4 {
         for graph in &graphs {
-            write_text(&store, graph, (small, &format!("edit{number}")));
+            write_text(&store, graph, (subjects[0], &format!("edit{number}")));
         }
+        // So small a pass takes two texts. The first graph fails in each second one, while the
+        // other one goes on.
         let mut request = whole_queue(&store);
+        request.bound.chunk = 10;
         request.bound.max_token = Some(target);
         let progress = index.drain_queues(&store, request).unwrap();
+        assert!(progress.remaining, "pass {number}");
         crate::settle_search_failures(&mut pending, &progress.failures);
-        assert_eq!(pending.is_empty(), number == 2, "pass {number}");
+        assert_eq!(pending.is_empty(), number == 3, "pass {number}");
     }
     assert!(matches!(answer.try_recv(), Ok(Err(_))));
 }
@@ -1349,17 +1822,20 @@ fn requeued_stage_isolated() {
             write_text(&store, &graph, (n, "abandonedneedle"));
         }
     }
+    store.catch_up_index().unwrap();
     let (target, _) = store.ensure_reindex(&graph).unwrap();
     let control = DrainControl::default();
-    let work = || GraphWork {
+    let work = GraphWork {
         store: &store,
         graph: &graph,
         control: &control,
         byte_limit: index.work_bytes(),
     };
-    let applied = index.stage_graph(work(), target).unwrap();
-    assert!(matches!(applied, StageOutcome::Pending(1)));
-    let error = index.stage_graph(work(), target).err().unwrap();
+    let bound = StageBound {
+        target,
+        subjects: 2,
+    };
+    let error = index.stage_page(&work, bound).err().unwrap();
     assert!(matches!(error, SearchError::ItemTooLarge { .. }));
 
     let clock = store.get_vector_clock(&graph).unwrap();
@@ -1376,6 +1852,7 @@ fn requeued_stage_isolated() {
     }
     store.enqueue_fts_reindex(&mut batch, term).unwrap();
     store.commit(batch).unwrap();
+    store.catch_up_index().unwrap();
 
     let id = graph_queue_id(QueueKind::Reindex, &graph);
     let input = FailureInput {
@@ -1387,6 +1864,13 @@ fn requeued_stage_isolated() {
         .record_failure(&store, FailedItem { input, error })
         .unwrap();
     assert_eq!(failure.retry_at_ms, 0);
+    index
+        .commit_stages(StagedJobs {
+            store: &store,
+            control: &control,
+            jobs: &[],
+        })
+        .unwrap();
 
     let mut request = whole_queue(&store);
     request.bound.max_token = Some(target);
@@ -1418,22 +1902,125 @@ fn failed_rebuild_bound() {
     write_text(&store, &graph, (1, &"word ".repeat(1_000)));
     index.drain_queues(&store, whole_queue(&store)).unwrap();
 
-    let target = store.current_dirty_token();
+    let request = whole_queue(&store);
+    let target = request.bound.max_token.unwrap();
     let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
     let mut batch = store.new_batch();
     store.enqueue_fts_reindex(&mut batch, term).unwrap();
     store.commit(batch).unwrap();
+    store.catch_up_index().unwrap();
 
-    // A pass takes one text of the graph, so the one that is too large fails in a later pass.
-    let progress = (0..8)
-        .map(|_| {
-            let mut request = whole_queue(&store);
-            request.bound.max_token = Some(target);
-            index.drain_queues(&store, request).unwrap()
-        })
-        .find(|progress| !progress.failures.is_empty())
-        .unwrap();
+    let progress = index.drain_queues(&store, request).unwrap();
+    assert!(!progress.failures.is_empty());
     assert!(progress.recovery.is_none_or(|next| next <= target));
+}
+
+/// Deletes a graph for good and leaves the queue row of the deletion to whoever comes next.
+fn delete_unsettled(store: &GraphStore, graph: &GraphId) {
+    let term = crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    let (actor, clock) = (ActorId::from_bytes([43; 32]), VectorClock::new());
+    let tombstone = GraphTombstone {
+        graph: graph.clone(),
+        delete_event: EventId::graph_delete(graph, actor, &clock),
+        delete_actor: actor,
+        delete_clock: clock,
+    };
+    let mut change = store.begin_change([term].into()).unwrap();
+    let mut tx = store.database().transaction().unwrap();
+    let deleted = change.lend((store, &mut tx), |view| {
+        view.delete_graph_tombstoned(&tombstone)
+    });
+    deleted.unwrap();
+    tx.commit().unwrap();
+    let _ = change.publish();
+}
+
+/// A deletion that the queue does not show yet holds up neither other graphs nor a flush for
+/// work before it. If the entry cannot be removed, a pass fails and is not repeated at once.
+#[test]
+fn unsettled_deletion_passes() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    let graphs = ["kept", "first", "second"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+    for (number, graph) in graphs.iter().enumerate() {
+        store.create_graph(graph).unwrap();
+        write_needle(&store, graph, number as u64);
+    }
+    let hits = |number: usize| {
+        let query = format!("rebuildneedle{number}");
+        index.search(&query, 8).unwrap().len()
+    };
+    let [_, first, second] = &graphs;
+    let target = store.current_dirty_token();
+    let one_pass = |target: u64| {
+        let bound = QueueBound {
+            chunk: 500,
+            max_token: Some(target),
+        };
+        let control = DrainControl::default();
+        index.drain_queues(&store, DrainRequest { bound, control })
+    };
+    delete_unsettled(&store, first);
+    one_pass(target).unwrap();
+    assert_eq!([0, 1, 2].map(hits), [1, 0, 1]);
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+
+    write_needle(&store, second, 3);
+    let target = store.current_dirty_token();
+    delete_unsettled(&store, second);
+    store.arm_commit_failure();
+    assert!(one_pass(target).is_err());
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+    drain_all(&index, &store);
+    assert_eq!([0, 1, 2, 3].map(hits), [1, 0, 0, 0]);
+}
+
+/// Creates a graph with one text, deletes it with `delete` and queues the text again after that, as
+/// an earlier release could do it.
+fn queue_late(
+    (store, index): (&GraphStore, &SearchIndex),
+    delete: impl FnOnce(&GraphStore, &GraphId),
+) {
+    let graph = GraphId::new("urn:test:gone");
+    store.create_graph(&graph).unwrap();
+    write_needle(store, &graph, 0);
+    delete(store, &graph);
+    drain_all(index, store);
+    let term = |term: EncodedTerm| store.lookup_term(&term).unwrap().unwrap();
+    let late = crate::store::FtsSubject {
+        graph_id: term(EncodedTerm::from_named_node(&graph.0)),
+        subject: term(EncodedTerm::from_subject_id("urn:test:rebuild-writes#s0")),
+    };
+    let mut batch = store.new_batch();
+    store.enqueue_fts(&mut batch, late).unwrap();
+    store.commit(batch).unwrap();
+    store.catch_up_index().unwrap();
+    assert_eq!(store.drain_fts_queue(8).unwrap().len(), 1);
+}
+
+/// A text that was queued after the deletion of its graph comes off the queue, although no
+/// deletion is left that would take it along.
+#[test]
+fn late_text_dropped() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    queue_late((&store, &index), delete_unsettled);
+    let target = store.current_dirty_token();
+    assert!(passes_end(&index, &store, target), "the flush never ends");
+    assert!(store.drain_fts_queue(8).unwrap().is_empty());
+}
+
+/// A graph that is missing without a tombstone fails the pass, which is not repeated at once.
+#[test]
+fn missing_graph_fails() {
+    let dir = tempdir().unwrap();
+    let (store, index) = settled(dir.path());
+    queue_late((&store, &index), |store, graph| {
+        store.delete_graph(graph).unwrap();
+    });
+    let passed = index.drain_queues(&store, whole_queue(&store));
+    let failure = passed.map(|progress| progress.remaining).unwrap_err();
+    assert!(failure.to_string().contains("urn:test:gone"), "{failure}");
 }
 
 /// A settled fixture plus one matching document with neither a scope nor a generation key.
@@ -1473,6 +2060,249 @@ fn finish_repair(index: &SearchIndex, store: &GraphStore) {
     assert!(raw_search(index).unwrap().is_empty());
     assert!(!index.queue_repairs(store));
     assert_eq!(0, index.pin_view().searcher.num_docs());
+}
+
+/// A store whose graphs each hold `subjects` matching subjects that no index covers yet.
+fn needle_store(dir: &Path, graphs: u64, subjects: u64) -> (GraphStore, Vec<GraphId>) {
+    let store = GraphStore::open(dir).unwrap();
+    let graphs: Vec<GraphId> = (0..graphs)
+        .map(|graph| GraphId::new(&format!("urn:test:needles:{graph}")))
+        .collect();
+    for graph in &graphs {
+        store.create_graph(graph).unwrap();
+        for subject in 0..subjects {
+            write_needle(&store, graph, subject);
+        }
+    }
+    (store, graphs)
+}
+
+/// Commits used to rebuild every graph into a new index, and then to remove them all.
+fn shared_commits(graphs: u64, subjects: u64) -> (usize, usize) {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), graphs, subjects);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    crate::flush_search_queue(&store, &index).unwrap();
+    let rebuilt = index.commit_count();
+    for subject in 0..subjects {
+        let hits = index.search(&format!("rebuildneedle{subject}"), 100);
+        assert_eq!(graphs.len(), hits.unwrap().len());
+    }
+    for graph in &graphs {
+        store.delete_graph(graph).unwrap();
+    }
+    crate::flush_search_queue(&store, &index).unwrap();
+    assert_eq!(0, index.pin_view().searcher.num_docs());
+    (rebuilt, index.commit_count() - rebuilt)
+}
+
+#[test]
+fn rebuild_shares_commits() {
+    assert_eq!(shared_commits(2, 1), shared_commits(50, 3));
+}
+
+/// The cursors of all graphs that a pass staged are stored in one commit.
+#[test]
+fn cursors_share_commit() {
+    let commits = |graphs: u64| {
+        let dir = tempdir().unwrap();
+        let (store, graphs) = needle_store(dir.path(), graphs, 1);
+        let index = SearchIndex::open_in_memory().unwrap();
+        index.bind_store(&store).unwrap();
+        let control = DrainControl::default();
+        let staged = graphs.iter().map(|graph| {
+            let (target, _) = store.ensure_reindex(graph).unwrap();
+            let work = GraphWork {
+                store: &store,
+                graph,
+                control: &control,
+                byte_limit: index.work_bytes(),
+            };
+            let bound = StageBound {
+                target,
+                subjects: 10,
+            };
+            match index.stage_page(&work, bound).unwrap() {
+                StagePage::Applied { job, .. } => job,
+                StagePage::Covered(_) => unreachable!(),
+            }
+        });
+        let jobs: Vec<_> = staged.collect();
+        let before = store.database().sequence().unwrap();
+        let staged = StagedJobs {
+            store: &store,
+            control: &control,
+            jobs: &jobs,
+        };
+        index.commit_stages(staged).unwrap();
+        for (graph, job) in graphs.iter().zip(&jobs) {
+            let request = GenerationRequest {
+                index_id: index.index_id,
+                graph: graph.clone(),
+            };
+            let stored = store.search_stage(&request).unwrap();
+            assert_eq!(stored.as_ref(), Some(job));
+        }
+        store.database().sequence().unwrap() - before
+    };
+    assert_eq!((commits(2), commits(50)), (1, 1));
+}
+
+/// A graph that is read as a whole holds no state of the store while the index is committed. If the
+/// commit fails, it is read again as another generation, so that no two states are mixed.
+#[test]
+fn stage_lets_go() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 1, 3);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    let control = DrainControl::default();
+    let (target, _) = store.ensure_reindex(&graphs[0]).unwrap();
+    let work = GraphWork {
+        store: &store,
+        graph: &graphs[0],
+        control: &control,
+        byte_limit: index.work_bytes(),
+    };
+    let stage = || {
+        let bound = StageBound {
+            target,
+            subjects: 10,
+        };
+        index.stage_page(&work, bound).unwrap()
+    };
+    let commit = |fails: bool| {
+        let StagePage::Applied { job, subjects, .. } = stage() else {
+            panic!("the graph has to be read");
+        };
+        assert_eq!(subjects, 3);
+        let sources = index.stage_sources.lock().unwrap();
+        let read = sources.by_generation.get(&job.generation);
+        assert!(matches!(read, Some(StageRead::Whole { .. })));
+        drop(sources);
+        let generation = job.generation;
+        index.hooks.commit_failure.store(fails, Ordering::SeqCst);
+        let staged = index.commit_stages(StagedJobs {
+            store: &store,
+            control: &control,
+            jobs: &[job],
+        });
+        (generation, staged)
+    };
+    let (failed, staged) = commit(true);
+    assert!(staged.is_err());
+    let (generation, staged) = commit(false);
+    staged.unwrap();
+    assert_ne!(generation, failed);
+    assert!(matches!(stage(), StagePage::Covered(_)));
+    for subject in 0..3 {
+        let hits = index.search(&format!("rebuildneedle{subject}"), 10);
+        assert_eq!(hits.unwrap().len(), 1);
+    }
+}
+
+/// A reindex by hand that ends between a stage of the worker and its commit takes nothing back.
+#[test]
+fn rollback_preserves_graph() {
+    let dir = tempdir().unwrap();
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    assert!(node.search_worker.shutdown());
+    let (store, index) = (&*node.store, &*node.search);
+    let graph = GraphId::new(RAW_GRAPH);
+    store.create_graph(&graph).unwrap();
+    write_needle(store, &graph, 0);
+    let upto = store.current_dirty_token();
+    let index_id = index.index_id;
+    store
+        .bind_search_rebuild(&RebuildRequest {
+            index_id,
+            index_revision: index.index_revision().unwrap(),
+        })
+        .unwrap();
+    index.reindex_from_store(store, &graph).unwrap();
+    let mut scanned = vec![crate::ScannedGraph {
+        graph: graph.clone(),
+        upto,
+    }];
+    let page = store
+        .queue_search_rebuild(&RebuildScan {
+            index_id,
+            row_limit: 10,
+            byte_limit: index.work_bytes(),
+        })
+        .unwrap();
+    assert!(!page.remaining);
+
+    let control = DrainControl::default();
+    let work = GraphWork {
+        store,
+        graph: &graph,
+        control: &control,
+        byte_limit: index.work_bytes(),
+    };
+    let bound = StageBound {
+        target: page.target,
+        subjects: 10,
+    };
+    let StagePage::Applied { job, .. } = index.stage_page(&work, bound).unwrap() else {
+        panic!("the graph has to be staged");
+    };
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    let manual = node.commit_reindexed_graphs(&mut scanned);
+    let worker = index.commit_stages(StagedJobs {
+        store,
+        control: &control,
+        jobs: &[job],
+    });
+    assert_ne!(manual.is_err(), worker.is_err());
+
+    let target = drain_all(index, store);
+    index.complete_coverage(store, target).unwrap();
+    assert!(!rebuild_bound(store));
+    assert_eq!(index.search("rebuildneedle0", 10).unwrap().len(), 1);
+}
+
+/// Drains until a pass fails, then reports which graphs have a stored stage cursor.
+fn failed_stages(index: &SearchIndex, store: &GraphStore, graphs: &[GraphId]) -> Vec<bool> {
+    index.bind_store(store).unwrap();
+    let failed = (0..8).any(|_| index.drain_queues(store, one_pass(store)).is_err());
+    assert!(failed, "no pass met the armed failure");
+    let staged = |graph: &GraphId| {
+        let request = GenerationRequest {
+            index_id: index.index_id,
+            graph: graph.clone(),
+        };
+        let stage = store.search_stage(&request).unwrap();
+        stage.is_some_and(|stage| stage.cursor.is_some())
+    };
+    graphs.iter().map(staged).collect()
+}
+
+#[test]
+fn failed_commit_replays() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 3, 2);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.hooks.commit_failure.store(true, Ordering::SeqCst);
+    // A stored cursor would skip the documents the failed commit dropped.
+    assert_eq!([false; 3], *failed_stages(&index, &store, &graphs));
+    let target = drain_all(&index, &store);
+    index.complete_coverage(&store, target).unwrap();
+    for query in ["rebuildneedle0", "rebuildneedle1"] {
+        assert_eq!(graphs.len(), index.search(query, 10).unwrap().len());
+    }
+}
+
+#[test]
+fn unreadable_graph_isolated() {
+    let dir = tempdir().unwrap();
+    let (store, graphs) = needle_store(dir.path(), 3, 2);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.hooks.fail_pass.store(true, Ordering::SeqCst);
+    *index.hooks.fail_graph.lock().unwrap() = Some(graphs[2].as_str().to_owned());
+    assert_eq!([true, true, false], *failed_stages(&index, &store, &graphs));
 }
 
 #[test]
@@ -1614,6 +2444,26 @@ fn publication_supersedes_report() {
 }
 
 #[test]
+fn damage_ends_rest() {
+    let dir = tempdir().unwrap();
+    let mut node = CraqleNode::open(dir.path()).unwrap();
+    let graph = crate::tests::rest_worker(&mut node, Duration::from_secs(3_600));
+    let damaged = node.search.active_generation(graph.as_str()).unwrap();
+    let scope = generation_scope(node.search.index_id, graph.as_str(), damaged);
+    node.search
+        .mark_damaged(&node.search.pin_view(), Some(&scope));
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while node.search.active_generation(graph.as_str()) == Some(damaged) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "damage never repaired"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(1, node.search.search("firstneedle", 10).unwrap().len());
+}
+
+#[test]
 fn deleted_graph_ignored() {
     let dir = tempdir().unwrap();
     let (store, index) = settled(dir.path());
@@ -1696,17 +2546,13 @@ fn sweep_removes_unaddressed() {
     let active = index.active_generation(RAW_GRAPH).unwrap();
     let malformed = RawDoc {
         scope: Some(vec![0; 8]),
-        key: Some("not a generation key".to_owned()),
+        key: Some(b"no key of a generation".to_vec()),
         ..RawDoc::valid(&index)
     };
     let orphan_scope = generation_scope(index.index_id, "urn:test:orphan", GenerationId(77));
     let orphan = RawDoc {
         scope: Some(orphan_scope),
-        key: Some(generation_key(
-            index.index_id,
-            "urn:test:orphan",
-            GenerationId(77),
-        )),
+        key: Some(generation_key("urn:test:orphan", GenerationId(77))),
         ..RawDoc::valid(&index)
     };
     let missing = RawDoc {
@@ -1742,7 +2588,7 @@ fn overflow_repair_completes() {
             RawDoc {
                 scope: Some(scope.clone()),
                 stable: None,
-                key: Some(generation_key(index.index_id, &graph, DIRECT_GENERATION)),
+                key: Some(generation_key(&graph, DIRECT_GENERATION)),
                 ..RawDoc::valid(&index)
             },
         );
@@ -1765,6 +2611,7 @@ fn sweep_keeps_staged() {
             graph: staged.clone(),
             target: store.current_dirty_token(),
             session: index.session,
+            anew: false,
         })
         .unwrap();
     write_raw(
@@ -1775,11 +2622,7 @@ fn sweep_keeps_staged() {
                 staged.as_str(),
                 job.generation,
             )),
-            key: Some(generation_key(
-                index.index_id,
-                staged.as_str(),
-                job.generation,
-            )),
+            key: Some(generation_key(staged.as_str(), job.generation)),
             ..RawDoc::valid(&index)
         },
     );
@@ -1804,6 +2647,20 @@ fn finish_failure_resumes() {
     assert!(raw_search(&index).unwrap().is_empty());
 }
 
+/// Damage that is reported again during its rebuild leaves no pass behind the work of that rebuild.
+#[test]
+fn repeated_requests_progress() {
+    let dir = tempdir().unwrap();
+    let (store, index) = unaddressed(dir.path());
+    for _ in 0..2 {
+        raw_search(&index).unwrap_err();
+        index.drain_queues(&store, one_pass(&store)).unwrap();
+    }
+    let target = store.current_dirty_token();
+    index.complete_coverage(&store, target).unwrap();
+    assert!(raw_search(&index).unwrap().is_empty());
+}
+
 /// A store with one text whose new index is bound to its first rebuild.
 fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
     let store = Arc::new(GraphStore::open(root.join("store")).unwrap());
@@ -1815,24 +2672,381 @@ fn first_rebuild(root: &Path) -> (Arc<GraphStore>, Arc<SearchIndex>) {
     (store, index)
 }
 
+/// Whether each of these graphs is found by all its needles, of which the count is given.
+fn assert_complete(index: &SearchIndex, graphs: &[(GraphId, u64)], case: &str) {
+    for (graph, needles) in graphs {
+        for needle in 0..*needles {
+            let hits = index
+                .search(&format!("rebuildneedle{needle}"), 1_000)
+                .unwrap();
+            let hits = hits.iter().filter(|hit| hit.graph_id == graph.as_str());
+            assert_eq!(hits.count(), 1, "{case}: {graph} {needle}");
+        }
+    }
+}
+
+/// Graphs that come during a rebuild lose no text, wherever it stands and also if it never ends.
+/// Once it has listed all graphs, they are indexed text by text, as without a rebuild.
+#[test]
+fn late_graphs_complete() {
+    let term = |graph: &GraphId| crate::store::hash_term(&EncodedTerm::from_named_node(&graph.0));
+    for case in [
+        "listing", "listed", "opened", "damaged", "replaced", "stuck",
+    ] {
+        let dir = tempdir().unwrap();
+        let open = |folder: &str| {
+            let mut index = SearchIndex::open(dir.path().join(folder)).unwrap();
+            index.prepared_bytes = 1 << 20;
+            index
+        };
+        let store = GraphStore::open(dir.path().join("store")).unwrap();
+        let mut graphs: Vec<_> = (0..12)
+            .map(|number| GraphId::new(&format!("urn:test:early:{number}")))
+            .collect();
+        graphs.sort_by_key(&term);
+        write_graphs(&store, &graphs, (2, "early"));
+        for graph in &graphs {
+            (0..2).for_each(|number| write_needle(&store, graph, number));
+        }
+        let mut expected: Vec<_> = graphs.iter().map(|graph| (graph.clone(), 2)).collect();
+        let (mut store, mut index) = (store, open("search"));
+        crate::flush_search_queue(&store, &index).unwrap();
+        drop(index);
+        // Another index lists all graphs again, although their texts left the queue long ago.
+        index = open("other");
+        index.bind_store(&store).unwrap();
+        assert!(store.drain_fts_queue(1).unwrap().is_empty());
+        if case == "stuck" {
+            write_text(&store, &graphs[0], (9, &"word ".repeat(200_000)));
+        }
+        let list = |store: &GraphStore, index: &SearchIndex, rows| {
+            let scan = RebuildScan {
+                index_id: index.index_id,
+                row_limit: rows,
+                byte_limit: 1 << 20,
+            };
+            store.queue_search_rebuild(&scan).unwrap().remaining
+        };
+        assert!(list(&store, &index, 6));
+        // One of these lies before the place that the list has reached, one behind it.
+        let names = (0..).map(|number| GraphId::new(&format!("urn:test:late:{number}")));
+        let place = term(&graphs[5]);
+        let before = names.clone().find(|graph| term(graph) < place).unwrap();
+        let behind = names.clone().find(|graph| term(graph) > place).unwrap();
+        for graph in [&before, &behind] {
+            store.create_graph(graph).unwrap();
+            (0..2).for_each(|number| write_needle(&store, graph, number));
+            expected.push((graph.clone(), 2));
+        }
+        if case == "listing" {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        while list(&store, &index, 6) {}
+        assert!(store.rebuild_listed(index.index_id).unwrap());
+
+        // The first of these comes in one step, the second one in several.
+        let [single, stepped] = ["single", "stepped"].map(|name| {
+            let graph = GraphId::new(&format!("urn:test:{name}"));
+            store.create_graph(&graph).unwrap();
+            graph
+        });
+        (0..3).for_each(|number| write_needle(&store, &single, number));
+        write_needle(&store, &stepped, 0);
+        match case {
+            "opened" => {
+                store.persist().unwrap();
+                drop((store, index));
+                store = GraphStore::open(dir.path().join("store")).unwrap();
+                index = open("other");
+                index.bind_store(&store).unwrap();
+            }
+            "damaged" => index.rebuild_owed.request(),
+            _ => {}
+        }
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+        let whole = store.drain_reindex_queue(100).unwrap();
+        for graph in [&single, &stepped] {
+            assert!(whole.iter().all(|entry| entry.graph != *graph), "{case}");
+            assert!(index.active_generation(graph.as_str()).is_some(), "{case}");
+        }
+        if case == "replaced" {
+            drop(index);
+            index = open("third");
+            index.bind_store(&store).unwrap();
+        }
+        // So many texts come at once that the queue takes the whole graph instead of them.
+        write_needle(&store, &stepped, 1);
+        let texts = store.drain_fts_queue(100).unwrap();
+        let texts: Vec<_> = (texts.into_iter())
+            .filter(|entry| entry.graph == stepped)
+            .collect();
+        store.acknowledge_fts_queue(&texts).unwrap();
+        store.ensure_reindex(&stepped).unwrap();
+        index.drain_queues(&store, whole_queue(&store)).unwrap();
+        write_needle(&store, &stepped, 2);
+        expected.extend([(single, 3), (stepped, 3)]);
+
+        let flushed = crate::flush_search_queue(&store, &index);
+        assert_eq!(flushed.is_err(), case == "stuck", "{case}: {flushed:?}");
+        for _ in 0..8 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        assert_eq!(rebuild_bound(&store), case == "stuck", "{case}");
+        let found = if case == "stuck" {
+            &expected[1..]
+        } else {
+            &expected
+        };
+        assert_complete(&index, found, case);
+    }
+}
+
+/// Waits until the background work has done this.
+fn wait_until(done: impl Fn() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// While a rebuild is pending, no pass goes on to work that came after its beginning, unless a graph
+/// that cannot be indexed keeps the rebuild from its end anyway.
+#[test]
+fn rebuild_pass_bounded() {
+    for stuck in [false, true] {
+        let dir = tempdir().unwrap();
+        let (store, mut index) = first_rebuild(dir.path());
+        Arc::get_mut(&mut index).unwrap().prepared_bytes = 1 << 20;
+        if stuck {
+            let large = queue_graph(&store, 0, 0);
+            write_text(&store, &large, (0, &"word ".repeat(200_000)));
+        }
+        for _ in 0..8 {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+        }
+        assert!(rebuild_bound(&store));
+        assert_eq!(store.has_search_failures().unwrap(), stuck);
+        write_needles(&store, 0..20);
+        let later = store.clone();
+        let mut first = true;
+        *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+            if std::mem::take(&mut first) {
+                write_needles(&later, 20..50);
+            }
+        }));
+        let mut request = whole_queue(&store);
+        let target = request.bound.max_token;
+        request.control.overlap = Some(Duration::ZERO);
+        let progress = index.drain_queues(&store, request).unwrap();
+        assert_eq!(progress.covered, if stuck { 50 } else { 20 });
+        assert_eq!(progress.recovery > target, stuck);
+    }
+}
+
+/// A rebuild ends although two documents that are indexed already change again in each pass.
+#[test]
+fn rewrites_release_rebuild() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    drain_all(&index, &store);
+    write_needles(&store, 0..2);
+    let rounds = Arc::new(AtomicU64::new(0));
+    let (writer, count) = (store.clone(), rounds.clone());
+    *index.hooks.snapshot.lock().unwrap() = Some(Box::new(move || {
+        if rebuild_bound(&writer) {
+            let number = count.fetch_add(1, Ordering::SeqCst);
+            if number < 8 {
+                let text = format!("again{number}");
+                write_graphs(&writer, &[GraphId::new(RAW_GRAPH)], (2, &text));
+            }
+        }
+    }));
+    let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    worker.waker.wake();
+    wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
+    assert!((1..8).contains(&rounds.load(Ordering::SeqCst)));
+}
+
+/// A graph that is queued as a whole for earlier work takes the place of that work, also when it
+/// waits already at a later one, and then keeps it.
+#[test]
+fn reindex_takes_place() {
+    for waits in [false, true] {
+        let dir = tempdir().unwrap();
+        let (store, index) = settled(dir.path());
+        let graph = GraphId::new(RAW_GRAPH);
+        write_needle(&store, &graph, 0);
+        let since = store.drain_fts_queue(1).unwrap()[0].tokens.oldest;
+        write_needle(&store, &graph, 1);
+        if waits {
+            assert!(store.ensure_reindex(&graph).unwrap().0 > since);
+        }
+        assert_eq!(store.reindex_since(&graph, since).unwrap(), (since, true));
+        assert_eq!(store.reindex_since(&graph, since).unwrap(), (since, false));
+        let queued = QueueScan {
+            after: None,
+            max_token: Some(since),
+            row_limit: 8,
+            byte_limit: 4_096,
+        };
+        let queued = store.scan_fts_reindexes(&queued).unwrap().entries;
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].tokens.oldest, since);
+        assert_eq!(queued[0].tokens.latest, store.current_dirty_token());
+        crate::flush_search_queue(&store, &index).unwrap();
+        assert!(store.drain_reindex_queue(8).unwrap().is_empty());
+        for needle in ["rebuildneedle0", "rebuildneedle1"] {
+            assert_eq!(index.search(needle, 8).unwrap().len(), 1, "{needle}");
+        }
+    }
+}
+
+/// Creates a graph in each pass while a rebuild is pending, and counts them.
+fn write_meanwhile(store: &Arc<GraphStore>, index: &SearchIndex) -> Arc<AtomicU64> {
+    let written = Arc::new(AtomicU64::new(0));
+    let (writer, counted) = (store.clone(), written.clone());
+    *index.hooks.pass.lock().unwrap() = Some(Box::new(move || {
+        let number = counted.load(Ordering::SeqCst);
+        if number < 60 && rebuild_bound(&writer) {
+            let graph = GraphId::new(&format!("urn:test:meanwhile:{number}"));
+            writer.create_graph(&graph).unwrap();
+            write_needle(&writer, &graph, 1);
+            counted.store(number + 1, Ordering::SeqCst);
+        }
+    }));
+    written
+}
+
+/// A rebuild ends although a graph is created in each of its passes, and no text of these is lost:
+/// also when a graph came after the list was made, the store opened again or a flush waits.
+#[test]
+fn rebuild_outruns_writer() {
+    let mut endless = Vec::new();
+    for case in ["at once", "listed", "opened again", "flush"] {
+        let dir = tempdir().unwrap();
+        let (mut store, mut index) = first_rebuild(dir.path());
+        if case != "at once" {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
+            let late = GraphId::new("urn:test:late");
+            store.create_graph(&late).unwrap();
+            write_needle(&store, &late, 2);
+        }
+        if case == "opened again" {
+            store.persist().unwrap();
+            drop((store, index));
+            store = Arc::new(GraphStore::open(dir.path().join("store")).unwrap());
+            index = Arc::new(SearchIndex::open(dir.path().join("search")).unwrap());
+            index.bind_store(&store).unwrap();
+        }
+        assert!(rebuild_bound(&store), "{case}");
+        let written = write_meanwhile(&store, &index);
+        let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+        match case {
+            "flush" => worker.flush().unwrap(),
+            _ => worker.waker.wake(),
+        }
+        wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
+        let written = written.load(Ordering::SeqCst);
+        if written >= 10 {
+            endless.push((case, written));
+        }
+        worker.flush().unwrap();
+        let late = u64::from(case != "at once");
+        for (needle, expected) in [(0, 1), (1, written), (2, late)] {
+            let hits = index.search(&format!("rebuildneedle{needle}"), 100);
+            assert_eq!(hits.unwrap().len() as u64, expected, "{case} {needle}");
+        }
+    }
+    assert!(endless.is_empty(), "{endless:?}");
+}
+
+/// A rebuild ends also when one flush after the other gives up in the middle of a pass.
+#[test]
+fn abandoned_flushes_passed() {
+    let dir = tempdir().unwrap();
+    let (store, index) = first_rebuild(dir.path());
+    let written = write_meanwhile(&store, &index);
+    let write = index.hooks.pass.lock().unwrap().take();
+    let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    let (sender, writer) = (worker.waker.sender.clone(), store.clone());
+    let mut write = write.unwrap();
+    let mut last: Option<DrainControl> = None;
+    *index.hooks.pass.lock().unwrap() = Some(Box::new(move || {
+        if let Some(control) = last.take() {
+            control.cancel();
+        }
+        write();
+        if !rebuild_bound(&writer) {
+            return;
+        }
+        let (reply, _) = mpsc::channel();
+        let target = writer.current_dirty_token();
+        let request = crate::SearchWorkerMessage::flush_reply(reply, target);
+        if let crate::SearchWorkerMessage::Flush(request) = &request {
+            last = Some(request.control.clone());
+        }
+        drop(sender.try_send(request));
+    }));
+    worker.waker.wake();
+    wait_until(|| !rebuild_bound(&store), "the rebuild never ends");
+    let written = written.load(Ordering::SeqCst);
+    assert!((1..10).contains(&written), "{written} passes");
+}
+
+/// The first pass of a rebuild takes the list of all graphs, however little a pass may read, so
+/// graphs that come later do not move its target.
+#[test]
+fn rebuild_lists_once() {
+    let dir = tempdir().unwrap();
+    let (store, _) = needle_store(dir.path(), 20, 1);
+    let index = SearchIndex::open_in_memory().unwrap();
+    index.bind_store(&store).unwrap();
+    let target = store.current_dirty_token();
+    let covers = |target: u64| {
+        let mut request = whole_queue(&store);
+        request.bound.chunk = 5;
+        request.bound.max_token = Some(target);
+        index.drain_queues(&store, request).unwrap().recovery
+    };
+    let first = covers(target);
+    assert!(first > Some(target));
+    for number in 0..20 {
+        queue_graph(&store, number, 1);
+    }
+    assert_eq!(covers(first.unwrap()), first);
+}
+
+/// A rebuild that a graph keeps from its end, since it can never be indexed, holds no later text up.
+#[test]
+fn stuck_rebuild_passed() {
+    let dir = tempdir().unwrap();
+    let (store, mut index) = first_rebuild(dir.path());
+    Arc::get_mut(&mut index).unwrap().prepared_bytes = 16 * 1_024;
+    let large = GraphId::new(RAW_GRAPH);
+    write_text(&store, &large, (0, &"word ".repeat(1_000)));
+    let worker = crate::SearchUpdateWorker::start(store.clone(), index.clone());
+    worker.flush().unwrap_err();
+    for number in 1..4 {
+        let graph = GraphId::new(&format!("urn:test:late:{number}"));
+        store.create_graph(&graph).unwrap();
+        write_needle(&store, &graph, number);
+        worker.waker.wake();
+        let query = format!("rebuildneedle{number}");
+        let found = || index.search(&query, 8).unwrap().len() == 1;
+        wait_until(found, "a later text is never found");
+        assert!(rebuild_bound(&store));
+    }
+}
+
 /// Work that joins a graph while the first rebuild stages it is drained by the same flush.
 #[test]
 fn joined_work_drained() {
     for reopened in [false, true] {
         let dir = tempdir().unwrap();
         let (mut store, mut index) = first_rebuild(dir.path());
-        let request = GenerationRequest {
-            index_id: index.index_id,
-            graph: GraphId::new(RAW_GRAPH),
-        };
-        while store.search_stage(&request).unwrap().is_none() {
-            let bound = QueueBound {
-                chunk: 500,
-                max_token: Some(store.current_dirty_token()),
-            };
-            let control = DrainControl::default();
-            let request = DrainRequest { bound, control };
-            index.drain_queues(&store, request).unwrap();
+        while !store.has_search_stages().unwrap() {
+            index.drain_queues(&store, whole_queue(&store)).unwrap();
         }
         let graph = GraphId::new(RAW_GRAPH);
         write_needle(&store, &graph, 1);
@@ -1857,16 +3071,25 @@ fn joined_work_drained() {
     }
 }
 
-/// Graphs that come or go while the first rebuild ends fail no flush and are settled later.
+/// Graphs that come or go while the first rebuild ends fail no flush and are settled later,
+/// whether or not the index worker gave their work a place in the queue yet.
 #[test]
 fn late_changes_settled() {
     let late = GraphId::new("urn:test:late");
     let first = GraphId::new(RAW_GRAPH);
     let mut failed = Vec::new();
-    for (name, expected) in [("empty", 1), ("created", 2), ("deleted", 0)] {
+    for (name, waits, expected) in [
+        ("empty", false, 1),
+        ("created", false, 2),
+        ("created", true, 2),
+        ("deleted", false, 0),
+        ("deleted", true, 0),
+    ] {
         let dir = tempdir().unwrap();
         let (store, index) = first_rebuild(dir.path());
         let target = drain_all(&index, &store);
+        store.pause_index_worker(true);
+        let worker = waits.then(|| crate::store::IndexWorker::start(store.clone()));
         match name {
             "deleted" => store.delete_graph(&first).unwrap(),
             _ => store.create_graph(&late).unwrap(),
@@ -1875,15 +3098,16 @@ fn late_changes_settled() {
             write_needle(&store, &late, 1);
         }
         let ended = index.complete_coverage(&store, target);
-        failed.extend(ended.err().map(|error| (name, error)));
+        failed.extend(ended.err().map(|error| (name, waits, error)));
         // Opening the store again now builds nothing anew.
         assert_eq!(index.bind_store(&store).unwrap(), None, "{name}");
         let target = drain_all(&index, &store);
         let ended = index.complete_coverage(&store, target);
-        failed.extend(ended.err().map(|error| (name, error)));
+        failed.extend(ended.err().map(|error| (name, waits, error)));
         let hits = ["rebuildneedle0", "rebuildneedle1"].map(|needle| index.search(needle, 8));
         let hits: usize = hits.into_iter().map(|hits| hits.unwrap().len()).sum();
         assert_eq!(expected, hits, "{name}");
+        drop(worker);
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
@@ -1909,6 +3133,7 @@ fn lost_folder_rebuilt() {
     for case in [
         "deleted before",
         "deleted meanwhile",
+        "deletion unsettled",
         "stopped",
         "rows dropped",
     ] {
@@ -1936,16 +3161,19 @@ fn lost_folder_rebuilt() {
                 store.drop_search_rows(true);
                 store.persist().unwrap();
             }
-            "deleted meanwhile" | "stopped" => {
+            "deleted meanwhile" | "deletion unsettled" | "stopped" => {
                 let (store, index, owed) = open();
                 assert!(owed.is_some(), "{case}");
                 index.drain_queues(&store, whole_queue(&store)).unwrap();
-                if case == "deleted meanwhile" {
-                    // A flush from before the deletion ends without it.
+                if case != "stopped" {
+                    // A flush from before the deletion ends without it, also if the queue does not
+                    // show the deletion yet.
                     let target = store.current_dirty_token();
-                    store.delete_graph(&graphs[1]).unwrap();
-                    store.set_graph_tombstone(&graphs[1]).unwrap();
-                    assert!(passes_end(&index, &store, target));
+                    delete_unsettled(&store, &graphs[1]);
+                    if case == "deleted meanwhile" {
+                        store.catch_up_index().unwrap();
+                    }
+                    assert!(passes_end(&index, &store, target), "{case}");
                     index.complete_coverage(&store, target).unwrap();
                 }
                 store.persist().unwrap();
@@ -1955,23 +3183,19 @@ fn lost_folder_rebuilt() {
         let node = CraqleNode::open(dir.path()).unwrap();
         let flushed = node.flush_search_updates();
         assert!(flushed.is_ok(), "{case}: {flushed:?}");
-        let expected = if case == "deleted meanwhile" { 1 } else { 2 };
-        let request = SearchRequest {
-            query: "folderneedle",
-            limit: 10,
+        let expected = if case.starts_with("delet") && case != "deleted before" {
+            1
+        } else {
+            2
         };
-        let hits = node.search(&AllowAllAuthorizer, request).unwrap();
-        assert_eq!(expected, hits.len(), "{case}");
+        assert_eq!(expected, hit_count(&node, "folderneedle"), "{case}");
         drop(node);
 
         let (store, index, owed) = open();
         assert_eq!(owed, None, "{case}: the index is built once");
         // A living graph that names another index is still damage.
-        let other = GenerationRequest {
-            index_id: [9; 16],
-            graph: graphs[2].clone(),
-        };
-        store.ensure_search_generation(&other).unwrap();
+        let living = std::slice::from_ref(&graphs[2]);
+        store.ensure_search_generations([9; 16], living).unwrap();
         assert!(index.bind_store(&store).unwrap().is_some(), "{case}");
     }
 }

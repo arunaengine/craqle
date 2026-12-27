@@ -259,7 +259,7 @@ fn prepare_paired_data(fixture: &Fixture, graph: &GraphId) -> CopiedData {
         .expect("settle paired native data search work");
     fixture
         .node()
-        .persist_fjall()
+        .persist_store()
         .expect("persist paired native data graph");
     let graph_copy = copy_named_data(fixture, graph);
     assert_eq!(graph_copy.triples, triples.len());

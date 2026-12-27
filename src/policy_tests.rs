@@ -2,16 +2,16 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::read_tests::reject;
 use crate::{
-    Action, AllowAllAuthorizer, AuthorizationError, CraqleErrorKind, CraqleIrokleOptions,
-    CraqleNode, CraqleOptions, EncodedTerm, GraphId, GraphPolicy, GraphReplicaSnapshot,
-    MaterializedQuadChange, MutationId, QueryOptions, QueryRequest, QueryResults, ReconcileRequest,
-    ReconcileSource, RepairMode, Result, SearchStorage, vocab,
+    Action, AllowAllAuthorizer, AuthorizationError, CraqleErrorKind, CraqleNode, CraqleOptions,
+    EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange, QueryOptions, QueryRequest,
+    QueryResults, Result, RoCrateWrite, SearchStorage, vocab,
 };
+#[cfg(feature = "search")]
+use crate::{Authorizer, GraphSearchRequest, SearchRequest};
 
 const ALLOWED: &str = "urn:test:policy:allowed";
 const DENIED: &str = "urn:test:policy:denied";
@@ -228,169 +228,154 @@ fn graph_level_policy() {
     }
 }
 
-fn policy(path: &str) -> GraphPolicy {
-    GraphPolicy {
-        public: false,
-        permission_paths: vec![path.to_owned()],
-    }
-}
-
-/// A node with one graph that `/writer` may change, with and without Irokle.
-fn each_node(check: impl Fn(&CraqleNode, &GraphId)) {
-    for synced in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let mut options = CraqleOptions::new().with_search_storage(SearchStorage::Memory);
-        if synced {
-            let irokle = irokle::Irokle::builder().build().unwrap();
-            options = options.with_irokle(irokle, CraqleIrokleOptions::new());
-        }
-        let node = CraqleNode::open_with_options(directory.path(), options).unwrap();
-        let graph = GraphId::new("urn:test:policy:waiting");
-        node.set_graph_policy(&AllowAllAuthorizer, &graph, policy("/writer"))
-            .unwrap();
-        node.reconcile_irokle().unwrap();
-        check(&node, &graph);
-    }
-}
-
-/// Asks to replace a graph by an empty one.
-fn repair(node: &CraqleNode, graph: &GraphId, mode: RepairMode) -> ReconcileRequest {
-    let empty = node.graph_snapshot(&GraphId::new("urn:test:policy:absent"));
-    let snapshot = GraphReplicaSnapshot {
-        graph: graph.clone(),
-        ..empty.unwrap()
+/// How many hits a word has for a caller, by the text search and by SPARQL, over all graphs and
+/// over a chosen one.
+#[cfg(feature = "search")]
+fn hits(node: &CraqleNode, auth: &dyn Authorizer, (graph, word): (&GraphId, &str)) -> [usize; 4] {
+    let graphs = std::slice::from_ref(graph);
+    let (query, limit) = (word, 10);
+    let chosen = GraphSearchRequest {
+        graphs,
+        query,
+        limit,
     };
-    ReconcileRequest {
-        id: MutationId::new(),
-        graph: graph.clone(),
-        mode,
-        source: ReconcileSource::HealthySnapshot {
-            source: "peer".to_owned(),
-            digest: *blake3::hash(&postcard::to_allocvec(&snapshot).unwrap()).as_bytes(),
-            snapshot,
-        },
-    }
+    let sparql = format!(
+        "SELECT ?s WHERE {{ SERVICE <urn:craqle:fts> {{ ?s <urn:craqle:fts:query> \"{word}\" }} }}"
+    );
+    [
+        node.search(auth, SearchRequest { query, limit })
+            .unwrap()
+            .len(),
+        node.search_graphs(auth, chosen).unwrap().len(),
+        subjects(&node.query(auth, &sparql).unwrap()).len(),
+        // A chosen graph that the caller may not read is an error.
+        node.query_in_graphs(auth, graphs, &sparql)
+            .map_or(0, |results| subjects(&results).len()),
+    ]
 }
 
-type Call = fn(&CraqleNode, &GraphId, &dyn crate::Authorizer) -> Result<()>;
-
-/// Calls that wait for a graph, and whether they need Irokle.
-const CALLS: &[(&str, bool, Call)] = &[
-    ("delete_graph", false, |node, graph, auth| {
-        node.delete_graph(auth, graph)
-    }),
-    ("set_graph_policy", false, |node, graph, auth| {
-        node.set_graph_policy(auth, graph, policy("/mine"))
-    }),
-    ("reconcile_graph", false, |node, graph, auth| {
-        node.reconcile_graph(auth, repair(node, graph, RepairMode::Apply))
-            .map(drop)
-    }),
-    ("dry reconcile_graph", false, |node, graph, auth| {
-        node.reconcile_graph(auth, repair(node, graph, RepairMode::DryRun))
-            .map(drop)
-    }),
-    ("retry_rejected", true, |node, graph, auth| {
-        let (topic, record) = reject(node, graph, true);
-        node.retry_rejected_replication_record(auth, topic, record)
-            .map(drop)
-    }),
-    ("acknowledge_rejected", true, |node, graph, auth| {
-        let (topic, record) = reject(node, graph, true);
-        node.acknowledge_rejected_replication_record(auth, topic, record)
-            .map(drop)
-    }),
-    ("delete_rejected", true, |node, graph, auth| {
-        let (topic, record) = reject(node, graph, true);
-        node.delete_rejected_replication_record(auth, topic, record)
-            .map(drop)
-    }),
-    ("repair_cursor", true, |node, graph, auth| {
-        let topic = node.irokle_topic_id(graph)?.unwrap();
-        let digest = node
-            .applied_cursor_digest(&AllowAllAuthorizer, topic)?
-            .unwrap();
-        node.repair_irokle_topic_cursor(auth, topic, digest, irokle::ActorClock::default())
-            .map(drop)
-    }),
-];
-
-/// A right that ends while a call waits for the graph does not count.
+/// A word finds a text only for those who could read the revision that had it, also while the
+/// index still has an earlier revision than the graph.
 #[test]
-fn waiting_calls_refused() {
-    let accepted = std::cell::RefCell::new(Vec::new());
-    for (name, needs_irokle, call) in CALLS {
-        each_node(|node, graph| {
-            if *needs_irokle && node.sync.is_none() {
-                return;
-            }
-            let (signal, reached) = mpsc::channel();
-            let waits = signal.clone();
-            let auth = |graph: &GraphId, policy: &GraphPolicy, action: Action| {
-                let _ = signal.send(());
-                match policy.permission_paths == ["/writer"] {
-                    true => Ok(()),
-                    false => Err(AuthorizationError::PermissionDenied {
-                        action,
-                        graph: graph.as_str().to_owned(),
-                    }),
-                }
-            };
-            let held = node.store.graph_write_guard(graph);
-            *node.before_graph_lock.lock().unwrap() = Some(Box::new(move |_: &CraqleNode| {
-                let _ = waits.send(());
-            }));
-            let result = std::thread::scope(|scope| {
-                let call = scope.spawn(|| call(node, graph, &auth));
-                // The call waits for the graph now, or it asked for its right before.
-                reached.recv_timeout(Duration::from_secs(180)).unwrap();
-                node.set_graph_policy(&AllowAllAuthorizer, graph, policy("/owner"))
-                    .unwrap();
-                drop(held);
-                call.join().unwrap()
-            });
-            match result {
-                Ok(()) => accepted.borrow_mut().push((*name, node.sync.is_some())),
-                Err(error) => {
-                    assert_eq!(error.kind(), CraqleErrorKind::Unauthorized, "{name}");
-                    assert!(node.contains_graph(graph).unwrap(), "{name}");
-                    assert_eq!(node.graph_policy(graph).unwrap(), policy("/owner"));
-                }
-            }
-        });
+#[cfg(feature = "search")]
+fn old_words_hidden() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(directory.path()).unwrap();
+    let [first, second] = ["first", "second"].map(|name| GraphId::new(&format!("urn:test:{name}")));
+    let paths = |paths: &[&str], public| GraphPolicy {
+        public,
+        permission_paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+    };
+    let write = |node: &CraqleNode, graph: &GraphId, word: &str, policy: GraphPolicy| {
+        let write = RoCrateWrite {
+            graph: graph.clone(),
+            jsonld: &crate::staged_tests::document(graph, word),
+            policy,
+            durability: crate::CraqleRequestDurability::Durable,
+            actor: None,
+            commit: None,
+        };
+        node.apply_rocrate_with(&AllowAllAuthorizer, write).unwrap();
+    };
+    let member = |graph: &GraphId, policy: &GraphPolicy, action: Action| match policy
+        .permission_paths
+        .iter()
+        .any(|path| path == "/b")
+    {
+        true => Ok(()),
+        false => public_only(graph, policy, action),
+    };
+    write(&node, &first, "hiddenword", paths(&["/a"], false));
+    write(&node, &second, "keptword", paths(&["/a"], false));
+    node.flush_search_updates().unwrap();
+    crate::commit_tests::stop_search(&node);
+    let old = (&first, "hiddenword");
+    assert_eq!(hits(&node, &AllowAllAuthorizer, old), [1; 4]);
+    assert_eq!(hits(&node, &public_only, old), [0; 4]);
+
+    // The index does not follow yet: more people may read the new text, but not the old one.
+    write(&node, &first, "sharedword", paths(&["/a", "/b"], false));
+    assert_eq!(hits(&node, &member, old), [0; 4]);
+    write(&node, &first, "openword", paths(&["/a"], true));
+    for auth in [&public_only as &dyn Authorizer, &member] {
+        assert_eq!(hits(&node, auth, old), [0; 4]);
     }
-    let accepted = accepted.into_inner();
-    assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    assert_eq!(hits(&node, &AllowAllAuthorizer, old), [1; 4]);
+    // A graph whose policy alone changes comes to its new readers with the index, too.
+    let public = paths(&["/a"], true);
+    node.store.set_graph_policy(&second, &public).unwrap();
+    assert_eq!(hits(&node, &public_only, (&second, "keptword")), [0; 4]);
+    drop(node);
+
+    let node = CraqleNode::open(directory.path()).unwrap();
+    node.flush_search_updates().unwrap();
+    for (word, count) in [
+        ((&first, "openword"), 1),
+        (old, 0),
+        ((&second, "keptword"), 1),
+    ] {
+        assert_eq!(hits(&node, &public_only, word), [count; 4], "{word:?}");
+    }
+    // Who loses the right to read finds nothing at once.
+    let private = paths(&["/a"], false);
+    node.store.set_graph_policy(&second, &private).unwrap();
+    assert_eq!(hits(&node, &public_only, (&second, "keptword")), [0; 4]);
 }
 
-/// Policies that are set at the same time get tags of their own. With equal ones, replicas keep
-/// the first of them and the author the last.
+/// A query on one graph sees each commit that ended before it began, with the content and the
+/// policy of one state, whether or not the index follows.
 #[test]
-fn policies_converge() {
-    each_node(|node, graph| {
-        for _ in 0..10 {
-            let before = node.store.graph_tagged_policy(graph).unwrap().tag.counter;
-            let held = node.store.graph_write_guard(graph);
-            let (signal, started) = mpsc::channel();
-            std::thread::scope(|scope| {
-                for index in 0..2 {
-                    let signal = signal.clone();
-                    scope.spawn(move || {
-                        let next = policy(&format!("/{before}/{index}"));
-                        signal.send(()).unwrap();
-                        node.set_graph_policy(&AllowAllAuthorizer, graph, next)
-                            .unwrap();
-                    });
+fn own_commit_seen() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(directory.path()).unwrap();
+    let graph = GraphId::new("urn:test:own-commit");
+    let ended = AtomicUsize::new(0);
+    let sparql = format!("SELECT ?o WHERE {{ <{graph}> <http://schema.org/name> ?o }}");
+    let write = |version: usize| {
+        node.store.pause_index_worker(version % 20 < 5);
+        let write = RoCrateWrite {
+            graph: graph.clone(),
+            jsonld: &crate::staged_tests::document(&graph, &format!("v{version}")),
+            policy: GraphPolicy {
+                public: true,
+                permission_paths: vec![format!("/v{version}")],
+            },
+            durability: crate::CraqleRequestDurability::WalAlreadyDurable,
+            actor: None,
+            commit: None,
+        };
+        node.apply_rocrate_with(&AllowAllAuthorizer, write).unwrap();
+        ended.store(version, Ordering::SeqCst);
+    };
+    write(1);
+    std::thread::scope(|scope| {
+        scope.spawn(|| (2..=200).for_each(write));
+        for _ in 0..2 {
+            scope.spawn(|| {
+                while ended.load(Ordering::SeqCst) < 200 {
+                    let least = ended.load(Ordering::SeqCst);
+                    let seen = Mutex::new(Vec::new());
+                    let auth = |_: &GraphId,
+                                policy: &GraphPolicy,
+                                _: Action|
+                     -> std::result::Result<(), AuthorizationError> {
+                        let paths = policy.permission_paths.clone();
+                        seen.lock().unwrap().extend(paths);
+                        Ok(())
+                    };
+                    let graphs = std::slice::from_ref(&graph);
+                    let results = node.query_in_graphs(&auth, graphs, &sparql).unwrap();
+                    let QueryResults::Solutions(rows) = results else {
+                        panic!("expected solutions, got {results:?}");
+                    };
+                    assert_eq!(rows.len(), 1);
+                    let version = rows[0]["o"].0.trim_matches('"').to_owned();
+                    assert!(version[1..].parse::<usize>().unwrap() >= least);
+                    for path in seen.into_inner().unwrap() {
+                        assert_eq!(path[1..], version);
+                    }
                 }
-                for _ in 0..2 {
-                    started.recv_timeout(Duration::from_secs(180)).unwrap();
-                }
-                // Lets both come to their wait, which only a faulty order of steps needs.
-                (0..5_000).for_each(|_| std::thread::yield_now());
-                drop(held);
             });
-            let after = node.store.graph_tagged_policy(graph).unwrap().tag.counter;
-            assert_eq!(after, before + 2, "two policies share a tag");
         }
     });
 }

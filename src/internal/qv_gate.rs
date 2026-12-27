@@ -43,7 +43,8 @@ impl QvCommitGate {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes ownership for maintenance that must not wait, such as a rebuild.
+    /// Takes ownership without waiting.
+    #[cfg(test)]
     pub(crate) fn try_acquire(&self) -> Option<QvCommitOwner<'_>> {
         let mut state = self.lock();
         if state.owner.is_none() && state.waiters.is_empty() {

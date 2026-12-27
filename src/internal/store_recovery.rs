@@ -121,7 +121,7 @@ fn encode_quad(store: &GraphStore, graph: &GraphId, suffix: &str) -> EncodedQuad
 }
 
 fn try_commit(store: &GraphStore, graph: &GraphId, quad: EncodedQuad) -> Result<Dot> {
-    let _commit = store.graph_commit_guard(graph);
+    let _commit = store.graph_commit_guard(graph)?;
     let actor = ActorId::random();
     let mut batch = store.new_batch();
     let counter = store.next_counter(
@@ -152,7 +152,7 @@ fn commit_quad(store: &GraphStore, graph: &GraphId, suffix: &str) {
 }
 
 fn setup_store(path: &Path) -> Arc<GraphStore> {
-    let store = Arc::new(GraphStore::open_with_mode(path, PersistMode::SyncAll).unwrap());
+    let store = Arc::new(GraphStore::open_with_mode(path, Durability::SyncAll).unwrap());
     let graph = GraphId::new(TEST_GRAPH);
     if !store.contains_graph(&graph).unwrap() {
         store.create_graph(&graph).unwrap();
@@ -163,7 +163,7 @@ fn setup_store(path: &Path) -> Arc<GraphStore> {
 }
 
 fn set_state(store: &GraphStore, state: StoredIndexState) {
-    let snapshot = store.db.snapshot();
+    let snapshot = store.snapshot();
     let mut header = match store.snapshot_index_header(&snapshot).unwrap() {
         IndexHeaderRead::Valid(header) => header,
         _ => panic!("fixture query header must be valid"),
@@ -356,6 +356,35 @@ fn cap_abandons_rebuild() {
         &graph,
         &["base", "delta-one", "delta-two", "delta-three"],
     );
+}
+
+/// The first opening after an upgrade builds the index again. If it ends early, the next one does.
+#[test]
+fn stopped_upgrade_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let graph = GraphId::new(TEST_GRAPH);
+    let store = setup_store(dir.path());
+    let mut header = store.qv2_meta.get(QV_HEADER_KEY).unwrap().unwrap().to_vec();
+    header[4..8].copy_from_slice(&(QV_SCHEMA_VERSION - 1).to_be_bytes());
+    let mut batch = store.buffered_batch();
+    batch.insert(&store.qv2_meta, QV_HEADER_KEY, header);
+    store.commit_fjall_batch(batch).unwrap();
+
+    assert!(store.retire_old_index("").unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let asked = Arc::clone(&stop);
+    let hook = store.install_rebuild_hook(Arc::new(move |phase| {
+        asked.fetch_or(phase == RebuildPhase::ScanPage, Ordering::SeqCst);
+    }));
+    let stopped = store.rebuild_query_with(&stop);
+    assert!(matches!(stopped, Err(StoreError::Cancelled)));
+    drop(hook);
+    store.persist().unwrap();
+    drop(store);
+
+    let reopened = GraphStore::open(dir.path()).unwrap();
+    assert_exact(&reopened, &graph, &["base"]);
+    assert!(!reopened.qv2_meta.contains_key(QV_RETIRED_KEY).unwrap());
 }
 
 fn parse_phase(value: &str) -> RebuildPhase {

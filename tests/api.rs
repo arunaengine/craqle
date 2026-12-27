@@ -108,37 +108,77 @@ fn default_durability_syncs() {
     let dir = tempfile::tempdir().unwrap();
 
     assert_eq!(
-        CraqleFjallPersistMode::SyncAll,
+        CraqlePersistMode::SyncAll,
         CraqleOptions::default().graph_store_persist_mode()
     );
     assert_eq!(
-        CraqleFjallPersistMode::SyncAll,
+        CraqlePersistMode::SyncAll,
         CraqleOptions::new().graph_store_persist_mode()
     );
 
     let node = CraqleNode::open(dir.path()).unwrap();
-    assert_eq!(
-        CraqleFjallPersistMode::SyncAll,
-        node.graph_store_persist_mode()
-    );
+    assert_eq!(CraqlePersistMode::SyncAll, node.graph_store_persist_mode());
 }
 
 #[test]
 fn explicit_buffer_retained() {
     let dir = tempfile::tempdir().unwrap();
-    let options =
-        CraqleOptions::new().with_graph_store_persist_mode(CraqleFjallPersistMode::Buffer);
+    let options = CraqleOptions::new().with_graph_store_persist_mode(CraqlePersistMode::Buffer);
 
     assert_eq!(
-        CraqleFjallPersistMode::Buffer,
+        CraqlePersistMode::Buffer,
         options.graph_store_persist_mode()
     );
 
     let node = CraqleNode::open_with_options(dir.path(), options).unwrap();
-    assert_eq!(
-        CraqleFjallPersistMode::Buffer,
-        node.graph_store_persist_mode()
-    );
+    assert_eq!(CraqlePersistMode::Buffer, node.graph_store_persist_mode());
+}
+
+#[test]
+fn memory_database_used() {
+    check_database_used(commonstorage::DatabaseKind::Memory);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_database_used() {
+    check_database_used(commonstorage::DatabaseKind::Sqlite);
+}
+
+/// Every public path works on another database, and a history projection stays on it.
+fn check_database_used(kind: commonstorage::DatabaseKind) {
+    let dir = tempfile::tempdir().unwrap();
+    let irokle = irokle::Irokle::builder().build().unwrap();
+    let options = CraqleOptions::new()
+        .with_database(kind)
+        .with_irokle(irokle.clone(), CraqleIrokleOptions::new());
+    let node = CraqleNode::open_with_options(dir.path().join("node"), options).unwrap();
+    assert_eq!(node.store_database().kind(), kind);
+
+    let graph = GraphId::new("urn:test:chosen-database");
+    let term = |iri: &str| EncodedTerm(format!("<{iri}>"));
+    let quad = (term("urn:s"), term("urn:p"), term("urn:o"));
+    node.insert_quads(&AllowAllAuthorizer, &graph, vec![quad])
+        .unwrap();
+    node.persist_store().unwrap();
+    node.manual_compact_store().unwrap();
+    let text = "SELECT ?s WHERE { ?s <urn:p> <urn:o> }";
+    let count = |node: &CraqleNode| match node.query(&AllowAllAuthorizer, text).unwrap() {
+        QueryResults::Solutions(rows) => rows.len(),
+        other => panic!("expected solutions, got {other:?}"),
+    };
+    assert_eq!(count(&node), 1);
+
+    let request = GraphHistory {
+        graph: graph.clone(),
+        heads: node.graph_heads(&AllowAllAuthorizer, &graph).unwrap(),
+        directory: dir.path().join("projection"),
+        max_operations: 100,
+        max_bytes: 1024 * 1024,
+    };
+    let projection = node.project_history(&AllowAllAuthorizer, &request).unwrap();
+    assert_eq!(projection.node.store_database().kind(), kind);
+    assert_eq!(count(&projection.node), 1);
 }
 
 #[test]
@@ -746,10 +786,15 @@ fn opening_replays_events() {
     let irokle_dir = dir.path().join("irokle");
     let graph = GraphId::new("urn:test:irokle-replay");
     let signer;
+    let open_database = || {
+        let options = commonstorage::OpenOptions::default();
+        let kind = commonstorage::DatabaseKind::default();
+        commonstorage::Database::open(kind, &irokle_dir, options).unwrap()
+    };
 
     {
         let irokle = irokle::Irokle::builder()
-            .with_fjall_path_and_persist_mode(&irokle_dir, fjall::PersistMode::Buffer)
+            .with_database_durability(open_database(), commonstorage::Durability::Buffer)
             .unwrap()
             .build()
             .unwrap();
@@ -772,7 +817,7 @@ fn opening_replays_events() {
 
     let irokle = irokle::Irokle::builder()
         .with_signer(signer)
-        .with_fjall_path_and_persist_mode(&irokle_dir, fjall::PersistMode::Buffer)
+        .with_database_durability(open_database(), commonstorage::Durability::Buffer)
         .unwrap()
         .build()
         .unwrap();

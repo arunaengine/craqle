@@ -155,7 +155,7 @@ impl Fixture {
             node.apply_bulk_unchecked(&graph, changes)
                 .expect("load query-cost join fixture");
         }
-        node.persist_fjall().expect("persist query-cost fixture");
+        node.persist_store().expect("persist query-cost fixture");
         let select_limit = (join_matches > result_cap).then_some(result_cap);
         let sparql = match arm {
             Arm::NativeHashCount | Arm::GenericHashCount | Arm::GenericLateralCount => {
@@ -241,7 +241,7 @@ impl Fixture {
         }
         node.apply_bulk_unchecked(&graph, changes)
             .expect("load property-star fixture");
-        node.persist_fjall().expect("persist property-star fixture");
+        node.persist_store().expect("persist property-star fixture");
         let suffix = limit.map_or_else(String::new, |limit| format!(" LIMIT {limit}"));
         let sparql = format!(
             "SELECT ?v0 ?v1 ?v2 ?v3 WHERE {{ \

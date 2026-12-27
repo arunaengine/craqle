@@ -14,6 +14,11 @@ ignore = [
     { id = "RUSTSEC-2026-0195", reason = "Craqle exposes JSON-LD only and does not invoke the transitive RDF/XML or SPARQL-results XML parsers." },
 ]
 
+[bans]
+deny = [
+    { crate = "fjall", wrappers = ["commonstorage"], reason = "Craqle reaches its database only through commonstorage." },
+]
+
 [licenses]
 allow = [
     "0BSD",

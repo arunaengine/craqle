@@ -2,12 +2,15 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
-use std::sync::{Arc, LazyLock};
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::RoCrateVersion;
+use crate::cache::BoundedCache;
 use crate::core::{
     Batch, CrateRenderHints, CrateViolation, EncodedTerm, GraphId, GraphPolicy,
     MaterializedQuadChange, vocab,
@@ -17,7 +20,7 @@ use crate::store::{
     EncodedQuad, GraphSubjectPredicate, PageCursor, PageRequest, TermId, hash_term,
 };
 use oxjsonld::{JsonLdParser, JsonLdRemoteDocument as RemoteDocument};
-use oxrdf::{NamedNode, NamedOrBlankNode as SubjectNode, Quad, Term, Triple};
+use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode as SubjectNode, Quad, Term, Triple};
 use rocraters::ro_crate::constraints::{DataType, EntityValue, Id, License};
 use rocraters::ro_crate::context::RoCrateContext;
 use rocraters::ro_crate::contextual_entity::ContextualEntity;
@@ -55,8 +58,14 @@ const PROF_ARTIFACT_IRI: &str = "http://www.w3.org/ns/dx/prof#hasArtifact";
 const PROF_DESCRIPTOR_IRI: &str = "http://www.w3.org/ns/dx/prof#ResourceDescriptor";
 const METADATA_ID: &str = "ro-crate-metadata.json";
 const EXPORT_CURSOR_VERSION: u8 = 1;
+/// Reads of an export that may meet a writer before one keeps the writers waiting.
+const FREE_READS: usize = 3;
 const EXPORT_CURSOR_PREFIX: &str = "craqle-rocrate-page:";
+static RDF_TYPE: LazyLock<EncodedTerm> =
+    LazyLock::new(|| EncodedTerm::from_named_node(&vocab::rdf_type()));
 type TripleKey = (EncodedTerm, EncodedTerm, EncodedTerm);
+/// A predicate and an object of one subject.
+type SubjectPair = (EncodedTerm, EncodedTerm);
 
 fn root_id(graph_id: &GraphId) -> &str {
     graph_id.as_str()
@@ -169,6 +178,15 @@ pub struct CanonicalJsonLd {
 pub enum PreparedGraphBase {
     New,
     Existing { data_version: [u8; 32] },
+}
+
+impl PreparedGraphBase {
+    fn data_version(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::New => None,
+            Self::Existing { data_version } => Some(*data_version),
+        }
+    }
 }
 
 /// Bounds applied before and while parsing and expanding a RO-Crate document.
@@ -316,6 +334,20 @@ impl CrateCtx {
     }
 }
 
+/// Subjects that one export holds. The triples of a large crate would take too much memory.
+const EXPORT_SUBJECTS: usize = 1_024;
+
+/// The visible triples that one export has read. Code that changes a crate has only a
+/// [`CrateCtx`] and reads the store.
+struct ExportCtx<'a> {
+    cx: &'a CrateCtx,
+    version: RoCrateVersion,
+    /// Whether the stored descriptor names a specification.
+    conforms: bool,
+    /// The root is held without its parts, which an export reads page by page.
+    read: RefCell<HashMap<String, Rc<[SubjectPair]>>>,
+}
+
 /// Replacement baseline: visible triples plus all triples for explicitly rewritten subjects.
 /// Unmentioned orphans remain untouched, while mentioned ones are replaced.
 struct ReplacementBase<'a> {
@@ -397,7 +429,7 @@ struct ExportView<'a> {
 /// Everything needed to render the root data entity of an export.
 struct RootExportView<'a> {
     graph_id: &'a GraphId,
-    triples: Vec<(EncodedTerm, EncodedTerm)>,
+    triples: &'a [SubjectPair],
     /// Every emitted data entity id that the root must declare through `hasPart`.
     has_part: Vec<String>,
     ctx: &'a ContextTermMap,
@@ -414,7 +446,7 @@ struct PartialViewEntities {
 /// Everything needed to render the metadata descriptor of an export.
 struct MetadataExportView<'a> {
     graph_id: &'a GraphId,
-    triples: Vec<(EncodedTerm, EncodedTerm)>,
+    triples: &'a [SubjectPair],
     ctx: &'a ContextTermMap,
     version: RoCrateVersion,
 }
@@ -441,6 +473,11 @@ pub(crate) struct RoCrateManager {
     engine: Arc<ReplicationEngine>,
     /// Signed into the event of each prepared commit.
     commit: Option<crate::CommitInfo>,
+    /// What a new or replaced document settles together with its content.
+    settings: crate::replication::CommitSettings,
+    /// Whether a crate comes from the log of the caller. It was accepted before, maybe by older
+    /// rules for its date and its version, so these are not checked again.
+    replays_log: bool,
 }
 
 impl RoCrateManager {
@@ -448,6 +485,16 @@ impl RoCrateManager {
         Self {
             engine,
             commit: None,
+            replays_log: false,
+            settings: crate::replication::CommitSettings::default(),
+        }
+    }
+
+    pub(crate) fn with_settings(self, settings: crate::replication::CommitSettings) -> Self {
+        Self {
+            replays_log: !settings.persist,
+            settings,
+            ..self
         }
     }
 
@@ -457,65 +504,25 @@ impl RoCrateManager {
 
     pub(crate) fn crate_version(&self, graph_id: &GraphId) -> Result<RoCrateVersion, RoCrateError> {
         let cx = self.crate_ctx(graph_id)?;
-        let mut versions = self.live_specification_versions(&cx)?;
-        if let Some(raw_context) = self.engine.store().graph_context(graph_id)? {
-            let context: serde_json::Value = serde_json::from_str(&raw_context)?;
-            if let Some(version) = detect_context_version(&context)? {
-                versions.push(version);
-            }
-        }
-        resolve_version_evidence(versions)
+        let descriptor = self.stored_subject_triples(&cx, METADATA_ID)?;
+        let root = self.stored_subject_triples(&cx, cx.root_id())?;
+        let raw_context = self.engine.store().graph_context(graph_id)?;
+        stored_version([&descriptor, &root], raw_context.as_deref())
     }
 
-    fn live_specification_versions(
+    /// Create the RO-Crate that `request` describes. Its policy comes with the settings.
+    pub(crate) fn create_from(
         &self,
-        cx: &CrateCtx,
-    ) -> Result<Vec<RoCrateVersion>, RoCrateError> {
-        let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
-        let mut versions = Vec::new();
-
-        for subject_id in [METADATA_ID, cx.root_id()] {
-            for (predicate, object) in self.stored_subject_triples(cx, subject_id)? {
-                ensure_non_star(&predicate)?;
-                ensure_non_star(&object)?;
-                if predicate != conforms_to {
-                    continue;
-                }
-                if let Some(iri) = object.to_named_node()
-                    && let Some(version) = spec_version(iri.as_str())?
-                {
-                    versions.push(version);
-                }
-            }
-        }
-
-        Ok(versions)
-    }
-
-    fn metadata_conforms(&self, cx: &CrateCtx) -> Result<bool, RoCrateError> {
-        let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
-        Ok(self
-            .stored_subject_triples(cx, METADATA_ID)?
-            .into_iter()
-            .any(|(predicate, _)| predicate == conforms_to))
-    }
-
-    /// Create a new RO-Crate with its base entities.
-    pub(crate) fn create_crate(
-        &self,
-        graph_id: GraphId,
-        name: &str,
-        description: &str,
-        date_published: &str,
-        license: Option<&str>,
+        request: &crate::CreateCrateRequest,
+        version: RoCrateVersion,
     ) -> Result<Batch, RoCrateError> {
         self.create_crate_version(
-            graph_id,
-            name,
-            description,
-            date_published,
-            license,
-            RoCrateVersion::default(),
+            request.graph.clone(),
+            &request.name,
+            &request.description,
+            &request.date_published,
+            request.license.as_deref(),
+            version,
         )
     }
 
@@ -528,6 +535,8 @@ impl RoCrateManager {
         license: Option<&str>,
         version: RoCrateVersion,
     ) -> Result<Batch, RoCrateError> {
+        // Read before the content, so that a write in between is a conflict.
+        let base = self.graph_base(&graph_id)?;
         let cx = self.crate_ctx(&graph_id)?;
         if self.graph_is_empty(&cx)? {
             let license_value = license.map(encoded_license_value).transpose()?;
@@ -539,15 +548,7 @@ impl RoCrateManager {
                 license_value,
                 version,
             );
-            return Ok(self.engine.apply_changes_hints(
-                &graph_id,
-                changes,
-                CrateRenderHints {
-                    context: None,
-                    license: None,
-                    license_digest: None,
-                },
-            )?);
+            return self.commit_scaffold(&graph_id, (base, changes));
         }
 
         let changes = match license {
@@ -571,19 +572,35 @@ impl RoCrateManager {
                     None,
                     version,
                 ));
-                validate_import_triples(&graph_id, &target, None)?;
+                if !self.replays_log {
+                    validate_import_triples(&graph_id, &target, None)?;
+                }
                 diff_triples(&graph_id, &self.replacement_base(&cx, &target)?, &target)?
             }
         };
-        Ok(self.engine.apply_changes_hints(
-            &graph_id,
+        Ok(self
+            .engine
+            .apply_changes_hints(&graph_id, changes, self.plain_extras())?)
+    }
+
+    /// Checks and commits a crate for a graph that had no content when `base` was read.
+    fn commit_scaffold(
+        &self,
+        graph: &GraphId,
+        (base, changes): (PreparedGraphBase, Vec<MaterializedQuadChange>),
+    ) -> Result<Batch, RoCrateError> {
+        // The changes are the whole crate, so checking it covers the rules for changes.
+        if !self.replays_log {
+            validate_import_triples(graph, &triples_from_changes(&changes), None)?;
+        }
+        let write = crate::replication::PreparedWrite {
+            graph,
             changes,
-            CrateRenderHints {
-                context: None,
-                license: None,
-                license_digest: None,
-            },
-        )?)
+            data_version: base.data_version(),
+            shape_versions: &[],
+            extras: self.plain_extras(),
+        };
+        Ok(self.engine.apply_bulk_prepared(write)?)
     }
 
     /// Validate and materialize the changes for creating a crate without applying them.
@@ -926,6 +943,33 @@ impl RoCrateManager {
 
     /// Export a graph to RO-Crate JSON-LD.
     pub(crate) fn export_jsonld(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
+        self.read_state(graph_id, || self.render_full(graph_id))
+    }
+
+    /// Export a lightweight partial RO-Crate view without data entities.
+    pub(crate) fn export_jsonld_summary(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
+        self.read_state(graph_id, || self.render_summary(graph_id))
+    }
+
+    /// Reads one state of a graph: again if it changed meanwhile, at last while its writers wait.
+    fn read_state<T>(
+        &self,
+        graph_id: &GraphId,
+        read: impl Fn() -> Result<T, RoCrateError>,
+    ) -> Result<T, RoCrateError> {
+        let store = self.engine.store();
+        for _ in 0..FREE_READS {
+            let version = store.graph_version_digest(graph_id)?;
+            let found = read();
+            if store.graph_version_digest(graph_id)? == version {
+                return found;
+            }
+        }
+        let _commit_guard = store.graph_commit_guard(graph_id)?;
+        read()
+    }
+
+    fn render_full(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
         let cx = self.crate_ctx(graph_id)?;
         // The full export is the same visible sequence as an unbounded page, so
         // both go through one implementation and cannot drift apart.
@@ -945,8 +989,7 @@ impl RoCrateManager {
         )
     }
 
-    /// Export a lightweight partial RO-Crate view without data entities.
-    pub(crate) fn export_jsonld_summary(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
+    fn render_summary(&self, graph_id: &GraphId) -> Result<String, RoCrateError> {
         let cx = self.crate_ctx(graph_id)?;
         self.render_export_view(
             &cx,
@@ -1158,7 +1201,11 @@ impl RoCrateManager {
         let encode_started = Instant::now();
         let context_version = detect_document_version(&value)?;
         let target = jsonld_triples_limited(graph_id, &value, &options.limits)?;
-        let detected_version = validate_crate_version(graph_id, &target, context_version)?;
+        let detected_version = match validate_crate_version(graph_id, &target, context_version) {
+            // Until 0.2 the descriptor could name another version than the context.
+            Err(RoCrateError::VersionMismatch { second, .. }) if self.replays_log => second,
+            version => version?,
+        };
         let document_digest = prepared_triple_digest(&target);
         let encoded_triples = target.len() as u64;
         let license = extract_raw_license(&value);
@@ -1172,18 +1219,17 @@ impl RoCrateManager {
         };
         let encode_time = encode_started.elapsed();
 
-        let store = self.engine.store();
-        let base = if store.contains_graph(graph_id)? {
-            PreparedGraphBase::Existing {
-                data_version: store.graph_version_digest(graph_id)?,
-            }
-        } else {
-            PreparedGraphBase::New
-        };
+        let base = self.graph_base(graph_id)?;
 
         let structural_started = Instant::now();
         let pointers = SubmittedPointers::new(&value, graph_id);
-        let structural_findings = complete_import_violations(graph_id, &target, Some(&pointers));
+        let mut structural_findings =
+            complete_import_violations(graph_id, &target, Some(&pointers));
+        if self.replays_log {
+            // Until 0.2 a date could have any form.
+            structural_findings
+                .retain(|finding| finding.code != "invalid_date_published_lexical_value");
+        }
         let structural_time = structural_started.elapsed();
 
         let diff_started = Instant::now();
@@ -1227,25 +1273,45 @@ impl RoCrateManager {
         document: PreparedRoCrateDocument,
         shape_versions: &[(GraphId, [u8; 32])],
     ) -> Result<Batch, RoCrateError> {
-        let expected_data_version = match document.base {
-            PreparedGraphBase::New => None,
-            PreparedGraphBase::Existing { data_version } => Some(data_version),
-        };
         let batch = self
             .engine
             .apply_bulk_prepared(crate::replication::PreparedWrite {
                 graph: &document.graph,
                 changes: document.encoded_changes,
-                data_version: expected_data_version,
+                data_version: document.base.data_version(),
                 shape_versions,
                 extras: crate::replication::EventExtras {
+                    settings: self.settings.clone(),
                     render_hints: Some(document.metadata.render_hints),
                     commit: self.commit.clone(),
                     request_digest: None,
                 },
             })?;
-        self.engine.rebuild_graph_diagnostics(&document.graph)?;
         Ok(batch)
+    }
+
+    /// A document without imported context or license.
+    fn plain_extras(&self) -> crate::replication::EventExtras {
+        crate::replication::EventExtras {
+            settings: self.settings.clone(),
+            render_hints: Some(CrateRenderHints {
+                context: None,
+                license: None,
+                license_digest: None,
+            }),
+            ..crate::replication::EventExtras::default()
+        }
+    }
+
+    /// The state of a graph that a write prepared now relies on.
+    fn graph_base(&self, graph_id: &GraphId) -> Result<PreparedGraphBase, RoCrateError> {
+        let store = self.engine.store();
+        Ok(match store.contains_graph(graph_id)? {
+            true => PreparedGraphBase::Existing {
+                data_version: store.graph_version_digest(graph_id)?,
+            },
+            false => PreparedGraphBase::New,
+        })
     }
 
     fn base_is_current(
@@ -1539,38 +1605,21 @@ impl RoCrateManager {
         Ok(store.triples_for_subject(graph_tid, subject_tid)?)
     }
 
-    /// Read visible root triples while filtering the separately paged `hasPart` fan-out in storage.
-    fn root_without_parts(
-        &self,
-        cx: &CrateCtx,
-    ) -> Result<Vec<(EncodedTerm, EncodedTerm)>, RoCrateError> {
+    /// Read stored root triples while filtering the separately paged `hasPart` fan-out in storage.
+    fn root_without_parts(&self, cx: &CrateCtx) -> Result<Vec<SubjectPair>, RoCrateError> {
+        let store = self.engine.store();
         let (Some(graph_tid), Some(subject_tid)) =
-            (cx.graph_tid, self.visible_subject_tid(cx, cx.root_id())?)
+            (cx.graph_tid, store.lookup_term(&cx.root_term())?)
         else {
             return Ok(Vec::new());
         };
-        let store = self.engine.store();
         let has_part = EncodedTerm::from_named_node(&vocab::schema_has_part());
-        let triples = match store.lookup_term(&has_part)? {
+        Ok(match store.lookup_term(&has_part)? {
             Some(excluded) => {
                 store.triples_excluding_predicate(graph_tid, subject_tid, excluded)?
             }
             None => store.triples_for_subject(graph_tid, subject_tid)?,
-        };
-        Ok(cx.retain_visible(triples))
-    }
-
-    /// Return the visible interned subject id, preserving blank-node encoding.
-    fn visible_subject_tid(
-        &self,
-        cx: &CrateCtx,
-        subject_id: &str,
-    ) -> Result<Option<TermId>, RoCrateError> {
-        let subject = encoded_subject(subject_id);
-        if cx.hides(&subject) {
-            return Ok(None);
-        }
-        Ok(self.engine.store().lookup_term(&subject)?)
+        })
     }
 
     fn has_part_link(&self, cx: &CrateCtx, link: HasPartLink<'_>) -> Result<bool, RoCrateError> {
@@ -1591,19 +1640,64 @@ impl RoCrateManager {
         )
     }
 
+    /// Reads the descriptor and the root, which each export needs.
+    fn export_ctx<'a>(
+        &self,
+        cx: &'a CrateCtx,
+        raw_context: Option<&str>,
+    ) -> Result<ExportCtx<'a>, RoCrateError> {
+        let descriptor = self.stored_subject_triples(cx, METADATA_ID)?;
+        let root = self.root_without_parts(cx)?;
+        let version = stored_version([&descriptor, &root], raw_context)?;
+        let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
+        let conforms = (descriptor.iter()).any(|(predicate, _)| *predicate == conforms_to);
+        let subjects = [(METADATA_ID, descriptor), (cx.root_id(), root)];
+        let read = subjects.map(|(id, triples)| {
+            let triples = match cx.hides(&encoded_subject(id)) {
+                true => Vec::new(),
+                false => cx.retain_visible(triples),
+            };
+            (id.to_owned(), triples.into())
+        });
+        Ok(ExportCtx {
+            cx,
+            version,
+            conforms,
+            read: RefCell::new(HashMap::from(read)),
+        })
+    }
+
+    /// The visible triples of a subject, which a small export reads once.
+    fn export_triples(
+        &self,
+        export: &ExportCtx<'_>,
+        subject_id: &str,
+    ) -> Result<Rc<[SubjectPair]>, RoCrateError> {
+        if let Some(triples) = export.read.borrow().get(subject_id) {
+            return Ok(Rc::clone(triples));
+        }
+        let triples: Rc<[SubjectPair]> = self.subject_triples(export.cx, subject_id)?.into();
+        let mut read = export.read.borrow_mut();
+        if read.len() < EXPORT_SUBJECTS {
+            read.insert(subject_id.to_owned(), Rc::clone(&triples));
+        }
+        Ok(triples)
+    }
+
     fn build_export_view(
         &self,
-        cx: &CrateCtx,
+        export: &ExportCtx<'_>,
         view: ExportView<'_>,
     ) -> Result<RoCrate, RoCrateError> {
+        let cx = export.cx;
         let metadata = export_metadata_descriptor(MetadataExportView {
             graph_id: &cx.graph,
-            triples: self.subject_triples(cx, METADATA_ID)?,
+            triples: &self.export_triples(export, METADATA_ID)?,
             ctx: view.ctx,
             version: view.version,
         })?;
 
-        let extra = self.collect_view_entities(cx, view.page_entities)?;
+        let extra = self.collect_view_entities(export, view.page_entities)?;
         let mut has_part = Vec::new();
         for entity in view.page_entities {
             ensure_non_star(entity)?;
@@ -1613,7 +1707,7 @@ impl RoCrateManager {
         }
         let mut entities = Vec::with_capacity(extra.contextual.len() + extra.artifacts.len());
         for subject_id in extra.contextual.iter().chain(extra.artifacts.iter()) {
-            let triples = self.subject_triples(cx, subject_id)?;
+            let triples = self.export_triples(export, subject_id)?;
             if triples.is_empty() {
                 continue;
             }
@@ -1622,12 +1716,12 @@ impl RoCrateManager {
             if extra.artifacts.contains(subject_id) {
                 has_part.push(subject_id.clone());
             }
-            entities.push(export_graph_entity(subject_id, triples, view.ctx)?);
+            entities.push(export_graph_entity(subject_id, &triples, view.ctx)?);
         }
 
         let root = export_root_entity(RootExportView {
             graph_id: &cx.graph,
-            triples: self.root_without_parts(cx)?,
+            triples: &self.export_triples(export, cx.root_id())?,
             has_part,
             ctx: view.ctx,
             version: view.version,
@@ -1647,11 +1741,11 @@ impl RoCrateManager {
             if subject_id == cx.root_id() || subject_id == METADATA_ID {
                 continue;
             }
-            let triples = self.subject_triples(cx, &subject_id)?;
+            let triples = self.export_triples(export, &subject_id)?;
             if triples.is_empty() {
                 continue;
             }
-            graph.push(export_graph_entity(&subject_id, triples, view.ctx)?);
+            graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
         }
 
         Ok(RoCrate {
@@ -1667,25 +1761,20 @@ impl RoCrateManager {
         render: ExportRender<'_>,
     ) -> Result<String, RoCrateError> {
         let raw_context = self.engine.store().graph_context(&cx.graph)?;
-        let version = self.crate_version(&cx.graph)?;
-        let metadata_conforms = self.metadata_conforms(cx)?;
-        let raw_license = match self.engine.store().graph_license(&cx.graph)? {
-            Some((raw, digest)) if digest == self.graph_digest(cx)? => {
-                Some(serde_json::from_str(&raw)?)
-            }
-            _ => None,
-        };
+        let export = self.export_ctx(cx, raw_context.as_deref())?;
         let ctx = ContextTermMap::from_raw(raw_context.as_deref());
+        #[cfg(test)]
+        tests::pause_export();
         let rocrate = self.build_export_view(
-            cx,
+            &export,
             ExportView {
                 page_entities: render.page_entities,
                 ctx: &ctx,
-                version,
+                version: export.version,
             },
         )?;
         let mut document = serde_json::to_value(&rocrate)?;
-        if !metadata_conforms
+        if !export.conforms
             && let Some(metadata) = document
                 .get_mut("@graph")
                 .and_then(serde_json::Value::as_array_mut)
@@ -1698,14 +1787,18 @@ impl RoCrateManager {
         {
             metadata.remove("conformsTo");
         }
-        let license_values = self
-            .subject_triples(cx, cx.root_id())?
-            .into_iter()
-            .filter(|(predicate, _)| {
-                predicate == &EncodedTerm::from_named_node(&vocab::schema_license())
-            })
-            .map(|(_, object)| serde_json::to_value(value_from_term(&object)))
+        let license = EncodedTerm::from_named_node(&vocab::schema_license());
+        let mut license_values = self
+            .export_triples(&export, cx.root_id())?
+            .iter()
+            .filter(|(predicate, _)| *predicate == license)
+            .map(|(_, object)| serde_json::to_value(value_from_term(object)))
             .collect::<Result<Vec<_>, _>>()?;
+        let license = match license_values.len() {
+            0 | 1 => license_values.pop(),
+            _ => Some(serde_json::Value::Array(license_values)),
+        };
+        let license = self.imported_license(cx, license)?;
         if let Some(root) = document
             .get_mut("@graph")
             .and_then(serde_json::Value::as_array_mut)
@@ -1716,23 +1809,9 @@ impl RoCrateManager {
             })
             .and_then(serde_json::Value::as_object_mut)
         {
-            if let Some(raw_license) = raw_license {
-                root.insert("license".to_string(), raw_license);
-            } else {
-                match license_values.len() {
-                    0 => {
-                        root.remove("license");
-                    }
-                    1 => {
-                        root.insert("license".to_string(), license_values[0].clone());
-                    }
-                    _ => {
-                        root.insert(
-                            "license".to_string(),
-                            serde_json::Value::Array(license_values),
-                        );
-                    }
-                }
+            match license {
+                Some(license) => drop(root.insert("license".to_string(), license)),
+                None => drop(root.remove("license")),
             }
         }
         match raw_context {
@@ -1740,6 +1819,24 @@ impl RoCrateManager {
             None => Ok(serde_json::to_string(&document)?),
             Some(raw) => splice_context_json(document, &raw, render.pretty),
         }
+    }
+
+    /// The license as the document had it that a graph was imported from, or `rendered` if the
+    /// graph has none or changed since.
+    fn imported_license(
+        &self,
+        cx: &CrateCtx,
+        rendered: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, RoCrateError> {
+        let Some((raw, digest)) = self.engine.store().graph_license(&cx.graph)? else {
+            return Ok(rendered);
+        };
+        let imported = Some(serde_json::from_str(&raw)?);
+        // Most licenses look the same either way, which spares reading the whole graph.
+        if imported == rendered || digest != self.graph_digest(cx)? {
+            return Ok(rendered);
+        }
+        Ok(imported)
     }
 
     fn plan_rocrate_replacement(
@@ -1975,9 +2072,10 @@ impl RoCrateManager {
 
     fn collect_view_entities(
         &self,
-        cx: &CrateCtx,
+        export: &ExportCtx<'_>,
         page_entities: &[EncodedTerm],
     ) -> Result<PartialViewEntities, RoCrateError> {
+        let cx = export.cx;
         let page_subjects: HashSet<String> = page_entities
             .iter()
             .filter_map(encoded_reference_value)
@@ -1995,15 +2093,11 @@ impl RoCrateManager {
                 continue;
             }
 
-            let references = if subject_id == cx.root_id() {
-                self.root_without_parts(cx)?
-            } else {
-                self.subject_triples(cx, &subject_id)?
-            };
+            let references = self.export_triples(export, &subject_id)?;
             let is_resource_descriptor = triples_have_type(&references, PROF_DESCRIPTOR_IRI);
 
-            for (predicate, object) in references {
-                let Some(candidate_id) = encoded_reference_value(&object) else {
+            for (predicate, object) in references.iter() {
+                let Some(candidate_id) = encoded_reference_value(object) else {
                     continue;
                 };
                 if candidate_id == cx.root_id()
@@ -2013,12 +2107,12 @@ impl RoCrateManager {
                     continue;
                 }
 
-                let triples = self.subject_triples(cx, &candidate_id)?;
+                let triples = self.export_triples(export, &candidate_id)?;
                 if triples.is_empty() {
                     continue;
                 }
                 let is_profile_artifact = is_resource_descriptor
-                    && predicate == has_artifact
+                    && *predicate == has_artifact
                     && (triples_have_type(&triples, "File")
                         || triples_have_type(&triples, "MediaObject"));
                 let inserted = if is_profile_artifact {
@@ -2446,6 +2540,30 @@ fn is_version_segment(version: &str) -> bool {
     })
 }
 
+/// The version named by the stored triples of the descriptor and the root and by the context.
+fn stored_version(
+    subjects: [&[SubjectPair]; 2],
+    raw_context: Option<&str>,
+) -> Result<RoCrateVersion, RoCrateError> {
+    let conforms_to = EncodedTerm::from_named_node(&crate_conforms_to());
+    let mut versions = Vec::new();
+    for (predicate, object) in subjects.into_iter().flatten() {
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        if *predicate == conforms_to
+            && let Some(iri) = object.to_named_node()
+            && let Some(version) = spec_version(iri.as_str())?
+        {
+            versions.push(version);
+        }
+    }
+    if let Some(raw_context) = raw_context {
+        let context: serde_json::Value = serde_json::from_str(raw_context)?;
+        versions.extend(detect_context_version(&context)?);
+    }
+    resolve_version_evidence(versions)
+}
+
 fn resolve_version_evidence(
     versions: impl IntoIterator<Item = RoCrateVersion>,
 ) -> Result<RoCrateVersion, RoCrateError> {
@@ -2868,7 +2986,7 @@ fn validate_import_limits(
 
 fn canonicalize_value(value: &serde_json::Value) -> Result<CanonicalJsonLd, RoCrateError> {
     let mut lines = BTreeSet::new();
-    for quad in jsonld_quads(value)? {
+    for quad in jsonld_quads(value)?.iter() {
         EncodedTerm::from_term(&quad.object)?;
         lines.insert(format!("{quad} ."));
     }
@@ -2883,18 +3001,45 @@ fn canonicalize_value(value: &serde_json::Value) -> Result<CanonicalJsonLd, RoCr
     })
 }
 
-fn jsonld_quads(value: &serde_json::Value) -> Result<Vec<Quad>, RoCrateError> {
+fn jsonld_quads(value: &serde_json::Value) -> Result<Arc<[Quad]>, RoCrateError> {
     jsonld_quads_bounded(value, None)
 }
 
 fn jsonld_quads_limited(
     value: &serde_json::Value,
     limits: &RoCrateImportLimits,
-) -> Result<Vec<Quad>, RoCrateError> {
+) -> Result<Arc<[Quad]>, RoCrateError> {
     jsonld_quads_bounded(value, Some(limits))
 }
 
+/// Reads a document, or takes the quads of the same one that was read lately.
 fn jsonld_quads_bounded(
+    value: &serde_json::Value,
+    limits: Option<&RoCrateImportLimits>,
+) -> Result<Arc<[Quad]>, RoCrateError> {
+    // The key is the value, because a crate that was written again has another text.
+    let text = serde_json::to_vec(value)?;
+    let key = *blake3::hash(&text).as_bytes();
+    drop(text);
+    let read = || READ_QUADS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = read().get_cloned(&key);
+    if let Some(quads) = known {
+        // Whoever read it before may have had other limits or none.
+        if let Some(limits) = limits {
+            let mut usage = ImportUsage::default();
+            quads.iter().try_for_each(|quad| usage.add(quad, limits))?;
+        }
+        return Ok(quads);
+    }
+    let quads: Arc<[Quad]> = parse_document(value, limits)?.into();
+    let bytes: Option<usize> = quads.iter().map(kept_bytes).sum();
+    if let Some(bytes) = bytes.filter(|bytes| *bytes <= READ_QUADS_BYTES / 8) {
+        read().insert(key, Arc::clone(&quads), bytes);
+    }
+    Ok(quads)
+}
+
+fn parse_document(
     value: &serde_json::Value,
     limits: Option<&RoCrateImportLimits>,
 ) -> Result<Vec<Quad>, RoCrateError> {
@@ -2931,23 +3076,81 @@ fn parse_jsonld(
         .with_load_document_callback(|url, _| load_context(url));
 
     let mut quads = Vec::new();
-    let mut blank_nodes = HashSet::new();
-    let mut literal_bytes = 0usize;
+    let mut usage = ImportUsage::default();
     for quad in parser {
         let quad = quad.map_err(|error| RoCrateError::JsonLd(error.to_string()))?;
         if let Some(limits) = limits {
-            enforce_import_limit(
-                "max_expanded_triples",
-                quads.len().saturating_add(1),
-                limits.max_expanded_triples,
-            )?;
-            collect_import_usage(&quad, &mut blank_nodes, &mut literal_bytes);
-            enforce_import_limit("max_blank_nodes", blank_nodes.len(), limits.max_blank_nodes)?;
-            enforce_import_limit("max_literal_bytes", literal_bytes, limits.max_literal_bytes)?;
+            usage.add(&quad, limits)?;
         }
         quads.push(quad);
     }
     Ok(quads)
+}
+
+/// Bytes of the quads kept for documents that are read again soon.
+const READ_QUADS_BYTES: usize = 32 * 1_048_576;
+
+/// The quads of documents read lately, by the hash of their value. Storing one crate reads it
+/// several times: to check its rules, to validate it, for its digest and for its changes.
+static READ_QUADS: LazyLock<Mutex<QuadsByHash>> =
+    LazyLock::new(|| Mutex::new(BoundedCache::new(usize::MAX, READ_QUADS_BYTES)));
+
+type QuadsByHash = BoundedCache<[u8; 32], Arc<[Quad]>>;
+
+/// What a kept quad holds. `None` stands for a blank node that the parser named at random, which
+/// two readings of a document must not share.
+fn kept_bytes(quad: &Quad) -> Option<usize> {
+    let blank = |node: &BlankNode| {
+        let random = node.as_ref().unique_id().is_some();
+        (!random).then(|| node.as_str().len())
+    };
+    let subject = match &quad.subject {
+        SubjectNode::NamedNode(node) => node.as_str().len(),
+        SubjectNode::BlankNode(node) => blank(node)?,
+    };
+    let object = match &quad.object {
+        Term::NamedNode(node) => node.as_str().len(),
+        Term::BlankNode(node) => blank(node)?,
+        Term::Literal(literal) => literal.value().len() + literal.datatype().as_str().len(),
+        Term::Triple(_) => return None,
+    };
+    let graph = match &quad.graph_name {
+        GraphName::NamedNode(node) => node.as_str().len(),
+        GraphName::BlankNode(node) => blank(node)?,
+        GraphName::DefaultGraph => 0,
+    };
+    let texts = subject + quad.predicate.as_str().len() + object + graph;
+    Some(std::mem::size_of::<Quad>() + texts)
+}
+
+/// How much of the import limits the quads of a document use up.
+#[derive(Default)]
+struct ImportUsage {
+    triples: usize,
+    blank_nodes: HashSet<String>,
+    literal_bytes: usize,
+}
+
+impl ImportUsage {
+    fn add(&mut self, quad: &Quad, limits: &RoCrateImportLimits) -> Result<(), RoCrateError> {
+        self.triples += 1;
+        enforce_import_limit(
+            "max_expanded_triples",
+            self.triples,
+            limits.max_expanded_triples,
+        )?;
+        collect_import_usage(quad, &mut self.blank_nodes, &mut self.literal_bytes);
+        enforce_import_limit(
+            "max_blank_nodes",
+            self.blank_nodes.len(),
+            limits.max_blank_nodes,
+        )?;
+        enforce_import_limit(
+            "max_literal_bytes",
+            self.literal_bytes,
+            limits.max_literal_bytes,
+        )
+    }
 }
 
 /// Term maps of the embedded contexts, parsed once per process.
@@ -2969,6 +3172,15 @@ static CONTEXT_TERMS: LazyLock<HashMap<&'static str, serde_json::Map<String, ser
         })
         .collect()
     });
+
+/// The terms of the embedded contexts that change how all others are read.
+static CONTEXT_KEYWORDS: LazyLock<HashMap<&'static str, Vec<String>>> = LazyLock::new(|| {
+    let contexts = CONTEXT_TERMS.iter().map(|(url, terms)| {
+        let keywords = terms.keys().filter(|term| term.starts_with('@'));
+        (*url, keywords.cloned().collect())
+    });
+    contexts.collect()
+});
 
 /// Replaces top-level embedded contexts with the definitions this document can use.
 /// Unused definitions cannot change expansion, and each full context has thousands.
@@ -3010,11 +3222,13 @@ pub(crate) fn inline_used_context(document: &mut serde_json::Value) {
 fn used_context(url: &str, used: &HashSet<String>) -> Option<serde_json::Value> {
     let terms = CONTEXT_TERMS.get(url)?;
     let mut kept = serde_json::Map::new();
-    let mut pending = terms
-        .keys()
-        .filter(|term| term.starts_with('@') || used.contains(term.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
+    // A document uses few of the many terms, so its own names are looked up.
+    let mut pending = CONTEXT_KEYWORDS.get(url).cloned().unwrap_or_default();
+    pending.extend(
+        used.iter()
+            .filter(|term| terms.contains_key(*term))
+            .cloned(),
+    );
     // A kept definition may name its IRI through another term used as a prefix.
     while let Some(term) = pending.pop() {
         if kept.contains_key(&term) {
@@ -3162,12 +3376,12 @@ fn jsonld_triples_limited(
     value: &serde_json::Value,
     limits: &RoCrateImportLimits,
 ) -> Result<BTreeSet<TripleKey>, RoCrateError> {
-    triples_from_quads(graph_id, jsonld_quads_limited(value, limits)?)
+    triples_from_quads(graph_id, &jsonld_quads_limited(value, limits)?)
 }
 
 fn triples_from_quads(
     graph_id: &GraphId,
-    quads: Vec<Quad>,
+    quads: &[Quad],
 ) -> Result<BTreeSet<TripleKey>, RoCrateError> {
     let metadata = format!("{JSONLD_BASE_IRI}{METADATA_ID}");
     let about = vocab::schema_about();
@@ -3185,19 +3399,19 @@ fn triples_from_quads(
     });
 
     quads
-        .into_iter()
+        .iter()
         .map(|quad| {
             Ok((
-                remap_subject(quad.subject, import_root.as_deref(), graph_id),
+                remap_subject(&quad.subject, import_root.as_deref(), graph_id),
                 EncodedTerm::from_named_node(&quad.predicate),
-                remap_object(quad.object, import_root.as_deref(), graph_id)?,
+                remap_object(&quad.object, import_root.as_deref(), graph_id)?,
             ))
         })
         .collect()
 }
 
 fn remap_subject(
-    subject: SubjectNode,
+    subject: &SubjectNode,
     import_root: Option<&str>,
     graph_id: &GraphId,
 ) -> EncodedTerm {
@@ -3208,17 +3422,17 @@ fn remap_subject(
 }
 
 fn remap_object(
-    object: Term,
+    object: &Term,
     import_root: Option<&str>,
     graph_id: &GraphId,
 ) -> Result<EncodedTerm, RoCrateError> {
     Ok(match object {
         Term::NamedNode(node) => remap_node(node, import_root, graph_id),
-        object => EncodedTerm::from_term(&object)?,
+        object => EncodedTerm::from_term(object)?,
     })
 }
 
-fn remap_node(node: NamedNode, import_root: Option<&str>, graph_id: &GraphId) -> EncodedTerm {
+fn remap_node(node: &NamedNode, import_root: Option<&str>, graph_id: &GraphId) -> EncodedTerm {
     let iri = node.as_str();
     let mapped = if import_root == Some(iri) {
         graph_id.as_str().to_string()
@@ -3415,19 +3629,19 @@ fn export_metadata_descriptor(
     let mut dynamic = HashMap::new();
 
     for (predicate, object) in view.triples {
-        ensure_non_star(&predicate)?;
-        ensure_non_star(&object)?;
-        let key = predicate_key(&predicate, view.ctx);
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(&object) {
+                if let Some(value) = object_node_value(object) {
                     type_terms.push(value);
                 }
             }
-            "conformsTo" => conforms_to = Some(id_from_term(&object)),
-            "about" => about = Some(id_from_term(&object)),
+            "conformsTo" => conforms_to = Some(id_from_term(object)),
+            "about" => about = Some(id_from_term(object)),
             _ => {
-                let value = context_value(view.ctx, &key, &object);
+                let value = context_value(view.ctx, &key, object);
                 insert_entity_value(&mut dynamic, key, value);
             }
         }
@@ -3452,22 +3666,22 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
     let mut dynamic = HashMap::new();
 
     for (predicate, object) in view.triples {
-        ensure_non_star(&predicate)?;
-        ensure_non_star(&object)?;
-        let key = predicate_key(&predicate, view.ctx);
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(&object) {
+                if let Some(value) = object_node_value(object) {
                     type_terms.push(value);
                 }
             }
-            "name" => name = Some(literal_string(&object)?),
-            "description" => description = Some(literal_string(&object)?),
-            "datePublished" => date_published = Some(literal_string(&object)?),
-            "license" => license = Some(license_from_term(&object)),
+            "name" => name = Some(literal_string(object)?),
+            "description" => description = Some(literal_string(object)?),
+            "datePublished" => date_published = Some(literal_string(object)?),
+            "license" => license = Some(license_from_term(object)),
             "hasPart" => {}
             _ => {
-                let value = context_value(view.ctx, &key, &object);
+                let value = context_value(view.ctx, &key, object);
                 insert_entity_value(&mut dynamic, key, value);
             }
         }
@@ -3502,24 +3716,24 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
 
 fn export_graph_entity(
     subject_id: &str,
-    triples: Vec<(EncodedTerm, EncodedTerm)>,
+    triples: &[SubjectPair],
     ctx: &ContextTermMap,
 ) -> Result<GraphVector, RoCrateError> {
     let mut type_terms = Vec::new();
     let mut dynamic = HashMap::new();
 
     for (predicate, object) in triples {
-        ensure_non_star(&predicate)?;
-        ensure_non_star(&object)?;
-        let key = predicate_key(&predicate, ctx);
+        ensure_non_star(predicate)?;
+        ensure_non_star(object)?;
+        let key = predicate_key(predicate, ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(&object) {
+                if let Some(value) = object_node_value(object) {
                     type_terms.push(value);
                 }
             }
             _ => {
-                let value = context_value(ctx, &key, &object);
+                let value = context_value(ctx, &key, object);
                 insert_entity_value(&mut dynamic, key, value);
             }
         }
@@ -3712,7 +3926,7 @@ fn type_from_terms(terms: Vec<String>, default: &str) -> DataType {
 
 fn describes_context_entity(triples: &[(EncodedTerm, EncodedTerm)]) -> bool {
     !triples.iter().any(|(predicate, object)| {
-        predicate == &EncodedTerm::from_named_node(&vocab::rdf_type())
+        *predicate == *RDF_TYPE
             && object_node_value(object)
                 .is_some_and(|term| matches!(term.as_str(), "Dataset" | "MediaObject" | "File"))
     })
@@ -3720,8 +3934,7 @@ fn describes_context_entity(triples: &[(EncodedTerm, EncodedTerm)]) -> bool {
 
 fn triples_have_type(triples: &[(EncodedTerm, EncodedTerm)], expected: &str) -> bool {
     triples.iter().any(|(predicate, object)| {
-        predicate == &EncodedTerm::from_named_node(&vocab::rdf_type())
-            && object_node_value(object).as_deref() == Some(expected)
+        *predicate == *RDF_TYPE && object_node_value(object).as_deref() == Some(expected)
     })
 }
 
@@ -4301,6 +4514,98 @@ mod tests {
         value
     }
 
+    /// A crate whose files, texts and faults follow from its number.
+    fn numbered_crate(number: usize) -> serde_json::Value {
+        let files = (0..number % 5).map(|file| {
+            let kind = ["File", "ImageObject"][file % 2];
+            let mut entity = serde_json::json!({
+                "@id": format!("file-{number}-{file}"),
+                "@type": kind,
+                "name": format!("File {file} \"of\" {number}"),
+                "contentSize": file * number,
+                "position": number as f64 / 4.0,
+            });
+            // A node without `@id`, which gets a name from its place because it has a type.
+            if number.is_multiple_of(3) {
+                entity["author"] = serde_json::json!({"@type": "Person", "name": "Someone"});
+            }
+            entity
+        });
+        let mut graph = vec![
+            serde_json::json!({
+                "@id": METADATA_ID, "@type": "CreativeWork", "about": {"@id": "./"},
+                "conformsTo": {"@id": ROCRATE_SPEC_URL},
+            }),
+            serde_json::json!({"@id": "./", "@type": "Dataset", "name": format!("Crate {number}")}),
+        ];
+        graph.extend(files);
+        let context = match number % 7 {
+            0 => serde_json::json!("https://example.org/unknown-context"),
+            1 => serde_json::json!([ROCRATE_CONTEXT_URL, {"own": "https://example.org/own"}]),
+            _ => serde_json::json!(ROCRATE_CONTEXT_URL),
+        };
+        serde_json::json!({"@context": context, "@graph": graph})
+    }
+
+    /// Crates read again give the quads and the refusals of a first reading, whatever limits the
+    /// earlier readings had.
+    #[test]
+    fn kept_quads_equal() {
+        let outcome = |quads: Result<Vec<Quad>, RoCrateError>| quads.map_err(|e| e.to_string());
+        let mut refused = 0;
+        for number in 0..140 {
+            let value = numbered_crate(number);
+            let limits = RoCrateImportLimits {
+                max_expanded_triples: 1 + number % 23,
+                max_blank_nodes: number % 3,
+                max_literal_bytes: 20 + number,
+                ..RoCrateImportLimits::production()
+            };
+            for limits in [None, Some(&limits), Some(&limits), None] {
+                let expected = outcome(parse_document(&value, limits));
+                let read = jsonld_quads_bounded(&value, limits).map(|quads| quads.to_vec());
+                assert_eq!(outcome(read), expected, "crate {number}");
+                refused += usize::from(limits.is_some() && expected.is_err());
+            }
+            let digests = [(), ()].map(|()| canonicalize_value(&value).ok());
+            assert_eq!(digests[0], digests[1]);
+        }
+        assert!((41..280).contains(&refused), "{refused}");
+    }
+
+    #[test]
+    fn rewritten_text_shared() {
+        let value = numbered_crate(9);
+        let [indented, compact] = [
+            serde_json::to_string_pretty(&value).unwrap(),
+            serde_json::to_string(&value).unwrap(),
+        ]
+        .map(|text| jsonld_quads(&serde_json::from_str(&text).unwrap()).unwrap());
+        assert!(Arc::ptr_eq(&indented, &compact));
+        let other = jsonld_quads(&numbered_crate(10)).unwrap();
+        assert_ne!(other, compact);
+    }
+
+    /// Nodes that the parser names at random stay apart in two readings of one document.
+    #[test]
+    fn unnamed_nodes_apart() {
+        let mut value = numbered_crate(2);
+        value["@graph"][1]["author"] = serde_json::json!({"name": "Someone"});
+        let names = [(), ()].map(|()| {
+            let quads = jsonld_quads(&value).unwrap();
+            let names: BTreeSet<String> = quads
+                .iter()
+                .filter_map(|quad| match &quad.object {
+                    Term::BlankNode(node) => Some(node.as_str().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(names.len(), 1);
+            names
+        });
+        assert_ne!(names[0], names[1]);
+    }
+
     /// Inlining only the used context terms must not change the expanded triples.
     #[test]
     fn inlined_context_equivalent() {
@@ -4779,6 +5084,99 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Runs in each export of this thread after the page and the context were read.
+        static EXPORT_PAUSE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn pause_export() {
+        EXPORT_PAUSE.with_borrow_mut(|pause| pause.as_mut().map(|pause| pause()));
+    }
+
+    /// Replaces the whole crate: its title, its only file and the term its root uses.
+    fn write_state(manager: &RoCrateManager, graph: &GraphId, number: usize) {
+        let file = format!("file-{number}.txt");
+        let term = format!("term{number}");
+        let document = serde_json::json!({
+            "@context": [
+                ROCRATE_CONTEXT_URL,
+                {(term.clone()): format!("https://example.org/{term}")}
+            ],
+            "@graph": [
+                {
+                    "@id": METADATA_ID,
+                    "@type": "CreativeWork",
+                    "conformsTo": {"@id": ROCRATE_SPEC_URL},
+                    "about": {"@id": graph.as_str()}
+                },
+                {
+                    "@id": graph.as_str(),
+                    "@type": "Dataset",
+                    "name": format!("Title {number}"),
+                    "description": "One state",
+                    "datePublished": "2026-12-25",
+                    "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+                    (term): "used",
+                    "hasPart": [{"@id": file.clone()}]
+                },
+                {"@id": file, "@type": "File", "name": format!("File {number}")}
+            ]
+        });
+        manager
+            .import_jsonld(graph.clone(), &document.to_string())
+            .unwrap();
+    }
+
+    type Export = fn(&RoCrateManager, &GraphId) -> Result<String, RoCrateError>;
+
+    /// Exports while the first `writes` reads are each interrupted by a new state. Returns the
+    /// export and the number of reads that it took.
+    fn export_between(
+        manager: &Arc<RoCrateManager>,
+        graph: &GraphId,
+        writes: usize,
+        export: Export,
+    ) -> (String, usize) {
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (writer, target, counted) = (manager.clone(), graph.clone(), reads.clone());
+        EXPORT_PAUSE.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            if counted.get() <= writes {
+                write_state(&writer, &target, counted.get());
+            } else if counted.get() > 3 {
+                assert!(writer.engine.store().commit_guard_held(&target));
+            }
+        })));
+        let exported = export(manager, graph).unwrap();
+        EXPORT_PAUSE.set(None);
+        (exported, reads.get())
+    }
+
+    /// An export shows one state of its graph, also when each of its reads meets a new one.
+    #[test]
+    fn exports_one_state() {
+        let exports: [(&str, Export); 2] = [
+            ("full", RoCrateManager::export_jsonld),
+            ("summary", RoCrateManager::export_jsonld_summary),
+        ];
+        for (name, export) in exports {
+            for writes in [1, 3] {
+                let (_dir, _store, _flaky, manager) = flaky_manager();
+                let manager = Arc::new(manager);
+                let graph = GraphId::new("urn:test:one-state");
+                write_state(&manager, &graph, 0);
+                let (observed, reads) = export_between(&manager, &graph, writes, export);
+                assert_eq!(
+                    observed,
+                    export(&manager, &graph).unwrap(),
+                    "{name}, {writes} writes"
+                );
+                assert_eq!(reads, writes + 1, "{name}");
+            }
+        }
+    }
+
     /// Render hints and RDF data commit as one mutation, preserving the old pair on failure.
     #[test]
     fn atomic_render_hints() {
@@ -4881,8 +5279,50 @@ mod tests {
         assert_eq!(
             before_failed_commit,
             LocalState::read(&store, &graph),
-            "failed Fjall commit must retain old data plus old render hints"
+            "failed commit must retain old data plus old render hints"
         );
+    }
+
+    /// A scaffold for a graph that somebody created or filled meanwhile is a conflict.
+    #[test]
+    fn late_scaffold_refused() {
+        let (_synced_dir, synced_store, _, synced) = flaky_manager();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::store::GraphStore::open(dir.path()).unwrap());
+        let search = Arc::new(crate::search::SearchIndex::open_in_memory().unwrap());
+        let sparql = Arc::new(crate::sparql::SparqlEngine::new(store.clone(), search));
+        let actor = crate::core::ActorId::random();
+        let engine = Arc::new(ReplicationEngine::new(store.clone(), sparql, actor));
+        let version = RoCrateVersion::default();
+        for (store, manager) in [(synced_store, synced), (store, RoCrateManager::new(engine))] {
+            for exists in [false, true] {
+                let graph = GraphId::new(&format!("urn:test:late:{exists}"));
+                if exists {
+                    store.create_graph(&graph).unwrap();
+                }
+                let base = manager.graph_base(&graph).unwrap();
+                let first = ["First", "Text", "2026-01-01"];
+                manager
+                    .create_crate_version(
+                        graph.clone(),
+                        first[0],
+                        first[1],
+                        first[2],
+                        None,
+                        version,
+                    )
+                    .unwrap();
+                let before = LocalState::read(&store, &graph);
+                let changes =
+                    scaffold_with_license(&graph, "Second", first[1], first[2], None, version);
+                let late = manager.commit_scaffold(&graph, (base, changes));
+                assert_eq!(
+                    late.unwrap_err().kind(),
+                    crate::CraqleErrorKind::StalePreparedState
+                );
+                assert_eq!(before, LocalState::read(&store, &graph));
+            }
+        }
     }
 
     #[test]

@@ -173,6 +173,7 @@ impl<'store> StoreReadView<'store> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_read_mode(store: &'store GraphStore, read_mode: QueryReadMode) -> Self {
         Self {
             store,
@@ -180,6 +181,38 @@ impl<'store> StoreReadView<'store> {
             read_mode,
             qv_admission: Rc::new(OnceCell::new()),
         }
+    }
+
+    /// The newest state for reads of one graph, whose index rows count unless they are behind.
+    pub(crate) fn of_graph(store: &'store GraphStore, graph: TermId) -> Self {
+        Self {
+            snapshot: store.graph_view(graph),
+            ..Self::new(store)
+        }
+    }
+
+    /// A view for validation. It waits for the index like a query, but needs it only for speed.
+    #[cfg(feature = "shacl-core")]
+    pub(crate) fn settled(store: &'store GraphStore) -> Result<Self> {
+        Self::for_query(store, QueryReadMode::Auto, || Ok(()))
+    }
+
+    /// The view of one query, which waits for the index unless it reads the source only.
+    pub(crate) fn for_query<E: From<StoreError>>(
+        store: &'store GraphStore,
+        read_mode: QueryReadMode,
+        check: impl Fn() -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
+        let snapshot = match read_mode {
+            QueryReadMode::ForceSource => store.read_snapshot(),
+            QueryReadMode::Auto | QueryReadMode::ForceQv => store.query_snapshot(check)?,
+        };
+        Ok(Self {
+            store,
+            snapshot,
+            read_mode,
+            qv_admission: Rc::new(OnceCell::new()),
+        })
     }
 
     pub(crate) fn store(&self) -> &'store GraphStore {

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 #[cfg(feature = "search")]
 use crate::core::EncodedTerm;
@@ -42,6 +43,8 @@ pub(crate) struct ManifestRow {
     pub(crate) graph: GraphId,
     pub(crate) active: Option<GenerationId>,
     pub(crate) wrong_index: bool,
+    /// Indexed by an earlier index and deleted since, so its deletion has to follow.
+    pub(crate) leftover: bool,
     pub(crate) live: bool,
     pub(crate) source_owed: Option<u64>,
     pub(crate) delete_owed: Option<u64>,
@@ -78,6 +81,8 @@ pub(crate) struct StageRequest {
     pub(crate) graph: GraphId,
     pub(crate) target: u64,
     pub(crate) session: [u8; 16],
+    /// Gives up the stored stage, whatever it is.
+    pub(crate) anew: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -312,9 +317,16 @@ pub(crate) struct QueueBound {
 }
 
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    not(feature = "search"),
+    allow(dead_code, reason = "the search stub drains nothing")
+)]
 pub(crate) struct DrainControl {
     cancelled: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// A pass that takes longer than this goes on with work that was queued since, and prepares it
+    /// while the last page is committed. Without it a pass ends with its target.
+    pub(crate) overlap: Option<Duration>,
 }
 
 impl DrainControl {
@@ -322,6 +334,7 @@ impl DrainControl {
         Self {
             cancelled: Arc::new(AtomicBool::new(false)),
             stop,
+            overlap: None,
         }
     }
 

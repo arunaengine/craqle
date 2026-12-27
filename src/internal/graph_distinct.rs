@@ -1225,7 +1225,7 @@ mod tests {
                 sparql: &query,
                 options: &options,
             },
-            &|_, _| true,
+            &|_: &crate::store::StoreReadSnapshot, _: &GraphId| true,
         );
         assert!(matches!(
             result,
@@ -1244,7 +1244,7 @@ mod tests {
                 sparql: &format!("SELECT DISTINCT ?g ?f WHERE {{ GRAPH ?g {{ ?g <{PART}> ?f }} }}"),
                 options: &options,
             },
-            &|_, _| true,
+            &|_: &crate::store::StoreReadSnapshot, _: &GraphId| true,
         );
         assert!(result.is_err());
 
@@ -1255,7 +1255,7 @@ mod tests {
                 sparql: &format!("SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?g <{PART}> ?f }} }}"),
                 options: &options,
             },
-            &|_, _| true,
+            &|_: &crate::store::StoreReadSnapshot, _: &GraphId| true,
         );
         assert!(result.is_err());
     }

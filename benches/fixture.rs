@@ -11,7 +11,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use craqle::{
-    ActorId, AllowAllAuthorizer, CraqleFjallPersistMode as PersistMode, CraqleNode, CraqleOptions,
+    ActorId, AllowAllAuthorizer, CraqleNode, CraqleOptions, CraqlePersistMode as PersistMode,
     EncodedTerm, GraphId, MaterializedQuadChange, PreparedQuery, QueryExecution,
     QueryExecutionStatistics, QueryOptions, QueryReadMode, QueryResults,
 };
@@ -368,7 +368,7 @@ impl Fixture {
         node.ensure_query_indexes();
         node.flush_search_updates()
             .expect("settle search/index work before query timing");
-        node.persist_fjall().expect("persist benchmark fixture");
+        node.persist_store().expect("persist benchmark fixture");
 
         let star_probe = star_probe.expect("find a complete visible canonical star");
         let late_rare_probe = late_rare_probe

@@ -2,6 +2,9 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+// The proof that a node with its database may cross threads exceeds the default limit.
+#![recursion_limit = "256"]
+
 #[path = "../support.rs"]
 mod support;
 
@@ -174,7 +177,7 @@ mod tests {
             let loop_stop = stop.clone();
             let handle = std::thread::spawn(move || {
                 while !loop_stop.load(Ordering::Acquire) {
-                    node.persist_fjall().unwrap();
+                    node.persist_store().unwrap();
                 }
             });
             Self {

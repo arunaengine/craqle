@@ -171,7 +171,7 @@ fn run(config: Config) {
     for doc in &corpus.docs {
         engine.upsert(input(doc)).unwrap();
     }
-    engine.persist(fjall::PersistMode::SyncAll).unwrap();
+    engine.persist(commonstorage::Durability::SyncAll).unwrap();
     let fjall_build = (started.elapsed().as_nanos(), io_delta(io0));
     let io0 = io_bytes();
     let started = Instant::now();
@@ -791,7 +791,7 @@ fn update_costs(config: &Config, corpus: &Corpus, targets: (&FjallBm25, &mut Bas
             text: &changed,
         })
         .unwrap();
-    engine.persist(fjall::PersistMode::SyncAll).unwrap();
+    engine.persist(commonstorage::Durability::SyncAll).unwrap();
     emit_update(
         "fjall_upsert",
         (started.elapsed().as_nanos(), io_delta(io)),
@@ -800,7 +800,7 @@ fn update_costs(config: &Config, corpus: &Corpus, targets: (&FjallBm25, &mut Bas
     let io = io_bytes();
     let started = Instant::now();
     let work = engine.delete(key(doc)).unwrap();
-    engine.persist(fjall::PersistMode::SyncAll).unwrap();
+    engine.persist(commonstorage::Durability::SyncAll).unwrap();
     emit_update(
         "fjall_delete",
         (started.elapsed().as_nanos(), io_delta(io)),
@@ -809,7 +809,7 @@ fn update_costs(config: &Config, corpus: &Corpus, targets: (&FjallBm25, &mut Bas
     let io = io_bytes();
     let started = Instant::now();
     let work = engine.upsert(input(doc)).unwrap();
-    engine.persist(fjall::PersistMode::SyncAll).unwrap();
+    engine.persist(commonstorage::Durability::SyncAll).unwrap();
     emit_update(
         "fjall_reinsert",
         (started.elapsed().as_nanos(), io_delta(io)),

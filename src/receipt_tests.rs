@@ -4,11 +4,13 @@
 
 use std::time::Duration;
 
+use crate::shared_tests::each_database;
+use crate::staged_tests::document;
 use crate::{
-    AllowAllAuthorizer, CraqleError, CraqleNode, CreateCrateRequest, EncodedTerm, GraphId,
-    GraphPolicy, MaterializedQuadChange, MutationId, MutationLookup, MutationReceipt,
-    MutationRequest, MutationStatus, PersistenceOutcome, RepairOutcome, ShutdownState,
-    SourceOutcome, UpdateError,
+    AllowAllAuthorizer, CraqleError, CraqleIrokleOptions, CraqleNode, CraqleOptions,
+    CreateCrateRequest, EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange, MutationId,
+    MutationLookup, MutationReceipt, MutationRequest, MutationStatus, PersistenceOutcome,
+    RepairOutcome, SearchStorage, ShutdownState, SourceOutcome, UpdateError,
 };
 
 fn create(node: &CraqleNode, graph: &GraphId) -> crate::Batch {
@@ -44,6 +46,7 @@ fn merge_covers_receipt() {
     assert!(replica.merge_batch(&batch).unwrap().applied);
     #[cfg(feature = "search")]
     replica.flush_search_updates().unwrap();
+    replica.wait_query_index().unwrap();
     let MutationStatus::Known(receipt) = replica.replication.receipt_for_batch(&batch).unwrap()
     else {
         panic!("accepted batch has no receipt");
@@ -63,6 +66,49 @@ fn merge_covers_receipt() {
         source.graph_snapshot(&graph).unwrap(),
         replica.graph_snapshot(&graph).unwrap()
     );
+}
+
+/// A durable write also syncs the policy, which has an event and a receipt of its own.
+#[test]
+fn published_policy_synced() {
+    each_database(|folder, kind| {
+        let irokle = irokle::Irokle::builder().build().unwrap();
+        let options = CraqleOptions::new()
+            .with_database(kind)
+            .with_search_storage(SearchStorage::Memory)
+            .with_irokle(irokle, CraqleIrokleOptions::new());
+        let node = CraqleNode::open_with_options(folder, options).unwrap();
+        let graph = GraphId::new("https://example.org/receipt/policy/");
+        let check = |policy: &GraphPolicy| {
+            assert_eq!(node.graph_policy(&graph).unwrap(), *policy);
+            let heads = node.graph_heads(&AllowAllAuthorizer, &graph).unwrap();
+            let id = MutationId::from_op(heads[0]);
+            let receipt = node.store.mutation_receipt(&id).unwrap().unwrap();
+            assert_eq!(receipt.persistence, PersistenceOutcome::FullySynced);
+        };
+        let [open, tight] = [true, false].map(|public| GraphPolicy {
+            public,
+            permission_paths: vec!["/receipt".to_owned()],
+        });
+        let request = CreateCrateRequest::new(
+            graph.clone(),
+            "receipt fixture",
+            "receiptneedle",
+            "2026-12-24",
+            None,
+            open.clone(),
+        );
+        node.create_crate(&AllowAllAuthorizer, request).unwrap();
+        check(&open);
+        node.apply_rocrate_document_with_policy(
+            &AllowAllAuthorizer,
+            graph.clone(),
+            &document(&graph, "tightened"),
+            tight.clone(),
+        )
+        .unwrap();
+        check(&tight);
+    });
 }
 
 #[test]
@@ -113,7 +159,7 @@ fn persistence_reports_acceptance() {
     assert_eq!(node.graph_snapshot(&graph).unwrap(), expected);
 
     // A failed completion never claims sync; explicitly persist before reopening.
-    node.persist_fjall().unwrap();
+    node.persist_store().unwrap();
     drop(node);
     let reopened = CraqleNode::open(directory.path()).unwrap();
     let MutationStatus::Known(receipt) = reopened

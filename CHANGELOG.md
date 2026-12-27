@@ -17,7 +17,23 @@ All notable changes to Craqle are documented here.
 - Full-text search also matches indexed words that start with a query word of at least three
   characters, so `SAMD` finds `SAMD00012345`. Exact word matches rank above such prefix matches.
   A very broad prefix keeps the prefix matches that fit the query budget instead of failing.
-- `CraqleNode::store_database` returns the graph store's Fjall database for live backups.
+- `CraqleNode::store_database` returns the graph store's `commonstorage::Database` for live
+  backups.
+- `CraqleOptions::with_database` chooses the database of the graph store. The feature `sqlite`
+  adds SQLite. The default stays the same and existing stores open unchanged.
+- `CraqleNode::open_shared` opens a node in a database that its owner opened and uses for other
+  rows too. A prefix keeps the keyspaces apart, and the search index has a folder of its own.
+- `CraqleNode::begin_change` starts a `StagedChange`. Its documents, policies and deletions are
+  staged in a transaction that the caller owns and commits with rows of its own. The caller then
+  publishes the change. See "Changes in a transaction of the caller" in the crate documentation.
+- `stored_graph_clock` reads the clock of a graph from a database of format `1.0` or `1.1` without
+  opening the store as a node, so that nothing is written or converted.
+- `ChangeWriter::export_rocrate`, `export_summary`, `graph_state` and `graph_snapshot` read a graph
+  as the change leaves it, so that rows made from the new graph can be part of the same commit.
+- `CraqleNode::wait_query_index` waits until the query index covers every finished commit, and
+  `CraqleNode::query_index_position` tells how far it is.
+- `CraqleNode::merge_batch_with` takes a `BatchWrite` that stores the graph policy in the same
+  commit as the merged content and lets the caller choose the durability.
 - `CraqleNode::plan_remove_data` plans removing one root-linked `File` entity (also typed
   `MediaObject`): the triples it holds and the root's `hasPart` link to it, without side
   effects. Other subjects stay, also their references to it; other entities are refused.
@@ -28,16 +44,79 @@ All notable changes to Craqle are documented here.
 
 ### Changed
 
-- Integrates Irokle 0.3.2 at revision `f40f2467e970a30f341604d4abb8b0bebaf919f5`.
+- Integrates Irokle 0.3.2 at revision `8f3259b05c4f2bd621aa1a815076065e4ab399ba`.
+- `CraqlePersistMode` replaces `CraqleFjallPersistMode`, and `CraqleNode::persist_store` replaces
+  `persist_fjall`. The old names still work and are deprecated.
 - Uses ro-crate-rs at revision `9cbb366c7569e79220a2c047a54309d596f8d208`, which moves to zip 9.
 - Updates tantivy to 0.27, rustls to 0.23.46, and the Oxigraph RDF crates, fjall, uuid and
-  serde_json to their latest releases. Existing search indexes stay readable.
+  serde_json to their latest releases.
 - Updates blake3 to 1.8.9, Oxigraph to 0.5.14 with its RDF and SPARQL crates, Rudof to
   0.3.50, and the other dependencies to their latest releases. The native SHACL engine rejects
   the new SHACL 1.2 forms `sh:targetWhere` and `sh:nodeByExpression` as unsupported.
 - Upserts and patches of a root data entity write its type, name and root `hasPart` link again
   under their new dot, so a concurrent `plan_remove_data` cannot leave the edited entity
   without them: the concurrent write wins.
+- A new graph no longer copies the list of all graphs of the search index, but a small part of it.
+- The search index costs far fewer disk syncs under constant writes. It writes with one indexing
+  thread, and after a background commit it rests nine times as long as the pass took, at most one
+  second. Changes in that time share the next commit. `flush_search_updates` and repairs end the
+  rest at once, and none follows a flush.
+- The text search keeps up with more writes than before. It prepares queued texts in up to four
+  threads while the last ones are committed, takes more of them at once, and makes the files of a
+  commit durable side by side. A rest and the pass before it take at most one second together.
+- A search with many hits of the same score unpacks only those that can still enter the result.
+- A crate that passes several checks is parsed once. The quads of crates read lately stay in
+  memory, up to 32 MiB per process. An export reads each subject once.
+- A SPARQL query on one chosen graph no longer waits until the query index covers the commits of
+  other graphs.
+- `create_crate` for a graph that somebody created or filled meanwhile fails with
+  `StalePreparedState` instead of adding to that content.
+- `create_crate` refuses a `datePublished` that is no date, as `validate_create_crate` does.
+- With `WalAlreadyDurable`, `create_crate` and `apply_rocrate_with` build what the caller accepted
+  before, also if its date has a form that is refused today, or if its descriptor names another
+  version of RO-Crate than its context.
+- A search rebuild commits the index once per pass instead of once per subject.
+- A rebuild of the text index ends also while others write without a pause. What is written during
+  the rebuild is found once it has ended, or once it waits for a graph that cannot be indexed.
+- The text index finds documents by short hashes of their graph and subject instead of four long
+  names, and the search worker reads its queue in sorted pages. A small document costs more than
+  a third less processor time there.
+- Commits of graphs without a SHACL binding no longer wait for each other. Bindings, their data
+  graphs and their shapes graphs keep the exclusion they had.
+- The query index and the search queue follow a commit instead of being part of it. One worker
+  applies the changes of many commits at once. Queries wait for it, so they still see every
+  commit that ended before them; after about a second they read the source rows or fail. Status
+  calls and SHACL validation wait the same way, and the status is `Building` if the index is
+  still behind. A commit of many changes, or one that finds the index half a second behind,
+  brings it up to date itself. A receipt states the query view as pending until the index covers
+  it, and new receipts carry no search token.
+- A pass of the query index is shorter. It hands sorted keys to its blocks, reads each new term
+  once, and prepares the next part of the queue while it commits one.
+- The query index keeps no rows of its own for the triples within a graph of up to 512 quads, which
+  are read from the graph itself. A graph that grows past the limit gets these rows in one commit
+  and loses them again at half of it.
+- Up to 192 rows of the query index and of the search queue lie in one stored row, and so do up to
+  256 counters or 64 names of ids. The index worker gathers commits for 200 ms, unless a query
+  needs them earlier, and writes them sorted. A small document costs less than one row in the
+  index. The format of the index is now 7. The first opening builds an earlier index again before
+  it returns.
+- A new term is one row with its text and its id in the query index. The index worker writes it, and
+  until then the text waits in the queue of the index and in memory.
+- A receipt is one row in place of five and is replaced instead of removed. At least the next 4,096
+  changes leave it there. The first opening converts earlier receipts.
+- A graph of up to 128 quads is one row with its quads, dots, clock, policy, metadata and
+  diagnostics. That saves about ten rows per small document. It gets rows of its own when it grows
+  past that and becomes one row again at a quarter of it. The disk format is now `1.1`: stores of
+  format `1.0` open unchanged, and earlier releases refuse a store that this one has opened.
+- Changes of one graph wait for each other for at most 60 seconds and then fail with a `Conflict`.
+  They commit in transactions, also in the functions of the node, so nothing is decided on rows
+  that change before the commit.
+- Installing a graph snapshot is one commit with its diagnostics.
+- Content, policy, diagnostics and the receipt of one document are one commit. With
+  `CraqleRequestDurability::Durable` that commit itself reaches the configured durability. The
+  policy is still a second commit in two cases. A write that Craqle itself publishes through Irokle
+  commits the content first, so set a stricter policy before the content that needs it. A new graph
+  from `commit_prepared_rocrate_document` begins with the default policy, which names nobody.
 
 ### Fixed
 
@@ -45,6 +124,18 @@ All notable changes to Craqle are documented here.
   `plan_rocrate_document_checked` refuse with `SyncInputRejected` what `merge_batch` rejects for its
   content, such as an address with a space, an invalid language tag or a term of more than 4 MiB.
   Before, the plan succeeded and every later merge of it failed.
+- `export_rocrate` and `export_rocrate_summary` show one state of the graph. If a write came in
+  between, an export could show the new title with the old list of files. An export now reads again
+  if the graph changed meanwhile. After three tries it lets the writers of the graph wait once. Two
+  states can still mix during a repair that leaves the version of the graph as it was.
+- `install_graph_snapshot` and the first merge into a graph create the graph together with its
+  content. If the node stopped or the store refused in between, an empty graph was left. An empty
+  snapshot still creates its graph.
+- A mutation receipt states a persistence only after the store has reached it. Before, it could show
+  `FullySynced` shortly before the sync, also if that sync then failed. A status question that ran
+  at the same time could also set the persistence back to `Pending`.
+- The receipt of a change of SHACL rules stays `Pending` while a graph that these rules judge still
+  waits for its validation. Before, it could already say `Complete`.
 - A write is no longer lost if `install_graph_snapshot` brought earlier writes of the same actor
   into a store that had none of them, for example a new store with the actor of an old one. The next
   write got a counter of the snapshot again, and installing that snapshot once more removed it.
@@ -55,6 +146,8 @@ All notable changes to Craqle are documented here.
   again or its graph was indexed anew. The stored documents were always right. The main branch has
   had this fault since 2026-09-23, no release has it. The update does not repair what was lost
   before, `reindex_search` does.
+- `reindex_search` fails in a build without the feature `search`. It answered with success there and
+  took the search work off the queue, so a later build with search did not find these texts.
 - `reindex_search` goes on when it cannot index a graph, for example since one of its texts is too
   large. It ended there before. At the end it returns the new error
   `CraqleError::ReindexIncomplete`, which lists these graphs. The search keeps what was last
@@ -112,6 +205,10 @@ All notable changes to Craqle are documented here.
 - `list_rejected_replication_records` leaves out records without a graph and graphs that the caller
   may not read, instead of failing. Creating a deleted graph is checked by the last policy of that
   graph, and `bind_shacl` checks the right to read the rules again right before it binds them.
+- The text search finds a graph only by words of a revision that the caller could read. After a
+  private graph became public, words of its private text found it until the index had caught up.
+  A graph that opens to more readers is indexed again and comes to them with that. The index is
+  built again in the background after the first opening, since it now keeps the policy of a text.
 - Reconciliation no longer fails with an expired cursor after a local topic reset that keeps
   the genesis, once the topic again holds every own record the cursor consumed. It resets the
   cursor to the start of the new epoch and replays the topic; records the graph already holds
@@ -130,6 +227,11 @@ All notable changes to Craqle are documented here.
 - `add_irokle_peer` and `remove_irokle_peer` are refused while the graph's topic is fenced.
 - That refusal also covers a deleted graph, whose topic keeps its reverse binding and cursor
   after the forward mapping is gone.
+- A search index commit also syncs the index folder, so a power loss cannot bring back an older
+  index after its work was acknowledged.
+- Creating a search index on disk no longer opens its folder as a file, which Windows refuses.
+- An unreadable search index no longer stops the node from opening. It is created anew and rebuilt
+  from the graph store. Other errors, such as a denied access or a full disk, still stop the open.
 
 ## 0.3.1 - Unreleased
 

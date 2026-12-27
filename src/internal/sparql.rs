@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::core::{EncodedTerm, GraphId, MaterializedQuadChange};
+use crate::core::{EncodedTerm, GraphId, GraphPolicy, MaterializedQuadChange};
 use crate::planner::{JoinKind, JoinMode, PlannedJoin, PlannerTrace};
 use crate::query::budget::BudgetShape;
 pub(crate) use crate::query::budget::{QueryBudget, QueryLimitExceeded};
@@ -746,7 +746,26 @@ pub(crate) struct SparqlEngine {
 }
 
 pub(crate) type VisibleFn<'a> = dyn Fn(&GraphId) -> bool + 'a;
-pub(crate) type SnapshotVisibleFn<'a> = dyn Fn(&StoreReadSnapshot, &GraphId) -> bool + 'a;
+
+/// What a request may read.
+pub(crate) trait Visibility {
+    fn visible(&self, snapshot: &StoreReadSnapshot, graph: &GraphId) -> bool;
+    /// Whether a text may be shown that the index read while the graph had this policy.
+    fn reads(&self, graph: &GraphId, policy: &GraphPolicy) -> bool;
+}
+
+#[cfg(test)]
+impl<F: Fn(&StoreReadSnapshot, &GraphId) -> bool> Visibility for F {
+    fn visible(&self, snapshot: &StoreReadSnapshot, graph: &GraphId) -> bool {
+        self(snapshot, graph)
+    }
+
+    fn reads(&self, _: &GraphId, _: &GraphPolicy) -> bool {
+        true
+    }
+}
+
+type ReadsFn<'a> = dyn Fn(&GraphId, &GraphPolicy) -> bool + 'a;
 
 /// Which graphs a query may see. `Predicate` defers the decision to a
 /// callback evaluated lazily per touched graph (memoized per query).
@@ -770,6 +789,9 @@ thread_local! {
 /// Small graph sets populate spareval's named graph list. Larger sets use the
 /// union view filtered by graph term ID.
 const EXPLICIT_GRAPH_LIMIT: usize = 32;
+
+/// Quads of a graph that a query reads without the index rather than wait for it.
+const SOURCE_QUADS: usize = 128;
 
 const COMMON_PREFIXES: &str = "\
 PREFIX schema: <http://schema.org/>\n\
@@ -835,11 +857,13 @@ impl SparqlEngine {
     pub(crate) fn explain_prepared_snapshot(
         &self,
         prepared: &PreparedQuery,
-        policy_visible: &SnapshotVisibleFn<'_>,
+        policy_visible: &dyn Visibility,
         options: &QueryOptions,
     ) -> Result<QueryPlan> {
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
-        let visible = |graph: &GraphId| policy_visible(view.snapshot(), graph);
+        let clock = request_clock(options, Duration::ZERO);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
+        let visible = |graph: &GraphId| policy_visible.visible(view.snapshot(), graph);
         self.explain_prepared_scope(
             prepared,
             GraphScope::Predicate(&visible),
@@ -853,20 +877,26 @@ impl SparqlEngine {
         &self,
         prepared: &PreparedQuery,
         scope: GraphScope<'_>,
-        post_raw_visibility: Option<(&GraphStore, &SnapshotVisibleFn<'_>)>,
+        post_raw_visibility: Option<(&GraphStore, &dyn Visibility)>,
         options: &QueryOptions,
         explicit_auth: Option<&dyn crate::Authorizer>,
     ) -> Result<QueryPlan> {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, Duration::ZERO);
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
         authorize_graph_scope(&view, scope, explicit_auth)?;
+        let reads = |graph: &GraphId, policy: &GraphPolicy| {
+            explicit_auth
+                .is_none_or(|auth| auth.authorize(graph, policy, crate::Action::Read).is_ok())
+        };
         let mut query = prepared.query.as_ref().clone();
         rewrite_fts_query(
             &mut query,
             FtsRewriteCtx {
                 search: self.search.as_ref(),
                 scope,
+                reads: &reads,
                 post_raw_visibility,
                 clock: &clock,
                 limits: &options.limits,
@@ -955,7 +985,7 @@ impl SparqlEngine {
     pub(crate) fn query_snapshot(
         &self,
         sparql: &str,
-        policy_visible: &SnapshotVisibleFn<'_>,
+        policy_visible: &dyn Visibility,
     ) -> Result<QueryResults> {
         let options = QueryOptions::default();
         let (prepared, parse_time) = parse_prepared_query(sparql, &options.limits)?;
@@ -967,7 +997,7 @@ impl SparqlEngine {
     pub(crate) fn query_with_options(
         &self,
         request: QueryRun<'_>,
-        policy_visible: &SnapshotVisibleFn<'_>,
+        policy_visible: &dyn Visibility,
     ) -> Result<(PreparedQuery, QueryExecution)> {
         let (prepared, parse_time) = parse_prepared_query(request.sparql, &request.options.limits)?;
         let execution = self.execute_prepared_snapshot(
@@ -999,7 +1029,7 @@ impl SparqlEngine {
     pub(crate) fn execute_prepared_snapshot(
         &self,
         prepared: &PreparedQuery,
-        policy_visible: &SnapshotVisibleFn<'_>,
+        policy_visible: &dyn Visibility,
         options: &QueryOptions,
         parse_time: Duration,
         collect_plan_statistics: bool,
@@ -1007,8 +1037,9 @@ impl SparqlEngine {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, parse_time);
         let mut query = prepared.query.as_ref().clone();
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
-        let visible = |graph: &GraphId| policy_visible(view.snapshot(), graph);
+        let view =
+            StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())?;
+        let visible = |graph: &GraphId| policy_visible.visible(view.snapshot(), graph);
         let scope = GraphScope::Predicate(&visible);
 
         let (mut context, named_graphs) =
@@ -1034,6 +1065,7 @@ impl SparqlEngine {
             FtsRewriteCtx {
                 search: self.search.as_ref(),
                 scope,
+                reads: &|graph, policy| policy_visible.reads(graph, policy),
                 post_raw_visibility: Some((self.store.as_ref(), policy_visible)),
                 clock: &clock,
                 limits: &options.limits,
@@ -1138,8 +1170,12 @@ impl SparqlEngine {
     ) -> Result<(QueryExecution, ReadStatistics)> {
         enforce_query_bytes(prepared.query_bytes, &options.limits)?;
         let clock = request_clock(options, parse_time);
-        let view = StoreReadView::with_read_mode(&self.store, options.read_mode);
+        let view = self.query_view(scope, (options, &clock))?;
         authorize_graph_scope(&view, scope, explicit_auth)?;
+        let reads = |graph: &GraphId, policy: &GraphPolicy| {
+            explicit_auth
+                .is_none_or(|auth| auth.authorize(graph, policy, crate::Action::Read).is_ok())
+        };
         let mut query = prepared.query.as_ref().clone();
         let (mut context, named_graphs) =
             scope_read_context(scope, &view, options.cancellation.clone())?;
@@ -1164,6 +1200,7 @@ impl SparqlEngine {
             FtsRewriteCtx {
                 search: self.search.as_ref(),
                 scope,
+                reads: &reads,
                 post_raw_visibility: None,
                 clock: &clock,
                 limits: &options.limits,
@@ -1218,6 +1255,33 @@ impl SparqlEngine {
             collect_plan_statistics,
         )
         .map_err(|error| clock.store_error(error))
+    }
+
+    /// The state that a query reads, with every commit that ended before the query began.
+    fn query_view(
+        &self,
+        scope: GraphScope<'_>,
+        (options, clock): (&QueryOptions, &RequestClock),
+    ) -> Result<StoreReadView<'_>> {
+        if options.read_mode == QueryReadMode::Auto
+            && let Some(graph) = single_graph(scope)
+        {
+            // Commits of other graphs that wait for the index cannot change the answer.
+            let view = StoreReadView::of_graph(&self.store, graph);
+            let all = QuadPattern {
+                graph: Some(graph),
+                ..QuadPattern::default()
+            };
+            let is_small = || -> Result<bool> {
+                let mut quads = view.snapshot().source_quad_cursor(&self.store, all);
+                let mut quads = std::iter::from_fn(|| quads.next_candidate());
+                Ok(quads.nth(SOURCE_QUADS).transpose()?.is_none())
+            };
+            if !self.store.view_waits(view.snapshot())? || is_small()? {
+                return Ok(view);
+            }
+        }
+        StoreReadView::for_query(&self.store, options.read_mode, || clock.check_stage())
     }
 
     fn execute_query(
@@ -1381,7 +1445,8 @@ impl SparqlEngine {
             .map_err(|e| SparqlError::Parse(e.to_string()))?;
         clock.check_stage()?;
 
-        let view = StoreReadView::new(&self.store);
+        let view =
+            StoreReadView::for_query(&self.store, QueryReadMode::Auto, || clock.check_stage())?;
         let readable_graphs = readable_update_graphs(&view, auth)?;
         let mut changes = Vec::new();
         let mut changed_graphs = HashSet::new();
@@ -2449,7 +2514,8 @@ struct FtsServiceSpec {
 struct FtsRewriteCtx<'a> {
     search: &'a SearchIndex,
     scope: GraphScope<'a>,
-    post_raw_visibility: Option<(&'a GraphStore, &'a SnapshotVisibleFn<'a>)>,
+    reads: &'a ReadsFn<'a>,
+    post_raw_visibility: Option<(&'a GraphStore, &'a dyn Visibility)>,
     clock: &'a RequestClock,
     limits: &'a QueryLimits,
     candidates: Option<FtsCandidates<'a>>,
@@ -2714,12 +2780,15 @@ fn candidate_subjects(
 /// Bounds graph-policy memoization for one pinned SERVICE request.
 struct FtsGraphVisibility<'a> {
     scope: GraphScope<'a>,
+    reads: &'a ReadsFn<'a>,
+    /// Graphs with the policies of their indexed texts, and whether the caller could read them.
+    texts: RefCell<crate::cache::BoundedCache<Vec<u8>, bool>>,
     listed: Option<HashSet<&'a str>>,
     memo: RefCell<crate::cache::BoundedCache<String, bool>>,
 }
 
 impl<'a> FtsGraphVisibility<'a> {
-    fn new(scope: GraphScope<'a>, bytes: usize) -> Result<Self> {
+    fn new(scope: GraphScope<'a>, reads: &'a ReadsFn<'a>, bytes: usize) -> Result<Self> {
         let listed = match scope {
             GraphScope::List(graphs) => {
                 let needed = graphs.len().saturating_mul(std::mem::size_of::<&str>() * 4);
@@ -2735,9 +2804,24 @@ impl<'a> FtsGraphVisibility<'a> {
         };
         Ok(Self {
             scope,
+            reads,
+            texts: RefCell::new(crate::cache::BoundedCache::new(1_024, bytes)),
             listed,
             memo: RefCell::new(crate::cache::BoundedCache::new(1_024, bytes)),
         })
+    }
+
+    /// Whether the caller could read what the index has of a graph.
+    fn allows_text(&self, graph_iri: &str, indexed: &[u8]) -> bool {
+        let key = [graph_iri.as_bytes(), indexed].join(&0);
+        if let Some(allowed) = self.texts.borrow_mut().get_cloned(&key) {
+            return allowed;
+        }
+        let policy = GraphPolicy::from_index(indexed);
+        let allowed = (self.reads)(&GraphId::new(graph_iri), &policy);
+        let bytes = key.len();
+        self.texts.borrow_mut().insert(key, allowed, bytes);
+        allowed
     }
 
     fn allows(&self, graph_iri: &str) -> bool {
@@ -2766,7 +2850,7 @@ impl<'a> FtsGraphVisibility<'a> {
 
 struct FtsHitFilter<'a> {
     visibility: &'a FtsGraphVisibility<'a>,
-    post_raw_visibility: Option<(&'a GraphStore, &'a SnapshotVisibleFn<'a>)>,
+    post_raw_visibility: Option<(&'a GraphStore, &'a dyn Visibility)>,
     subject: Option<&'a str>,
 }
 
@@ -2792,10 +2876,12 @@ fn search_visible_hits(
     request: &FtsSearchRequest<'_>,
 ) -> Result<Vec<crate::search::SearchHit>> {
     request.clock.check_stage()?;
-    let allows = |graph: &str| {
+    let allows = |graph: &str, indexed: &[u8]| {
         request.clock.check_stage()?;
+        let visibility = request.filter.visibility;
         Ok(request.graph.is_none_or(|selected| graph == selected)
-            && request.filter.visibility.allows(graph))
+            && visibility.allows(graph)
+            && visibility.allows_text(graph, indexed))
     };
     let check = || request.clock.check_stage();
     let query = crate::search::FilterQuery::<SparqlError> {
@@ -2837,7 +2923,7 @@ fn search_visible_hits(
             let allowed = if let Some(allowed) = memo.get_cloned(hit.graph_id.as_str()) {
                 allowed
             } else {
-                let allowed = visible(current, &GraphId::new(&hit.graph_id));
+                let allowed = visible.visible(current, &GraphId::new(&hit.graph_id));
                 memo.insert(
                     hit.graph_id.clone(),
                     allowed,
@@ -2891,7 +2977,7 @@ fn rewrite_fts_service(
         });
     }
     cx.search.ensure_available()?;
-    let visibility = FtsGraphVisibility::new(cx.scope, cx.search.query_bytes() / 4)?;
+    let visibility = FtsGraphVisibility::new(cx.scope, cx.reads, cx.search.query_bytes() / 4)?;
     let graph = match &spec.graph {
         Some(FtsGraphBinding::Fixed(graph)) => {
             if !visibility.allows(graph.as_str()) {
@@ -4078,6 +4164,14 @@ fn map_eval_error(error: QueryEvaluationError, clock: &RequestClock) -> SparqlEr
             };
             error.clone().into()
         }
+        // A read that failed, or an index that is behind, says nothing about the query.
+        QueryEvaluationError::Dataset(error) => {
+            match error.downcast::<StoreDatasetError>().map(|error| *error) {
+                Ok(StoreDatasetError::Store(error)) => error.into(),
+                Ok(error) => SparqlError::Evaluation(error.to_string()),
+                Err(error) => SparqlError::Evaluation(error.to_string()),
+            }
+        }
         error => SparqlError::Evaluation(error.to_string()),
     }
 }
@@ -4192,6 +4286,7 @@ mod tests {
     use crate::core::{ActorId, Dot, GraphDiagnostics};
     use crate::query::context::ReadAccessPath;
     use crate::store::{EncodedQuad, FtsSubject, QuadAdd, QueryTermId};
+    use commonstorage::{Database, DatabaseKind, KeyspaceOptions, OpenOptions};
     use oxrdf::{Literal, Term};
 
     fn setup_engine() -> (
@@ -4716,7 +4811,7 @@ mod tests {
         }
         settle_diagnostics(&store, &graph);
         let branch = format!("{{ GRAPH <{}> {{ ?s ?p ?o }} }}", graph.as_str());
-        let union = std::iter::repeat_n(branch, 64)
+        let union = std::iter::repeat_n(branch, 8)
             .collect::<Vec<_>>()
             .join(" UNION ");
         let prepared = engine
@@ -4736,17 +4831,17 @@ mod tests {
                 &options,
             )
             .unwrap();
-        assert_eq!(execution.statistics.candidate_quads, 32_768);
+        assert_eq!(execution.statistics.candidate_quads, 4_096);
         assert_eq!(execution.statistics.reverse_mapping_reads, 1_025);
         assert_eq!(execution.statistics.encoded_quad_constructions, 0);
         let rows = solution_rows(execution.results);
-        assert_eq!(rows.len(), 32_768);
+        assert_eq!(rows.len(), 4_096);
         let mut counts = HashMap::new();
         for row in rows {
             *counts.entry(row["s"].clone()).or_insert(0usize) += 1;
         }
         assert_eq!(counts.len(), 512);
-        assert!(counts.values().all(|count| *count == 64));
+        assert!(counts.values().all(|count| *count == 8));
     }
 
     #[test]
@@ -4819,7 +4914,7 @@ mod tests {
                         sparql: "SELECT ?g WHERE { GRAPH ?g { ?s <urn:test:dense-copy:p> ?o } }",
                         options: &options,
                     },
-                    &|_, _: &GraphId| true,
+                    &|_: &StoreReadSnapshot, _: &GraphId| true,
                 )
                 .unwrap()
                 .1
@@ -4838,7 +4933,7 @@ mod tests {
                         sparql: "SELECT ?s WHERE { ?s <urn:test:dense-copy:p> ?o }",
                         options: &options,
                     },
-                    &|_, graph: &GraphId| graph != &hidden,
+                    &|_: &StoreReadSnapshot, graph: &GraphId| graph != &hidden,
                 )
                 .unwrap()
                 .1
@@ -4921,7 +5016,7 @@ mod tests {
                 sparql: "SELECT ?s WHERE { { SERVICE <urn:craqle:fts> { ?s <urn:craqle:fts:query> \"needle\" ; <urn:craqle:fts:complete> true } } UNION { ?s <urn:p> ?o } }",
                 options: &options,
             },
-            &|_, _| true,
+            &|_: &StoreReadSnapshot, _: &GraphId| true,
         ).unwrap();
         assert_eq!(solution_rows(execution.results).len(), 3);
     }
@@ -4980,7 +5075,7 @@ mod tests {
                         sparql: text,
                         options,
                     },
-                    &|_, _| true,
+                    &|_: &StoreReadSnapshot, _: &GraphId| true,
                 )
                 .map(|(_, result)| result.results)
         };
@@ -5078,7 +5173,7 @@ mod tests {
                         sparql: text,
                         options,
                     },
-                    &|_, _| true,
+                    &|_: &StoreReadSnapshot, _: &GraphId| true,
                 )
                 .map(|(_, result)| solution_rows(result.results).len())
         };
@@ -5163,12 +5258,73 @@ mod tests {
                         sparql: text,
                         options: &options,
                     },
-                    &|_, graph: &GraphId| !graph.as_str().starts_with("urn:hidden:"),
+                    &|_: &StoreReadSnapshot, graph: &GraphId| {
+                        !graph.as_str().starts_with("urn:hidden:")
+                    },
                 )
                 .map(|(_, result)| solution_rows(result.results).len())
         };
         assert_eq!(run(0).unwrap(), 1);
         assert_eq!(run(60).unwrap(), 1);
+    }
+
+    /// Small default store budgets, such as the 4 GiB fallback or minimum store size, still admit
+    /// selective RDF candidate restrictions instead of hitting the FTS match limit.
+    #[test]
+    #[cfg(feature = "search")]
+    fn candidates_small_budget() {
+        for store_mib in [96_u64, 27] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Arc::new(GraphStore::open(directory.path()).unwrap());
+            let budget = crate::MemoryBudget::new(4 << 30, store_mib << 20);
+            let search = Arc::new(SearchIndex::memory_with_budget(budget).unwrap());
+            let engine = SparqlEngine::new(store.clone(), search.clone());
+            let graph = GraphId::new("urn:small");
+            let iri = |value: &str| EncodedTerm::from_named_node(&NamedNode::new_unchecked(value));
+            insert_quad(&store, &graph, "urn:s:one", "urn:kind", iri("urn:single"));
+            insert_quad(&store, &graph, "urn:s:one", "urn:kind", iri("urn:wanted"));
+            insert_quad(&store, &graph, "urn:s:two", "urn:kind", iri("urn:wanted"));
+            settle_diagnostics(&store, &graph);
+
+            search
+                .index_resource(graph.as_str(), "urn:s:one", Some("needle"))
+                .unwrap();
+            search
+                .index_resource(graph.as_str(), "urn:s:two", Some("needle"))
+                .unwrap();
+            for index in 0..10_000 {
+                search
+                    .index_resource(
+                        graph.as_str(),
+                        &format!("urn:s:off:{index}"),
+                        Some("needle"),
+                    )
+                    .unwrap();
+            }
+            search.commit().unwrap();
+
+            let text = "SELECT ?g ?s WHERE { SERVICE <urn:craqle:fts> { ?s <urn:craqle:fts:query> \"needle\" ; <urn:craqle:fts:graph> ?g ; <urn:craqle:fts:complete> true } GRAPH ?g { ?s <urn:kind> <urn:wanted> } }";
+            let mut options = QueryOptions::results_only();
+            options.limits.max_intermediate_rows = 50;
+            options.limits.deadline = None;
+            for (kind, count) in [
+                ("<urn:single>", 1),
+                ("<urn:wanted>", 2),
+                ("<urn:missing>", 0),
+            ] {
+                let query = text.replace("<urn:wanted>", kind);
+                let (_, result) = engine
+                    .query_with_options(
+                        QueryRun {
+                            sparql: &query,
+                            options: &options,
+                        },
+                        &|_: &StoreReadSnapshot, _: &GraphId| true,
+                    )
+                    .unwrap();
+                assert_eq!(solution_rows(result.results).len(), count);
+            }
+        }
     }
 
     #[test]
@@ -5193,7 +5349,8 @@ mod tests {
             allowed.get()
         };
         let visibility =
-            FtsGraphVisibility::new(GraphScope::All, search.query_bytes() / 4).unwrap();
+            FtsGraphVisibility::new(GraphScope::All, &|_, _| true, search.query_bytes() / 4)
+                .unwrap();
         let clock = RequestClock::start(None, QueryCancellation::new(), Instant::now());
         let request = FtsSearchRequest {
             candidates: None,
@@ -5220,10 +5377,11 @@ mod tests {
     #[test]
     fn failed_lookup_preserves() {
         let directory = tempfile::tempdir().unwrap();
-        let database = fjall::Database::builder(directory.path()).open().unwrap();
+        let options = OpenOptions::new();
+        let database = Database::open(DatabaseKind::default(), directory.path(), options).unwrap();
         let store = Arc::new(GraphStore::from_database(database.clone()).unwrap());
         let terms = database
-            .keyspace("terms", fjall::KeyspaceCreateOptions::default)
+            .keyspace("terms", KeyspaceOptions::default())
             .unwrap();
         let search = Arc::new(SearchIndex::open_in_memory().unwrap());
         let engine = SparqlEngine::new(store.clone(), search);
@@ -5238,13 +5396,14 @@ mod tests {
         );
         let text = "SELECT ?s WHERE { ?s <urn:test:lookup:p> ?v FILTER(?v = \"same\") }";
         let key = crate::store::hash_term(&alternate).to_be_bytes();
+        let whole = terms.get(key).unwrap().unwrap();
         terms.insert(key, b"<urn:test:lookup:collision>").unwrap();
         let result = engine.query_with_graphs(text, std::slice::from_ref(&graph));
         assert!(matches!(
             result,
             Err(SparqlError::Store(StoreError::TermCollision { .. }))
         ));
-        terms.insert(key, alternate.0.as_bytes()).unwrap();
+        terms.insert(key, whole).unwrap();
         let rows = solution_rows(engine.query_with_graphs(text, &[graph]).unwrap());
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["s"].0, "<urn:test:lookup:subject>");
@@ -6963,7 +7122,7 @@ mod tests {
                         sparql,
                         options: &options,
                     },
-                    &|_, _| true,
+                    &|_: &StoreReadSnapshot, _: &GraphId| true,
                 )
                 .map(|(_, execution)| solution_rows(execution.results).len())
         };

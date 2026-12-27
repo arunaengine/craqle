@@ -313,12 +313,12 @@ impl CraqleNode {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pass = self.reconcile_topic(sync, topic)?;
         if !pass.applied.is_empty() {
-            self.persist_fjall()?;
+            self.persist_store()?;
         }
         if let Some(error) = pass.stalled {
             return Err(error);
         }
-        let write_guard = self.store.graph_write_guard(&request.graph);
+        let write_guard = self.store.graph_write_guard(&request.graph)?;
         // Reconcile may have applied a policy that removes the caller's access.
         let policy = self.history_policy(&request.graph)?;
         auth.authorize(&request.graph, &policy, Action::Read)?;
@@ -330,7 +330,7 @@ impl CraqleNode {
             // The first attempt may have published before its receipt was bound.
             if let Some(record) = sync.find_mutation(&receipt)? {
                 self.apply_record_locked(&record, sync.is_local_record(topic, &record))?;
-                self.persist_fjall()?;
+                self.persist_store()?;
                 return self.restored(topic, self.restore_receipt(request, digest)?);
             }
         }
@@ -370,6 +370,7 @@ impl CraqleNode {
                 changes,
             },
             EventExtras {
+                settings: crate::replication::CommitSettings::default(),
                 render_hints: Some(target.hints),
                 commit: request.commit.clone(),
                 request_digest: Some(digest),
@@ -541,12 +542,13 @@ impl CraqleNode {
             .with_actor(self.actor)
             .with_remote_policy_authorizer(self.remote_policy_authorizer.clone())
             .with_search_storage(SearchStorage::Memory)
+            .with_database(self.store.database().kind())
             .with_memory_budget(projection_budget());
         let node = CraqleNode::open_with_options(&request.directory, options)?;
         let mut operations = Vec::with_capacity(entries.len());
         for entry in entries {
             if let Some(record) = entry.record.filter(|_| !entry.rejected) {
-                let _guard = node.store.graph_write_guard(record.event.graph());
+                let _guard = node.store.graph_write_guard(record.event.graph())?;
                 match node.apply_record_locked(&record, sync.is_local_record(topic, &record)) {
                     Err(error) if !error.rejects_record() => return Err(error),
                     Ok(_) | Err(_) => {}
@@ -554,7 +556,7 @@ impl CraqleNode {
             }
             operations.push(entry.op);
         }
-        node.persist_fjall()?;
+        node.persist_store()?;
         Ok(HistoryProjection { node, operations })
     }
 

@@ -322,5 +322,7 @@ fn golden_prefix_stable() {
         })
         .collect::<String>();
 
-    assert_eq!(actual, include_str!("fixtures/corpus-small.golden"));
+    // Git may check the file out with the line endings of Windows.
+    let expected = include_str!("fixtures/corpus-small.golden").replace("\r\n", "\n");
+    assert_eq!(actual, expected);
 }

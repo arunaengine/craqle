@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use fjall::{
-    Database, Keyspace, KeyspaceCreateOptions, OwnedWriteBatch, PersistMode, Readable, Snapshot,
+use commonstorage::{
+    Database, DatabaseKind, Durability, Keyspace, KeyspaceOptions, OpenOptions, Readable, Snapshot,
+    WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 use tantivy::Term;
@@ -24,8 +25,8 @@ const KEY_LIMIT: usize = 65_535;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
-    #[error("fjall: {0}")]
-    Fjall(#[from] fjall::Error),
+    #[error("{0}")]
+    Database(#[from] commonstorage::Error),
     #[error("codec: {0}")]
     Codec(#[from] postcard::Error),
     #[error("unsupported query syntax: {0}")]
@@ -262,12 +263,13 @@ impl FjallBm25 {
         if matches!(options.layout, PostingLayout::Block { docs: 0 }) {
             return Err(EngineError::Layout);
         }
-        let db = Database::builder(path).open()?;
-        let docs = db.keyspace("text_documents", KeyspaceCreateOptions::default)?;
-        let forward = db.keyspace("text_forward", KeyspaceCreateOptions::default)?;
-        let postings = db.keyspace("text_postings", KeyspaceCreateOptions::default)?;
-        let stats = db.keyspace("text_stats", KeyspaceCreateOptions::default)?;
-        let meta = db.keyspace("text_metadata", KeyspaceCreateOptions::default)?;
+        let open = OpenOptions::new().transactions(false);
+        let db = Database::open(DatabaseKind::default(), path, open)?;
+        let docs = db.keyspace("text_documents", KeyspaceOptions::default())?;
+        let forward = db.keyspace("text_forward", KeyspaceOptions::default())?;
+        let postings = db.keyspace("text_postings", KeyspaceOptions::default())?;
+        let stats = db.keyspace("text_stats", KeyspaceOptions::default())?;
+        let meta = db.keyspace("text_metadata", KeyspaceOptions::default())?;
         let engine = Self {
             db,
             docs,
@@ -308,8 +310,8 @@ impl FjallBm25 {
             .generation)
     }
 
-    pub fn persist(&self, mode: PersistMode) -> Result<()> {
-        self.db.persist(mode)?;
+    pub fn persist(&self, mode: Durability) -> Result<()> {
+        self.db.sync(mode)?;
         Ok(())
     }
 
@@ -698,7 +700,7 @@ impl FjallBm25 {
             .map(Option::unwrap_or_default)
     }
 
-    fn write_stat(&self, batch: &mut OwnedWriteBatch, change: &TermChange) -> Result<()> {
+    fn write_stat(&self, batch: &mut WriteBatch, change: &TermChange) -> Result<()> {
         if change.old.is_some() == change.new.is_some() {
             return Ok(());
         }
@@ -723,7 +725,7 @@ impl FjallBm25 {
         Ok(())
     }
 
-    fn write_posting(&self, batch: &mut OwnedWriteBatch, req: PostingChange<'_>) -> Result<()> {
+    fn write_posting(&self, batch: &mut WriteBatch, req: PostingChange<'_>) -> Result<()> {
         match self.options.layout {
             PostingLayout::Simple => {
                 let key = posting_key(&req.change.term, req.id)?;

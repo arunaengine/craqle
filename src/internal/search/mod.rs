@@ -2,39 +2,46 @@
 // Copyright (c) 2026 ArunaStorage Team @ JLU Giessen
 // SPDX-License-Identifier: MIT
 
+mod directory;
 pub(crate) mod queue;
 
 use std::borrow::Cow;
-use std::collections::BinaryHeap;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, RwLock, mpsc};
+use std::time::Instant;
 
 use tantivy::SegmentReader;
 use tantivy::TERMINATED;
 #[cfg(test)]
 use tantivy::collector::{BytesFilterCollector, TopDocs};
+use tantivy::columnar::{BytesColumn, TermOrdHit};
+use tantivy::directory::error::OpenReadError;
 use tantivy::index::SegmentId;
 use tantivy::query::{
     AllQuery, Bm25StatisticsProvider as _, Bm25Weight, BooleanQuery, BoostQuery, ConstScoreQuery,
-    EnableScoring, Explanation, Occur, Query, QueryParser, Scorer, TermQuery, TermSetQuery, Weight,
+    EmptyQuery, EnableScoring, Explanation, Occur, Query, QueryParser, Scorer, TermQuery,
+    TermSetQuery, Weight,
 };
 use tantivy::schema::{
-    FAST, Field, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder, TEXT, TextFieldIndexing,
-    Value,
+    FAST, Field, INDEXED, IndexRecordOption, STORED, STRING, Schema, SchemaBuilder, TEXT,
+    TextFieldIndexing, Value,
 };
 use tantivy::tokenizer::{
     AsciiFoldingFilter, LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer, TokenStream,
 };
-use tantivy::{DocAddress, DocId, DocSet, Index, IndexReader, IndexWriter, Score, Searcher};
-use tantivy::{TantivyDocument, Term};
+use tantivy::{
+    Directory, DocAddress, DocId, DocSet, Index, IndexReader, IndexSettings, IndexWriter, Score,
+    Searcher,
+};
+use tantivy::{TantivyDocument, TantivyError, Term};
 
 use crate::core::{EncodedTerm, GraphId};
 use crate::memory::MemoryBudget;
+use crate::search::directory::IndexDirectory;
 #[cfg(test)]
 use crate::search::queue::GraphGeneration;
 use crate::search::queue::{
@@ -51,6 +58,13 @@ const RETRY_BASE_MS: u64 = 250;
 const RETRY_MAX_MS: u64 = 60_000;
 const SOURCE_PAGE_ROWS: usize = 2_048;
 const STAGE_SOURCE_BYTES: usize = 256;
+/// Subjects one graph may stage before its cursor is stored and other graphs get a turn.
+const STAGE_PAGE_SUBJECTS: usize = 1_000;
+/// Pages of queued subjects in one pass, after which other queues get their turn.
+const SUBJECT_PAGES: usize = 4;
+/// Threads that prepare the texts of one page, and the entries that each of them is worth.
+const PREPARE_THREADS: usize = 4;
+const PART_ENTRIES: usize = 256;
 /// Rebuild-lock shards. Comfortably above the indexer's concurrency while
 /// staying a fixed, tiny allocation.
 const REBUILD_SHARDS: usize = 64;
@@ -62,13 +76,25 @@ const PREFIX_CHARS: usize = 3;
 /// Prefix matches add no score, so they rank after every exact match, whose BM25 score is
 /// positive, and leave the order of exact matches unchanged.
 const PREFIX_BOOST: Score = 0.0;
-const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v5";
+const INDEX_VERSION_FIELD: &str = "_craqle_search_index_v7";
 const INDEX_ID_FILE: &str = ".craqle-index-id";
+#[cfg(test)]
 const DIRECT_GENERATION: GenerationId = GenerationId(1);
 const GENERATION_FIELD: &str = "doc_generation";
 const GENERATION_SCOPE_FIELD: &str = "generation_scope";
 const STABLE_KEY_FIELD: &str = "stable_key";
+const SUBJECT_KEY_FIELD: &str = "subject_key";
+/// Bytes of a hash that stands for a graph or a subject, and for a subject of one graph.
+const NAME_BYTES: usize = 12;
+const WITHIN_BYTES: usize = 8;
 type SchemaFields = (Field, Field, Field, Field, Field, Field, Field, Field);
+
+struct OpenIndex {
+    index: Index,
+    reader: IndexReader,
+    /// The index is new and holds nothing yet.
+    created: bool,
+}
 
 /// Cached predicates whose objects contribute searchable document text.
 static SEARCHABLE_PREDICATES: LazyLock<[EncodedTerm; 4]> = LazyLock::new(|| {
@@ -167,6 +193,8 @@ struct DrainPass<'a> {
     progress: DrainProgress,
     byte_limit: usize,
     advanced: bool,
+    /// Whether the first page of subjects began at the front of the queue.
+    from_front: Option<bool>,
 }
 
 impl DrainPass<'_> {
@@ -243,13 +271,45 @@ struct RepairIntents {
     retry_at_ms: u64,
 }
 
+/// Parts of the generations, of which a new view copies only those that changed.
+const GENERATION_PARTS: usize = 1_024;
+
 /// Shared keys keep the per-publish copy of this map free of string allocations.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct GenerationView {
-    by_graph: HashMap<Arc<str>, GenerationId>,
+    parts: Vec<Arc<HashMap<Arc<str>, GenerationId>>>,
+}
+
+impl Default for GenerationView {
+    fn default() -> Self {
+        let parts = vec![Arc::default(); GENERATION_PARTS];
+        Self { parts }
+    }
 }
 
 impl GenerationView {
+    fn part_of(graph: &str) -> usize {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(graph, &mut hasher);
+        (std::hash::Hasher::finish(&hasher) % GENERATION_PARTS as u64) as usize
+    }
+
+    fn get(&self, graph: &str) -> Option<GenerationId> {
+        self.parts[Self::part_of(graph)].get(graph).copied()
+    }
+
+    /// Changes the generation of a graph, or does nothing if it has it already.
+    fn set(&mut self, graph: &str, generation: Option<GenerationId>) {
+        if self.get(graph) == generation {
+            return;
+        }
+        let part = Arc::make_mut(&mut self.parts[Self::part_of(graph)]);
+        match generation {
+            Some(generation) => part.insert(Arc::from(graph), generation),
+            None => part.remove(graph),
+        };
+    }
+
     /// Whether `scope` names the active generation of its graph in this index.
     fn is_active(&self, index_id: [u8; 16], scope: &[u8]) -> bool {
         let Some(graph) = scope_graph(scope) else {
@@ -257,7 +317,6 @@ impl GenerationView {
         };
         scope.starts_with(&index_id)
             && self
-                .by_graph
                 .get(graph)
                 .is_some_and(|generation| scope.ends_with(&generation.0.to_be_bytes()))
     }
@@ -271,10 +330,9 @@ impl GenerationView {
 
     #[cfg(test)]
     fn extend(&mut self, rows: Vec<GraphGeneration>) {
-        self.by_graph.extend(rows.into_iter().filter_map(|row| {
-            row.active
-                .map(|generation| (Arc::from(row.graph.as_str()), generation))
-        }));
+        for row in rows.iter().filter(|row| row.active.is_some()) {
+            self.set(row.graph.as_str(), row.active);
+        }
     }
 }
 
@@ -308,14 +366,14 @@ pub(crate) struct AuthorizedQuery<'a> {
     pub query: &'a str,
     pub limit: usize,
     pub subject: Option<&'a str>,
-    pub allows: &'a dyn Fn(&str) -> crate::Result<bool>,
+    pub allows: &'a IndexedFn<'a, crate::CraqleError>,
 }
 
 pub(crate) struct FilterQuery<'a, E> {
     pub query: &'a str,
     pub limit: usize,
     pub subject: Option<&'a str>,
-    pub allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    pub allows: &'a IndexedFn<'a, E>,
     pub check: &'a dyn Fn() -> std::result::Result<(), E>,
     /// Optional semijoin hint; the caller retains the original RDF join when it is declined.
     pub candidates: Option<&'a CandidateSource<'a, E>>,
@@ -370,6 +428,81 @@ struct SortedDocs {
     score: Score,
 }
 
+/// The documents whose key begins with one of these prefixes.
+#[derive(Clone, Debug)]
+struct KeyedDocs {
+    field: Field,
+    /// Each with the generation that all its documents have, if that is known.
+    prefixes: Arc<Vec<(Option<GenerationId>, Vec<u8>)>>,
+}
+
+impl KeyedDocs {
+    fn new(field: Field, prefixes: Vec<Vec<u8>>) -> Box<Self> {
+        let prefixes = prefixes.into_iter().map(|prefix| (None, prefix));
+        let prefixes = Arc::new(prefixes.collect());
+        Box::new(Self { field, prefixes })
+    }
+
+    /// The documents of subjects, given by their keys.
+    fn of_subjects(field: Field, keys: Vec<(Option<GenerationId>, Vec<u8>)>) -> Box<Self> {
+        let prefixes = Arc::new(keys);
+        Box::new(Self { field, prefixes })
+    }
+
+    fn docs(&self, reader: &SegmentReader) -> tantivy::Result<Vec<DocId>> {
+        // Graphs that are new have higher generations than all segments before them. This spares
+        // looking for each of their subjects in each segment.
+        let generations = reader.fast_fields().column_opt::<u64>(GENERATION_FIELD)?;
+        let generations = generations
+            .filter(|column| column.get_cardinality().is_full())
+            .map(|column| column.min_value()..=column.max_value());
+        let wanted = self.prefixes.iter().filter(|(generation, _)| {
+            let known = generations.as_ref().zip(*generation);
+            known.is_none_or(|(held, generation)| held.contains(&generation.0))
+        });
+        let index = reader.inverted_index(self.field)?;
+        let mut docs = Vec::new();
+        for (_, prefix) in wanted {
+            let mut keys = index.terms().range().ge(prefix).into_stream()?;
+            while keys.advance() && keys.key().starts_with(prefix) {
+                let kind = IndexRecordOption::Basic;
+                let mut found = index.read_postings_from_terminfo(keys.value(), kind)?;
+                while found.doc() != TERMINATED {
+                    docs.push(found.doc());
+                    found.advance();
+                }
+            }
+        }
+        docs.sort_unstable();
+        Ok(docs)
+    }
+}
+
+impl Query for KeyedDocs {
+    fn weight(&self, _: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl Weight for KeyedDocs {
+    fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
+        Ok(Box::new(SortedDocs {
+            docs: Arc::new(self.docs(reader)?),
+            cursor: 0,
+            score: boost,
+        }))
+    }
+
+    fn explain(&self, reader: &SegmentReader, doc: DocId) -> tantivy::Result<Explanation> {
+        match self.docs(reader)?.binary_search(&doc) {
+            Ok(_) => Ok(Explanation::new("KeyedDocs", 1.0)),
+            Err(_) => Err(TantivyError::InvalidArgument(format!(
+                "document {doc} has no such key"
+            ))),
+        }
+    }
+}
+
 impl DocSet for SortedDocs {
     fn advance(&mut self) -> DocId {
         self.cursor = (self.cursor + 1).min(self.docs.len());
@@ -408,8 +541,21 @@ struct MatchAll<'a, E> {
     limit: usize,
     per_rank: usize,
     native_limit: usize,
-    allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    allows: &'a IndexedFn<'a, E>,
     check: &'a dyn Fn() -> std::result::Result<(), E>,
+}
+
+/// Whether a search may show a graph whose text was indexed under a policy, given as
+/// [`crate::GraphPolicy::from_index`] reads it.
+pub(crate) type IndexedFn<'a, E> = dyn Fn(&str, &[u8]) -> std::result::Result<bool, E> + 'a;
+
+#[cfg(test)]
+fn public_text() -> Vec<u8> {
+    let policy = crate::GraphPolicy {
+        public: true,
+        permission_paths: Vec::new(),
+    };
+    policy.index_bytes()
 }
 
 /// Last small scope decoded within one immutable segment.
@@ -424,10 +570,10 @@ struct PruneSegment<'a> {
 /// One scored document whose required metadata the collector decodes.
 struct ActiveDoc<'a, E> {
     view: &'a SearchView,
-    scopes: Option<&'a tantivy::columnar::BytesColumn>,
-    stable: Option<&'a tantivy::columnar::BytesColumn>,
+    scopes: Option<&'a BytesColumn>,
+    stable: Option<&'a BytesColumn>,
     doc: DocId,
-    allows: &'a dyn Fn(&str) -> std::result::Result<bool, E>,
+    allows: &'a IndexedFn<'a, E>,
     scope_cache: &'a mut ScopeCache,
 }
 
@@ -511,24 +657,144 @@ impl TopRanked {
         }
     }
 
+    /// The worst kept document of a full list.
+    fn worst(&self) -> Option<&RankedDoc> {
+        let full = self.ranked.len() >= self.limit;
+        self.ranked.peek().filter(|_| full)
+    }
+
     /// Scores at or below this value cannot enter; ties with the worst kept score still can.
     fn threshold(&self) -> Score {
-        match self.ranked.peek() {
-            Some(worst) if self.ranked.len() >= self.limit => worst.score.next_down(),
-            _ => Score::NEG_INFINITY,
+        let worst = self.worst();
+        worst.map_or(Score::NEG_INFINITY, |worst| worst.score.next_down())
+    }
+}
+
+/// The sorted stable keys of one segment and where the worst kept one stands among them.
+struct KeyOrder<'a> {
+    /// Without it no document is excluded.
+    stable: Option<&'a BytesColumn>,
+    /// The worst kept key and the first ordinal behind it.
+    worst: Option<([u8; 32], u64)>,
+}
+
+impl KeyOrder<'_> {
+    /// Whether a scored document cannot enter the full list, told without unpacking its key.
+    fn excludes(&mut self, top: &TopRanked, (doc, score): (DocId, Score)) -> bool {
+        let (Some(column), Some(worst)) = (self.stable, top.worst()) else {
+            return false;
+        };
+        match score.total_cmp(&worst.score) {
+            _ if !score.is_finite() => return false,
+            std::cmp::Ordering::Greater => return false,
+            std::cmp::Ordering::Less => return true,
+            std::cmp::Ordering::Equal => {}
         }
+        if self.worst.is_none_or(|(key, _)| key != worst.stable) {
+            // Whoever unpacks the documents reports a column that cannot be read.
+            let behind = match column.dictionary().term_ord_or_next(worst.stable) {
+                Ok(TermOrdHit::Exact(ordinal)) => ordinal + 1,
+                Ok(TermOrdHit::Next(ordinal)) => ordinal,
+                Err(_) => return false,
+            };
+            self.worst = Some((worst.stable, behind));
+        }
+        let ordinal = column.term_ords(doc).next();
+        let behind = self.worst.map(|(_, behind)| behind);
+        ordinal
+            .zip(behind)
+            .is_some_and(|(key, behind)| key >= behind)
     }
 }
 
 struct StageSource {
     snapshot: SearchSnapshot,
+    policy: Arc<[u8]>,
     orphaned: HashSet<TermId>,
     bytes: usize,
+}
+
+/// How far a staged graph is read. It counts the same room until it is published.
+#[derive(Clone)]
+enum StageRead {
+    Open(Arc<StageSource>),
+    /// All subjects up to this last one are applied. The state of the store is let go, as the
+    /// commit of the index can take long and an old state keeps the store from tidying up.
+    Whole {
+        last: [u8; 64],
+        bytes: usize,
+    },
+}
+
+impl StageRead {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Open(source) => source.bytes,
+            Self::Whole { bytes, .. } => *bytes,
+        }
+    }
+}
+
+/// The sources of all staged graphs and the sum of their bytes, which each further graph asks for.
+#[derive(Default)]
+struct StageSources {
+    by_generation: HashMap<GenerationId, StageRead>,
+    bytes: usize,
+}
+
+impl StageSources {
+    fn insert(&mut self, generation: GenerationId, read: StageRead) {
+        self.remove(&generation);
+        self.bytes = self.bytes.saturating_add(read.bytes());
+        self.by_generation.insert(generation, read);
+    }
+
+    fn remove(&mut self, generation: &GenerationId) {
+        let read = self.by_generation.remove(generation);
+        self.bytes -= read.map_or(0, |read| read.bytes());
+    }
+
+    /// How far the graph of a stored job is read, or `None` if its stage was given up.
+    fn read(&self, job: &StageJob) -> Option<StageRead> {
+        let read = self.by_generation.get(&job.generation)?;
+        (!self.is_behind(job)).then(|| read.clone())
+    }
+
+    /// Whether the commit failed after which the job would have come to the end of its graph. The
+    /// state is gone that its next documents would have to come from.
+    fn is_behind(&self, job: &StageJob) -> bool {
+        let read = self.by_generation.get(&job.generation);
+        matches!(read, Some(StageRead::Whole { last, .. }) if job.cursor != Some(*last))
+    }
 }
 
 enum StageOutcome {
     Pending(usize),
     Covered(u64),
+}
+
+/// How far one call may move a stage.
+struct StageBound {
+    target: u64,
+    subjects: usize,
+}
+
+/// A stage step whose index changes are not committed yet.
+enum StagePage {
+    /// The moved job may be stored only after a commit holds these documents.
+    Applied {
+        job: StageJob,
+        subjects: usize,
+        indexed: usize,
+    },
+    Covered(u64),
+}
+
+/// Moved stage jobs that wait for one shared index commit.
+struct StagedJobs<'a> {
+    store: &'a GraphStore,
+    control: &'a DrainControl,
+    jobs: &'a [StageJob],
 }
 
 struct StageSubject<'a> {
@@ -582,7 +848,7 @@ pub struct SearchIndex {
     fair_cursor: AtomicU64,
     prepared_bytes: usize,
     work_lock: Mutex<()>,
-    stage_sources: Mutex<HashMap<GenerationId, Arc<StageSource>>>,
+    stage_sources: Mutex<StageSources>,
     damaged: Mutex<RepairIntents>,
     session: [u8; 16],
     #[cfg(test)]
@@ -593,7 +859,7 @@ pub struct SearchIndex {
     f_graph_id: Field,
     f_subject_iri: Field,
     f_all_text: Field,
-    f_generation_key: Field,
+    f_subject_key: Field,
     f_doc_generation: Field,
     f_generation_scope: Field,
     f_stable_key: Field,
@@ -618,12 +884,18 @@ struct TestHooks {
     cleanup: GateHook,
     /// Pauses a commit just before the Tantivy commit it is about to run.
     commit: StallHook,
+    /// Index commits run, so a test can prove work shares them.
+    commits: std::sync::atomic::AtomicUsize,
+    /// Fails the next commit and rolls its documents back.
+    commit_failure: AtomicBool,
     /// Index searches run, so a test can prove one request runs one search.
     searches: std::sync::atomic::AtomicUsize,
     /// Stored documents decoded, so a test can bound what a page retains.
     decoded: std::sync::atomic::AtomicUsize,
     /// Every queue entry naming this graph fails, modelling a bad item.
     fail_graph: Mutex<Option<String>>,
+    /// Makes that failure stop the whole pass, modelling an unreadable store row.
+    fail_pass: AtomicBool,
     /// Fails the next required metadata read, modelling an index I/O error.
     metadata_io: AtomicBool,
     /// Fails the next index revision read before a whole rebuild is bound.
@@ -637,6 +909,12 @@ struct TestHooks {
     /// Time spent loading stored identities for final hits.
     hydrate_ns: AtomicU64,
     scope_decodes: AtomicU64,
+    /// Parts of the next passes, whatever the number of their entries.
+    parts: std::sync::atomic::AtomicUsize,
+    /// Runs at the start of each pass.
+    pass: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Runs before a part takes the snapshot that it reads.
+    snapshot: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
 #[cfg(test)]
@@ -712,8 +990,12 @@ impl TestHooks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if armed.as_deref() == Some(graph.as_str()) {
+            let code = match self.fail_pass.load(Ordering::SeqCst) {
+                true => "search-row-unreadable",
+                false => "search-diagnostics-stale",
+            };
             return Err(SearchError::Store(
-                crate::store::StoreError::InvalidSearchState("search-diagnostics-stale"),
+                crate::store::StoreError::InvalidSearchState(code),
             ));
         }
         Ok(())
@@ -769,6 +1051,8 @@ struct ResourceDoc<'a> {
     subject_iri: &'a str,
     generation: GenerationId,
     all_text: Option<&'a str>,
+    /// Who could read the text, as [`crate::GraphPolicy::index_bytes`] gives it.
+    policy: &'a [u8],
     /// Delete any existing document key in this generation first.
     delete_existing: bool,
 }
@@ -788,15 +1072,42 @@ enum PreparedDocOp {
     Upsert {
         doc: DocIdentity,
         all_text: Option<String>,
+        policy: Arc<[u8]>,
     },
 }
 
 impl PreparedDocOp {
+    fn identity(&self) -> &DocIdentity {
+        match self {
+            Self::Delete { doc } | Self::Upsert { doc, .. } => doc,
+        }
+    }
+
+    /// The document to add once earlier ones with its key are removed.
+    fn resource(&self) -> Option<ResourceDoc<'_>> {
+        let Self::Upsert {
+            doc,
+            all_text,
+            policy,
+        } = self
+        else {
+            return None;
+        };
+        Some(ResourceDoc {
+            graph_id: &doc.graph_iri,
+            subject_iri: &doc.subject_iri,
+            generation: doc.generation,
+            all_text: all_text.as_deref(),
+            policy,
+            delete_existing: false,
+        })
+    }
+
     /// Retained identity and text charged against the pass byte budget.
     fn held_bytes(&self) -> usize {
         match self {
             Self::Delete { doc } => doc.graph_iri.len().saturating_add(doc.subject_iri.len()),
-            Self::Upsert { doc, all_text } => doc
+            Self::Upsert { doc, all_text, .. } => doc
                 .graph_iri
                 .len()
                 .saturating_add(doc.subject_iri.len())
@@ -811,6 +1122,12 @@ struct DocIdentity {
     generation: GenerationId,
 }
 
+impl DocIdentity {
+    fn key(&self) -> Vec<u8> {
+        doc_key(&self.graph_iri, self.generation, &self.subject_iri)
+    }
+}
+
 /// Store reads needed to prepare one subject's index update.
 struct PrepareSubject<'a> {
     store: &'a GraphStore,
@@ -819,6 +1136,70 @@ struct PrepareSubject<'a> {
     byte_limit: usize,
     generation: GenerationId,
     control: &'a DrainControl,
+}
+
+/// Prepared updates of queued subjects, whose graphs nobody else indexes until they are applied.
+#[derive(Default)]
+struct SubjectPage<'a> {
+    updates: Vec<(ReadyUpdate, DirtySubject)>,
+    /// Whether the store holds failures of earlier passes.
+    failed: bool,
+    end: PageEnd,
+    _guards: Vec<MutexGuard<'a, ()>>,
+}
+
+/// Where a page of queued subjects ends.
+#[derive(Clone, Copy, Default)]
+enum PageEnd {
+    /// The queue goes on behind it.
+    More,
+    /// Entries that found no room lie in it, among those that are still taken off the queue.
+    #[default]
+    Left,
+    /// It holds the last entry, if there is one.
+    Last(Option<QueueCursor>),
+}
+
+/// A queued subject and the generation of its graph that gets the text.
+type ReadyEntry<'a> = (&'a DirtySubject, GenerationId);
+
+/// What one thread prepares of a pass.
+#[derive(Default)]
+struct PreparePart<'a> {
+    waiting: VecDeque<(usize, ReadyEntry<'a>)>,
+    caches: Option<StoreSyncCaches>,
+    /// Bytes of the prepared texts.
+    held: usize,
+    /// Outcomes by the place of their entry in the pass.
+    outcomes: Vec<(usize, Result<Option<ReadyUpdate>>)>,
+}
+
+/// A prepared update as the index takes it.
+struct ReadyUpdate {
+    /// The key of the earlier document that it replaces, with its generation.
+    key: (Option<GenerationId>, Vec<u8>),
+    document: Option<TantivyDocument>,
+    /// Bytes charged against the pass byte budget.
+    held: usize,
+}
+
+impl PreparePart<'_> {
+    /// Bytes held for prepared texts, nothing while there are none.
+    fn used(&self) -> usize {
+        let orphans = self.caches.as_ref().map_or(0, |caches| caches.orphan_bytes);
+        match self.held {
+            0 => 0,
+            held => held.saturating_add(orphans),
+        }
+    }
+}
+
+/// How many bytes a part may hold.
+#[derive(Clone, Copy)]
+enum PartLimit {
+    /// The whole budget of the pass, until the first text is prepared.
+    Oldest,
+    Share(usize),
 }
 
 struct OrphanInput<'a> {
@@ -831,6 +1212,7 @@ struct OrphanInput<'a> {
 
 struct StoreSyncCaches {
     snapshot: SearchSnapshot,
+    policies: HashMap<GraphId, Arc<[u8]>>,
     orphaned_subjects: HashMap<GraphId, HashSet<TermId>>,
     /// Graphs whose unreachable entities could not be read in this pass.
     unlisted: HashSet<GraphId>,
@@ -842,11 +1224,22 @@ impl StoreSyncCaches {
     fn new(store: &GraphStore) -> Self {
         Self {
             snapshot: store.search_snapshot(),
+            policies: HashMap::new(),
             orphaned_subjects: HashMap::new(),
             unlisted: HashSet::new(),
             orphan_bytes: 0,
             graph_terms: HashMap::new(),
         }
+    }
+
+    /// The policy of a graph in the state that its text is read from.
+    fn policy(&mut self, graph: &GraphId, graph_tid: TermId) -> Result<Arc<[u8]>> {
+        if let Some(policy) = self.policies.get(graph) {
+            return Ok(Arc::clone(policy));
+        }
+        let policy = Arc::from(self.snapshot.graph_policy(graph_tid)?.index_bytes());
+        self.policies.insert(graph.clone(), Arc::clone(&policy));
+        Ok(policy)
     }
 
     fn orphaned(&mut self, input: OrphanInput<'_>) -> Result<&HashSet<TermId>> {
@@ -889,10 +1282,11 @@ impl StoreSyncCaches {
 
 fn build_schema() -> Schema {
     let mut builder = SchemaBuilder::default();
-    builder.add_text_field("doc_key", STRING | STORED);
-    builder.add_text_field("graph_id", STRING | STORED);
-    builder.add_text_field("subject_iri", STRING | STORED);
-    builder.add_text_field("generation_key", STRING);
+    // Names are long and mostly unique, so the index lists short hashes of them.
+    builder.add_bytes_field("doc_key", INDEXED);
+    builder.add_text_field("graph_id", STORED);
+    builder.add_text_field("subject_iri", STORED);
+    builder.add_bytes_field(SUBJECT_KEY_FIELD, INDEXED);
     builder.add_u64_field(GENERATION_FIELD, FAST | STORED);
     builder.add_bytes_field(GENERATION_SCOPE_FIELD, FAST);
     builder.add_bytes_field(STABLE_KEY_FIELD, FAST);
@@ -915,7 +1309,7 @@ fn schema_fields(schema: &Schema) -> tantivy::Result<SchemaFields> {
         schema.get_field("graph_id")?,
         schema.get_field("subject_iri")?,
         schema.get_field("all_text")?,
-        schema.get_field("generation_key")?,
+        schema.get_field(SUBJECT_KEY_FIELD)?,
         schema.get_field(GENERATION_FIELD)?,
         schema.get_field(GENERATION_SCOPE_FIELD)?,
         schema.get_field(STABLE_KEY_FIELD)?,
@@ -937,7 +1331,11 @@ fn create_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Index> {
     std::fs::create_dir_all(dir).map_err(|e| {
         tantivy::TantivyError::SystemError(format!("failed to create index directory: {e}"))
     })?;
-    Index::create_in_dir(dir, schema.clone())
+    let directory = IndexDirectory::open(dir)?;
+    if Index::exists(&directory)? {
+        return Err(TantivyError::IndexAlreadyExists);
+    }
+    Index::create(directory, schema.clone(), IndexSettings::default())
 }
 
 fn recreate_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Index> {
@@ -947,6 +1345,62 @@ fn recreate_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Index> {
         })?;
     }
     create_index_dir(dir, schema)
+}
+
+/// Whether an index cannot be read, so that only a rebuild helps. Failures of the machine, such
+/// as a denied access or a full disk, are no damage: the index may be intact.
+fn index_damaged(error: &TantivyError) -> bool {
+    let unreadable = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+        )
+    };
+    match error {
+        TantivyError::DataCorruption(_) | TantivyError::IncompatibleIndex(_) => true,
+        TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => {
+            unreadable(io_error)
+        }
+        TantivyError::OpenReadError(_) => true,
+        TantivyError::IoError(error) => unreadable(error),
+        _ => false,
+    }
+}
+
+/// Opens the index of `dir`, creating it when there is none. `None` means another schema.
+fn open_index_dir(dir: &Path, schema: &Schema) -> tantivy::Result<Option<OpenIndex>> {
+    let created = !dir.join("meta.json").exists();
+    let index = if created {
+        create_index_dir(dir, schema)?
+    } else {
+        Index::open(IndexDirectory::open(dir)?)?
+    };
+    if schema_fields(&index.schema()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(OpenIndex {
+        reader: index.reader()?,
+        index,
+        created,
+    }))
+}
+
+/// Opens the index of `dir` and replaces it when it is damaged or has another schema.
+fn open_or_recreate(dir: &Path, schema: &Schema) -> Result<OpenIndex> {
+    // Tantivy reports damaged files with an error or a panic.
+    match std::panic::catch_unwind(|| open_index_dir(dir, schema)) {
+        Ok(Ok(Some(opened))) => return Ok(opened),
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) if !index_damaged(&error) => return Err(error.into()),
+        Ok(Err(error)) => tracing::warn!(%error, "search index is unreadable and is rebuilt"),
+        Err(_) => tracing::warn!("search index is unreadable and is rebuilt"),
+    }
+    let index = recreate_index_dir(dir, schema)?;
+    Ok(OpenIndex {
+        reader: index.reader()?,
+        index,
+        created: true,
+    })
 }
 
 fn load_index_id(dir: &Path) -> Result<Option<[u8; 16]>> {
@@ -959,14 +1413,15 @@ fn load_index_id(dir: &Path) -> Result<Option<[u8; 16]>> {
     Ok(bytes.try_into().ok())
 }
 
-fn store_index_id(dir: &Path, index_id: [u8; 16]) -> Result<()> {
-    let pending = dir.join(".craqle-index-id.pending");
-    let mut file = std::fs::File::create(&pending)?;
-    file.write_all(&index_id)?;
-    file.sync_all()?;
-    std::fs::rename(pending, dir.join(INDEX_ID_FILE))?;
-    std::fs::File::open(dir)?.sync_all()?;
-    Ok(())
+/// Single Tantivy indexing thread avoids multi-arena RSS and segment fan-out
+/// because Craqle feeds the index writer sequentially from one maintenance worker.
+const SEARCH_WRITER_THREADS: usize = 1;
+/// Upper cap for one Tantivy indexing thread's arena budget.
+const MAX_ARENA_BYTES: usize = 32 * 1_048_576;
+
+fn open_index_writer(index: &Index, writer_bytes: usize) -> Result<IndexWriter> {
+    let arena = writer_bytes.min(MAX_ARENA_BYTES);
+    Ok(index.writer_with_num_threads(SEARCH_WRITER_THREADS, arena)?)
 }
 
 impl SearchIndex {
@@ -983,21 +1438,18 @@ impl SearchIndex {
         let schema = build_schema();
 
         let dir = path.as_ref();
-        let (index, mut needs_rebuild) = if dir.join("meta.json").exists() {
-            let index = Index::open_in_dir(dir)?;
-            if schema_fields(&index.schema()).is_ok() {
-                (index, false)
-            } else {
-                (recreate_index_dir(dir, &schema)?, true)
-            }
-        } else {
-            (create_index_dir(dir, &schema)?, true)
-        };
+        let OpenIndex {
+            index,
+            reader,
+            created: mut needs_rebuild,
+        } = open_or_recreate(dir, &schema)?;
         let index_id = match load_index_id(dir)? {
             Some(index_id) => index_id,
             None => {
                 let index_id = *uuid::Uuid::new_v4().as_bytes();
-                store_index_id(dir, index_id)?;
+                let folder = index.directory();
+                folder.atomic_write(Path::new(INDEX_ID_FILE), &index_id)?;
+                folder.sync_directory()?;
                 needs_rebuild = true;
                 index_id
             }
@@ -1009,12 +1461,11 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
         ) = schema_fields(&index.schema())?;
-        let reader = index.reader()?;
         let generations = Arc::new(GenerationView::default());
         let view = Arc::new(SearchView {
             searcher: reader.searcher(),
@@ -1029,7 +1480,7 @@ impl SearchIndex {
             }
         })?;
         let prepared_bytes = usize::try_from(budget.prepared_work_bytes()).unwrap_or(usize::MAX);
-        let writer = index.writer(writer_bytes)?;
+        let writer = open_index_writer(&index, writer_bytes)?;
 
         Ok(Self {
             index,
@@ -1047,7 +1498,7 @@ impl SearchIndex {
             fair_cursor: AtomicU64::new(0),
             prepared_bytes,
             work_lock: Mutex::new(()),
-            stage_sources: Mutex::new(HashMap::new()),
+            stage_sources: Mutex::default(),
             damaged: Mutex::new(RepairIntents::default()),
             session: *uuid::Uuid::new_v4().as_bytes(),
             #[cfg(test)]
@@ -1058,7 +1509,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1078,7 +1529,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1118,7 +1569,7 @@ impl SearchIndex {
             fair_cursor: AtomicU64::new(0),
             prepared_bytes,
             work_lock: Mutex::new(()),
-            stage_sources: Mutex::new(HashMap::new()),
+            stage_sources: Mutex::default(),
             damaged: Mutex::new(RepairIntents::default()),
             session: *uuid::Uuid::new_v4().as_bytes(),
             #[cfg(test)]
@@ -1129,7 +1580,7 @@ impl SearchIndex {
             f_graph_id,
             f_subject_iri,
             f_all_text,
-            f_generation_key,
+            f_subject_key,
             f_doc_generation,
             f_generation_scope,
             f_stable_key,
@@ -1192,15 +1643,18 @@ impl SearchIndex {
     }
 
     fn set_generation(&self, graph: &str, generation: Option<GenerationId>) {
+        self.set_generations([(graph, generation)]);
+    }
+
+    /// Publishes new generations of graphs in one view.
+    fn set_generations<'a>(
+        &self,
+        changes: impl IntoIterator<Item = (&'a str, Option<GenerationId>)>,
+    ) {
         let mut published = self.view.write().unwrap_or_else(PoisonError::into_inner);
         let mut generations = (*published.generations).clone();
-        match generation {
-            Some(generation) => {
-                generations.by_graph.insert(Arc::from(graph), generation);
-            }
-            None => {
-                generations.by_graph.remove(graph);
-            }
+        for (graph, generation) in changes {
+            generations.set(graph, generation);
         }
         *published = Arc::new(SearchView {
             searcher: self.reader.searcher(),
@@ -1211,15 +1665,14 @@ impl SearchIndex {
     }
 
     fn active_generation(&self, graph: &str) -> Option<GenerationId> {
-        self.pin_view().generations.by_graph.get(graph).copied()
+        self.pin_view().generations.get(graph)
     }
 
     fn stage_bytes(&self) -> usize {
         self.stage_sources
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .fold(0usize, |bytes, source| bytes.saturating_add(source.bytes))
+            .bytes
     }
 
     /// What one pass may hold, whatever graphs are staged beside it.
@@ -1315,13 +1768,14 @@ impl SearchIndex {
                 let stale_dead = !row.live
                     && row.active.is_some()
                     && row.delete_owed.is_none_or(|owed| owed <= target);
-                // A graph that came or went just now is no damage while its work is queued.
+                // A graph that came or went just now is no damage while its work is on its way.
                 let unsettled = row.stage_target.is_some_and(|owed| owed <= target)
+                    || row.leftover
                     || missing_live
                     || stale_dead;
                 if row.wrong_index
                     || lost_debt
-                    || valid && unsettled && !store.search_work_queued(&row.graph, target)?
+                    || valid && unsettled && !store.search_work_follows(&row.graph, target)?
                 {
                     valid = false;
                 }
@@ -1336,7 +1790,7 @@ impl SearchIndex {
                     }
                     count = count.saturating_add(1);
                     if row.live {
-                        generations.by_graph.insert(Arc::from(graph), generation);
+                        generations.set(graph, Some(generation));
                     }
                 }
             }
@@ -1378,6 +1832,7 @@ impl SearchIndex {
             self.write_epoch.fetch_add(1, Ordering::SeqCst);
             let covered = self.write_epoch.load(Ordering::SeqCst);
             writer.commit()?;
+            self.index.directory().sync_directory()?;
             covered
         };
         self.reader.reload()?;
@@ -1495,23 +1950,16 @@ impl SearchIndex {
     /// Deletes documents outside published and staged generations after a whole rebuild,
     /// including damage cleanup cannot address. The caller holds `work_lock`.
     fn sweep_unaddressed(&self, store: &GraphStore, active: &GenerationView) -> Result<()> {
-        let key = |graph: &str, generation| {
-            Term::from_field_text(
-                self.f_generation_key,
-                &generation_key(self.index_id, graph, generation),
-            )
-        };
-        let mut keep: Vec<Term> = active
-            .by_graph
-            .iter()
-            .map(|(graph, generation)| key(graph, *generation))
+        let generations = active.parts.iter().flat_map(|part| part.iter());
+        let mut keep: Vec<_> = generations
+            .map(|(graph, generation)| generation_key(graph, *generation))
             .collect();
         for (graph, generation, _) in store.staged_search_graphs(self.index_id)? {
-            keep.push(key(graph.as_str(), generation));
+            keep.push(generation_key(graph.as_str(), generation));
         }
         let unaddressed = BooleanQuery::new(vec![
             (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
-            (Occur::MustNot, Box::new(TermSetQuery::new(keep))),
+            (Occur::MustNot, KeyedDocs::new(self.f_doc_key, keep)),
         ]);
         self.writer()?.delete_query(Box::new(unaddressed))?;
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1539,6 +1987,12 @@ impl SearchIndex {
     #[cfg(test)]
     pub(crate) fn take_drain_panic(&self) -> bool {
         self.hooks.drain_panic.swap(false, Ordering::SeqCst)
+    }
+
+    /// Index commits run so far. Test-only.
+    #[cfg(test)]
+    pub(crate) fn commit_count(&self) -> usize {
+        self.hooks.commits.load(Ordering::SeqCst)
     }
 
     /// Pauses the next rebuild between its clear and its refill. Test-only.
@@ -1665,7 +2119,7 @@ impl SearchIndex {
             index_revision: revision,
         })?;
         self.rebuild_owed.accept(seen);
-        let raised = bound.max_token.map(|_| target);
+        let raised = bound.max_token.map(|current| current.max(target));
         Ok((
             QueueBound {
                 max_token: raised.or(bound.max_token),
@@ -1857,7 +2311,8 @@ impl SearchIndex {
         )
     }
 
-    /// Replace one graph-and-subject document with current searchable text.
+    /// Replace one graph-and-subject document of a public graph, whatever the store holds.
+    #[cfg(test)]
     pub fn index_resource(
         &self,
         graph_id: &str,
@@ -1877,6 +2332,7 @@ impl SearchIndex {
                 subject_iri,
                 generation,
                 all_text,
+                policy: &public_text(),
                 delete_existing: true,
             },
         )
@@ -1898,6 +2354,7 @@ impl SearchIndex {
                 subject_iri,
                 generation,
                 all_text: None,
+                policy: &public_text(),
                 delete_existing: false,
             },
         )
@@ -1906,11 +2363,18 @@ impl SearchIndex {
     /// Add `doc` to the index, optionally replacing the document with the same
     /// `(graph, subject)` key first.
     fn add_document(&self, writer: &mut IndexWriter, doc: ResourceDoc<'_>) -> Result<()> {
-        let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
         if doc.delete_existing {
-            writer.delete_term(Term::from_field_text(self.f_doc_key, &key));
+            let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
+            writer.delete_term(Term::from_field_bytes(self.f_doc_key, &key));
         }
+        writer.add_document(self.document(&doc))?;
+        self.write_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
 
+    /// The indexed form of `doc`.
+    fn document(&self, doc: &ResourceDoc<'_>) -> TantivyDocument {
+        let key = doc_key(doc.graph_id, doc.generation, doc.subject_iri);
         let mut all_text_parts: Vec<&str> = vec![doc.graph_id, doc.subject_iri];
         if let Some(extra) = doc.all_text {
             all_text_parts.push(extra);
@@ -1918,23 +2382,19 @@ impl SearchIndex {
         let all_text = all_text_parts.join(" ");
 
         let mut document = TantivyDocument::default();
-        document.add_text(self.f_doc_key, key);
+        document.add_bytes(self.f_doc_key, &key);
         document.add_text(self.f_graph_id, doc.graph_id);
         document.add_text(self.f_subject_iri, doc.subject_iri);
-        document.add_text(
-            self.f_generation_key,
-            generation_key(self.index_id, doc.graph_id, doc.generation),
-        );
+        document.add_bytes(self.f_subject_key, &name_hash(doc.subject_iri));
         document.add_u64(self.f_doc_generation, doc.generation.0);
-        let scope = generation_scope(self.index_id, doc.graph_id, doc.generation);
+        let mut scope = generation_scope(self.index_id, doc.graph_id, doc.generation);
+        let policy = [&[0], doc.policy].concat();
+        scope.splice(scope.len() - 8..scope.len() - 8, policy);
         document.add_bytes(self.f_generation_scope, &scope);
         let stable = stable_hit_key(doc.graph_id, doc.subject_iri);
         document.add_bytes(self.f_stable_key, &stable);
         document.add_text(self.f_all_text, &all_text);
-
-        writer.add_document(document)?;
-        self.write_epoch.fetch_add(1, Ordering::SeqCst);
-        Ok(())
+        document
     }
 
     /// Full-text search across all graphs.
@@ -2033,7 +2493,7 @@ impl SearchIndex {
                 (
                     Occur::Must,
                     Box::new(TermQuery::new(
-                        Term::from_field_text(self.f_subject_iri, subject),
+                        Term::from_field_bytes(self.f_subject_key, &name_hash(subject)),
                         IndexRecordOption::Basic,
                     )),
                 ),
@@ -2053,20 +2513,15 @@ impl SearchIndex {
             && let Some(subjects) = prepare()?
         {
             (req.check)()?;
-            let bytes = candidate_bytes(&subjects).saturating_add(bitset_bytes(&view.searcher));
             let limit = req.limit.min(crate::MAX_SEARCH_LIMIT);
             // Postings frequency is a whole-index count that could span graphs this caller
             // cannot see, so admission relies only on the already-authorized candidate set.
-            let admitted = bytes <= self.query_bytes() / 4 && subjects.len() <= limit;
-            if admitted {
+            if subjects.len() <= limit
+                && let Some(filter) = self.candidate_query(&view.searcher, &subjects)
+            {
                 query = Box::new(BooleanQuery::new(vec![
                     (Occur::Must, query),
-                    (
-                        Occur::Must,
-                        Box::new(TermSetQuery::new(subjects.iter().map(|subject| {
-                            Term::from_field_text(self.f_subject_iri, subject)
-                        }))),
-                    ),
+                    (Occur::Must, filter),
                 ]));
             }
         }
@@ -2107,12 +2562,21 @@ impl SearchIndex {
                     query: query.as_ref(),
                 });
                 let initial = top.threshold();
+                let mut order = KeyOrder {
+                    stable: stable.as_ref(),
+                    worst: None,
+                };
+                #[cfg(test)]
+                if self.hooks.exhaustive.load(Ordering::SeqCst) {
+                    order.stable = None;
+                }
                 // Ineligible documents return the current threshold, so they never raise it.
-                let mut offer = |doc: DocId, score: &mut dyn FnMut() -> Score| {
+                let mut offer = |doc: DocId, score: Score| {
                     (req.check)()?;
                     if reader
                         .alive_bitset()
                         .is_none_or(|alive| alive.is_alive(doc))
+                        && !order.excludes(&top, (doc, score))
                         && let Some(stable) = self.active_key(ActiveDoc {
                             view: &view,
                             scopes: scopes.as_ref(),
@@ -2122,7 +2586,6 @@ impl SearchIndex {
                             scope_cache: &mut scope_cache,
                         })?
                     {
-                        let score = score();
                         if !score.is_finite() {
                             return Err(E::from(SearchError::Tantivy(
                                 tantivy::TantivyError::SystemError(
@@ -2179,7 +2642,7 @@ impl SearchIndex {
                                 }
                                 let score = scorer.score();
                                 if !score.is_finite() || score > threshold {
-                                    threshold = offer(doc, &mut || score)?;
+                                    threshold = offer(doc, score)?;
                                 }
                             }
                         }
@@ -2197,7 +2660,7 @@ impl SearchIndex {
                             if failed.is_some() {
                                 return Score::INFINITY;
                             }
-                            offer(doc, &mut || score).unwrap_or_else(|error| {
+                            offer(doc, score).unwrap_or_else(|error| {
                                 failed = Some(error);
                                 Score::INFINITY
                             })
@@ -2210,7 +2673,7 @@ impl SearchIndex {
                     continue;
                 }
                 while scorer.doc() != TERMINATED {
-                    offer(scorer.doc(), &mut || scorer.score())?;
+                    offer(scorer.doc(), scorer.score())?;
                     let _ = scorer.advance();
                 }
             }
@@ -2278,6 +2741,42 @@ impl SearchIndex {
         Ok(hits)
     }
 
+    /// Builds a subject restriction within the candidate budget. Small sets use plain term queries
+    /// to avoid the FST builder and segment bitset of `TermSetQuery`.
+    fn candidate_query(&self, searcher: &Searcher, subjects: &[String]) -> Option<Box<dyn Query>> {
+        const SMALL_UNION: usize = 64;
+        const MAX_UNION: usize = 512;
+        const TERM_BYTES: usize = 2_048;
+
+        let budget = self.query_bytes() / 4;
+        if subjects.is_empty() {
+            return Some(Box::new(EmptyQuery));
+        }
+        let term = |subject: &str| Term::from_field_bytes(self.f_subject_key, &name_hash(subject));
+        let union_bytes = subjects.len().saturating_mul(TERM_BYTES);
+        let set_bytes = candidate_bytes(subjects).saturating_add(bitset_bytes(searcher));
+        let prefer_union =
+            subjects.len() <= SMALL_UNION || (subjects.len() <= MAX_UNION && set_bytes > budget);
+        if prefer_union && union_bytes <= budget {
+            return Some(match subjects {
+                [only] => Box::new(TermQuery::new(term(only), IndexRecordOption::Basic)),
+                many => Box::new(BooleanQuery::new(
+                    many.iter()
+                        .map(|subject| {
+                            let query = TermQuery::new(term(subject), IndexRecordOption::Basic);
+                            (Occur::Should, Box::new(query) as Box<dyn Query>)
+                        })
+                        .collect(),
+                )),
+            });
+        }
+        (set_bytes <= budget).then(|| {
+            Box::new(TermSetQuery::new(
+                subjects.iter().map(|subject| term(subject)),
+            )) as Box<dyn Query>
+        })
+    }
+
     /// Collects eligible documents without scoring, failing once they outgrow the budget.
     fn match_all<E>(&self, req: MatchAll<'_, E>) -> std::result::Result<(Vec<RankedDoc>, usize), E>
     where
@@ -2334,7 +2833,7 @@ impl SearchIndex {
 
     /// Full-text search across all graphs.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-        let allows = |_: &str| Ok::<bool, SearchError>(true);
+        let allows = |_: &str, _: &[u8]| Ok::<bool, SearchError>(true);
         let check = || Ok::<(), SearchError>(());
         self.collect_filtered(FilterQuery {
             candidates: None,
@@ -2353,7 +2852,7 @@ impl SearchIndex {
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>> {
-        let allows = |candidate: &str| Ok::<bool, SearchError>(candidate == graph_id);
+        let allows = |candidate: &str, _: &[u8]| Ok::<bool, SearchError>(candidate == graph_id);
         let check = || Ok::<(), SearchError>(());
         self.collect_filtered(FilterQuery {
             candidates: None,
@@ -2370,7 +2869,7 @@ impl SearchIndex {
         if req.graphs.is_empty() {
             return Ok(Vec::new());
         }
-        let allows = |candidate: &str| {
+        let allows = |candidate: &str, _: &[u8]| {
             Ok::<bool, SearchError>(req.graphs.iter().any(|graph| graph.as_str() == candidate))
         };
         let check = || Ok::<(), SearchError>(());
@@ -2433,14 +2932,25 @@ impl SearchIndex {
         }
 
         #[cfg(test)]
-        self.hooks.commit.run();
+        {
+            self.hooks.commit.run();
+            self.hooks.commits.fetch_add(1, Ordering::SeqCst);
+            if self.hooks.commit_failure.swap(false, Ordering::SeqCst) {
+                self.reset_writer()?;
+                return Err(SearchError::Damaged { detail: "commit" });
+            }
+        }
 
         // Every epoch bump happens under the writer lock, so nothing can slip
         // in between reading the epoch and committing it.
         let committed = {
             let mut writer = self.writer()?;
             let covered = self.write_epoch.load(Ordering::SeqCst);
-            writer.commit().map(|_| covered)
+            // Tantivy replaces its commit file last, and only a later folder sync keeps that.
+            writer
+                .commit()
+                .and_then(|_| Ok(self.index.directory().sync_directory()?))
+                .map(|()| covered)
         };
         let covered = match committed {
             Ok(covered) => covered,
@@ -2480,13 +2990,23 @@ impl SearchIndex {
     pub(crate) fn drain_queues(
         &self,
         store: &GraphStore,
-        request: DrainRequest,
+        mut request: DrainRequest,
     ) -> Result<DrainProgress> {
         let _work = self
             .work_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some(hook) = self.hooks.pass.lock().unwrap().as_mut() {
+            hook();
+        }
         let coverage = store.search_coverage()?;
+        if coverage.is_some_and(|coverage| coverage.rebuild.is_some())
+            && !store.has_search_failures()?
+        {
+            // A rebuild that can end does so sooner when no pass takes in what came after it began.
+            request.control.overlap = None;
+        }
         if !self.pin_view().bound
             || coverage.is_none_or(|coverage| coverage.index_id != self.index_id)
         {
@@ -2512,6 +3032,7 @@ impl SearchIndex {
             },
             byte_limit: self.work_bytes(),
             advanced: false,
+            from_front: None,
         };
 
         pass.byte_limit = self.work_bytes();
@@ -2521,14 +3042,24 @@ impl SearchIndex {
         pass.bound.chunk = quotas[2];
         self.drain_rebuilt_graphs(&mut pass)?;
         pass.byte_limit = self.work_bytes();
-        pass.bound.chunk = quotas[3];
+        // Subjects come in numbers and get the share of the graphs above when none of those waits.
+        let idle = pass.progress.covered == 0 && pass.progress.failures.is_empty();
+        let spare = if idle && !pass.advanced {
+            quotas[1] + quotas[2]
+        } else {
+            0
+        };
+        pass.bound.chunk = quotas[3] + spare;
         self.drain_dirty_subjects(&mut pass)?;
         pass.byte_limit = self.work_bytes();
         pass.bound.chunk = quotas[4];
         self.drain_cleanup(&mut pass)?;
         pass.byte_limit = self.work_bytes();
         pass.bound.chunk = quotas[0];
-        self.queue_rebuild(&mut pass)?;
+        // All graphs at once, since those that are created later would move the target of a rebuild.
+        while self.queue_rebuild(&mut pass)? {
+            self.check_cancel(&pass.control)?;
+        }
         // Durable failures are reported after independent bounded work drains;
         // otherwise one bad item can hide a healthy inactive generation.
         if pass.progress.remaining && (pass.progress.covered != 0 || pass.advanced) {
@@ -2548,12 +3079,13 @@ impl SearchIndex {
         quotas
     }
 
-    fn queue_rebuild(&self, pass: &mut DrainPass<'_>) -> Result<()> {
+    /// Queues the next graphs of a rebuild, and says whether more are left.
+    fn queue_rebuild(&self, pass: &mut DrainPass<'_>) -> Result<bool> {
         let Some(coverage) = pass.store.search_coverage()? else {
-            return Ok(());
+            return Ok(false);
         };
         if coverage.index_id != self.index_id || coverage.rebuild.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         let page = pass.store.queue_search_rebuild(&RebuildScan {
             index_id: self.index_id,
@@ -2580,7 +3112,7 @@ impl SearchIndex {
                 limit: oversized.limit,
             });
         }
-        Ok(())
+        Ok(page.remaining)
     }
 
     fn drain_cleanup(&self, pass: &mut DrainPass<'_>) -> Result<()> {
@@ -2615,10 +3147,8 @@ impl SearchIndex {
             let writer = self.writer()?;
             for job in &page.entries {
                 self.check_cancel(&pass.control)?;
-                writer.delete_term(Term::from_field_text(
-                    self.f_generation_key,
-                    &generation_key(self.index_id, job.graph.as_str(), job.generation),
-                ));
+                let key = generation_key(job.graph.as_str(), job.generation);
+                writer.delete_query(KeyedDocs::new(self.f_doc_key, vec![key]))?;
                 self.write_epoch.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -2761,7 +3291,7 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Drop or re-derive one graph whose removal was queued.
+    /// Drop or re-derive one graph whose removal was queued. The caller commits a removal.
     fn settle_deleted_graph(&self, work: GraphWork<'_>, target: u64) -> Result<StageOutcome> {
         #[cfg(test)]
         self.hooks.fail_item(work.graph)?;
@@ -2792,7 +3322,6 @@ impl SearchIndex {
             }
             self.apply_switch(&switched);
             self.delete_documents_locked(work.graph.as_str())?;
-            self.commit()?;
         }
         Ok(StageOutcome::Covered(target))
     }
@@ -2825,6 +3354,9 @@ impl SearchIndex {
 
         let mut waits = false;
         let mut covered = Vec::with_capacity(page.entries.len());
+        let mut jobs = Vec::new();
+        let mut stopped = None;
+        let mut budget = pass.bound.chunk;
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
             let id = graph_queue_id(QueueKind::Reindex, &entry.graph);
@@ -2856,15 +3388,20 @@ impl SearchIndex {
                     control: &pass.control,
                     byte_limit: pass.byte_limit,
                 },
-                entry.tokens.latest,
+                StageBound {
+                    target: entry.tokens.latest,
+                    subjects: budget.clamp(1, STAGE_PAGE_SUBJECTS),
+                },
             ) {
-                Ok(StageOutcome::Covered(target)) => {
+                Ok(StagePage::Covered(target)) => {
                     self.clear_failure(pass.store, &id)?;
                     let mut settled = entry.clone();
                     settled.tokens.latest = target;
                     covered.push(settled);
                 }
-                Ok(StageOutcome::Pending(_)) => {
+                Ok(StagePage::Applied { job, subjects, .. }) => {
+                    budget = budget.saturating_sub(subjects);
+                    jobs.push(job);
                     pass.advanced = true;
                     pass.progress.remaining = true;
                 }
@@ -2875,9 +3412,16 @@ impl SearchIndex {
                         owed_from: entry.tokens.oldest,
                         target: entry.tokens.latest,
                     };
-                    pass.progress
-                        .failures
-                        .push(self.record_failure(pass.store, FailedItem { input, error })?);
+                    let rolled_back = matches!(failure_class(&error), FailureClass::Rebuild);
+                    match self.record_failure(pass.store, FailedItem { input, error }) {
+                        Ok(failure) => pass.progress.failures.push(failure),
+                        Err(error) if rolled_back => return Err(error),
+                        // One unreadable graph must not discard what the others staged.
+                        Err(error) => {
+                            stopped = Some(error);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -2897,6 +3441,14 @@ impl SearchIndex {
             }
             pass.cover_until(last);
         }
+        self.commit_stages(StagedJobs {
+            store: pass.store,
+            control: &pass.control,
+            jobs: &jobs,
+        })?;
+        if let Some(error) = stopped {
+            return Err(error);
+        }
         if covered.is_empty() {
             return Ok(());
         }
@@ -2907,8 +3459,8 @@ impl SearchIndex {
         Ok(())
     }
 
-    /// Re-derive one queued graph, unless it has since been removed.
-    fn rebuild_queued_graph(&self, work: GraphWork<'_>, target: u64) -> Result<StageOutcome> {
+    /// Re-derive one queued graph, unless it has since been removed. The caller commits.
+    fn rebuild_queued_graph(&self, work: GraphWork<'_>, bound: StageBound) -> Result<StagePage> {
         #[cfg(test)]
         self.hooks.fail_item(work.graph)?;
         self.check_cancel(work.control)?;
@@ -2926,7 +3478,7 @@ impl SearchIndex {
                     .delete_search_graph(&crate::search::queue::DeleteGeneration {
                         index_id: self.index_id,
                         graph: work.graph.clone(),
-                        covered: target,
+                        covered: bound.target,
                     })?;
             if let Some(stage) = stage {
                 self.stage_sources
@@ -2936,15 +3488,81 @@ impl SearchIndex {
             }
             self.apply_switch(&switched);
             self.delete_documents_locked(work.graph.as_str())?;
-            self.commit()?;
-            return Ok(StageOutcome::Covered(target));
+            return Ok(StagePage::Covered(bound.target));
         }
         let _rebuild = self.lock_graph(work.graph.as_str());
-        self.stage_graph(work, target)
+        self.stage_page(&work, bound)
     }
 
-    /// Apply the queued per-subject updates.
+    /// Apply the queued per-subject updates, page by page. The next page may begin while the last
+    /// one is committed and taken off the queue.
     fn drain_dirty_subjects(&self, pass: &mut DrainPass<'_>) -> Result<()> {
+        let store = pass.store;
+        let mut begun = Instant::now();
+        let mut page = self.prepare_page(pass)?;
+        for number in 1..=SUBJECT_PAGES {
+            let end = page.end;
+            let covered = self.apply_page(pass, page)?;
+            let next = std::thread::scope(|scope| {
+                let (settled, running) = mpsc::channel::<()>();
+                let settling = scope.spawn(|| {
+                    let _settled = settled;
+                    self.settle_subjects(store, &covered)
+                });
+                let follows =
+                    number < SUBJECT_PAGES && self.page_follows(pass, (end, begun, running));
+                begun = Instant::now();
+                let next = follows.then(|| self.prepare_page(pass));
+                let outcome = settling.join();
+                outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                next.transpose()
+            })?;
+            pass.progress.covered += covered.len();
+            match next {
+                Some(next) => page = next,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the next page begins while the last one, which ended at `end`, is settled.
+    fn page_follows(
+        &self,
+        pass: &mut DrainPass<'_>,
+        (end, begun, running): (PageEnd, Instant, mpsc::Receiver<()>),
+    ) -> bool {
+        let last = match end {
+            PageEnd::More => return true,
+            PageEnd::Left => return false,
+            PageEnd::Last(last) => last,
+        };
+        let Some(limit) = pass.control.overlap else {
+            return false;
+        };
+        let wait = limit.saturating_sub(begun.elapsed());
+        if running.recv_timeout(wait) != Err(mpsc::RecvTimeoutError::Timeout) {
+            return false;
+        }
+        // The page takes so long that what came since begins behind its last entry.
+        let queued = pass.store.queued_token();
+        pass.bound.max_token = pass.bound.max_token.map(|token| token.max(queued));
+        let cursors = self.scan_cursors.lock();
+        cursors.unwrap_or_else(PoisonError::into_inner).subjects = last;
+        true
+    }
+
+    /// Commits the index and only then takes the entries off the queue.
+    fn settle_subjects(&self, store: &GraphStore, covered: &[DirtySubject]) -> Result<()> {
+        if covered.is_empty() {
+            return Ok(());
+        }
+        self.commit()?;
+        Ok(store.acknowledge_fts_queue(covered)?)
+    }
+
+    /// Reads the next page of queued subjects and prepares their updates.
+    fn prepare_page<'a>(&'a self, pass: &mut DrainPass<'_>) -> Result<SubjectPage<'a>> {
         let scan = self.queue_scan(QueueInput {
             kind: QueueKind::Subject,
             bound: &pass.bound,
@@ -2952,11 +3570,14 @@ impl SearchIndex {
         });
         let started = scan.after.is_some();
         let page = pass.store.scan_fts_subjects(&scan)?;
-        pass.progress.remaining |= self.save_scan(ScanSave {
+        let wrapped = self.save_scan(ScanSave {
             kind: QueueKind::Subject,
             page: &page,
             started,
         });
+        // Pages that go on from the front of the queue leave nothing behind them.
+        let from_front = *pass.from_front.get_or_insert(!started);
+        pass.progress.remaining |= wrapped && !from_front;
         pass.progress.rows_read = pass.progress.rows_read.saturating_add(page.rows);
         pass.progress.queue_bytes = pass.progress.queue_bytes.saturating_add(page.bytes);
         pass.progress.remaining |= page.remaining;
@@ -2966,7 +3587,7 @@ impl SearchIndex {
                 .push(self.record_oversized(pass.store, id)?);
         }
         if page.entries.is_empty() {
-            return Ok(());
+            return Ok(SubjectPage::default());
         }
 
         // Hold graph shards across read and apply so rebuild cannot straddle them.
@@ -2976,57 +3597,59 @@ impl SearchIndex {
         // Phase 1: read every update from the store with NO writer lock held,
         // stopping once the prepared text reaches the pass budget.
         let mut seen = HashSet::with_capacity(page.entries.len());
-        let mut caches = StoreSyncCaches::new(pass.store);
-        let mut prepared: Vec<(PreparedDocOp, DirtySubject)> = Vec::new();
-        let mut prepared_bytes = 0usize;
-        let prepare_limit = pass.byte_limit.saturating_sub(page.bytes);
         let rebuild_pending = pass.store.search_coverage()?.is_none_or(|coverage| {
             coverage.index_id != self.index_id || coverage.rebuild.is_some()
         });
+        // Once a rebuild has listed all graphs, one that does not wait as a whole came later, so all
+        // of its texts are in the queue.
+        let waiting = match rebuild_pending && pass.store.rebuild_listed(self.index_id)? {
+            true => Some(pass.store.waiting_graphs(&page.entries)?),
+            false => None,
+        };
+        let owed = |graph| {
+            waiting
+                .as_ref()
+                .is_none_or(|waiting| waiting.contains(graph))
+        };
+        // Nobody else notes a failure or stages one of these graphs while they are locked.
+        let failed = pass.store.has_search_failures()?;
+        let staged = pass.store.has_search_stages()?;
+        let mut ready = Vec::with_capacity(page.entries.len());
         for entry in &page.entries {
             self.check_cancel(&pass.control)?;
-            // The first document has the whole budget, so only its own size makes it too large.
-            let used = match prepared.is_empty() {
-                true => 0,
-                false => prepared_bytes.saturating_add(caches.orphan_bytes),
-            };
-            if used >= prepare_limit && used > 0 {
-                // The rest stays queued: acknowledging entries this pass never
-                // prepared would drop their updates permanently.
-                self.leave_from(entry);
-                pass.progress.remaining = true;
-                break;
-            }
-            // Reading them may take the whole graph, so one try a pass is enough.
-            if caches.unlisted.contains(&entry.graph) {
-                continue;
-            }
-            if !seen.insert((entry.graph.clone(), entry.subject)) {
+            if !seen.insert((&entry.graph, entry.subject)) {
                 pass.progress.remaining = true;
                 continue;
             }
-            let id = subject_queue_id(&entry.graph, entry.subject);
-            let input = FailureInput {
-                id: &id,
-                owed_from: entry.tokens.oldest,
-                target: entry.tokens.latest,
-            };
-            if let Some(failure) = self.retry_failure(pass.store, input)? {
-                pass.progress.failures.push(failure);
-                continue;
+            if failed {
+                let input = FailureInput {
+                    id: &subject_queue_id(&entry.graph, entry.subject),
+                    owed_from: entry.tokens.oldest,
+                    target: entry.tokens.latest,
+                };
+                if let Some(failure) = self.retry_failure(pass.store, input)? {
+                    pass.progress.failures.push(failure);
+                    continue;
+                }
             }
-            let request = GenerationRequest {
-                index_id: self.index_id,
-                graph: entry.graph.clone(),
-            };
-            if let Some(stage) = pass.store.search_stage(&request)? {
-                // The stage may have begun after the flush, which then covers it too.
-                let due = pass.store.search_stage_due(&stage)?;
-                pass.cover_until(due);
-                continue;
+            if staged {
+                let request = GenerationRequest {
+                    index_id: self.index_id,
+                    graph: entry.graph.clone(),
+                };
+                if let Some(stage) = pass.store.search_stage(&request)? {
+                    // The stage may have begun after the flush, which then covers it too.
+                    let due = pass.store.search_stage_due(&stage)?;
+                    pass.cover_until(due);
+                    continue;
+                }
             }
-            if rebuild_pending && self.active_generation(entry.graph.as_str()).is_none() {
-                let (recovery, queued) = pass.store.ensure_reindex(&entry.graph)?;
+            if rebuild_pending
+                && self.active_generation(entry.graph.as_str()).is_none()
+                && owed(&entry.graph)
+            {
+                let (recovery, queued) =
+                    (pass.store).reindex_since(&entry.graph, entry.tokens.oldest)?;
                 pass.progress.recovery = Some(
                     pass.progress
                         .recovery
@@ -3036,112 +3659,254 @@ impl SearchIndex {
                 pass.progress.remaining = true;
                 continue;
             }
-            let switched = match pass.store.ensure_search_generation(&request) {
+            ready.push(entry);
+        }
+        let graphs: HashSet<&GraphId> = ready.iter().map(|entry| &entry.graph).collect();
+        let graphs: Vec<GraphId> = graphs.into_iter().cloned().collect();
+        let switches = (pass.store).ensure_search_generations(self.index_id, &graphs)?;
+        let changes = switches.iter();
+        self.set_generations(changes.map(|switch| (switch.graph.as_str(), switch.active)));
+        let generations = switches.into_iter();
+        let generations: HashMap<_, _> = generations
+            .map(|switched| (switched.graph, switched.active))
+            .collect();
+        let mut wanted = Vec::with_capacity(ready.len());
+        let mut deleted = Vec::new();
+        for entry in ready {
+            match generations.get(&entry.graph).copied().flatten() {
+                Some(generation) => wanted.push((entry, generation)),
                 // Deleted after this pass read the entry, and the deletion removes its texts.
-                Err(crate::store::StoreError::GraphNotFound(_))
-                    if pass.store.graph_tombstoned(&entry.graph)? =>
-                {
-                    let settled = std::slice::from_ref(entry);
-                    pass.store.acknowledge_fts_queue(settled)?;
-                    pass.progress.covered += settled.len();
-                    continue;
-                }
-                switched => switched?,
-            };
-            self.apply_switch(&switched);
-            let Some(generation) = switched.active else {
-                pass.progress.remaining = true;
-                continue;
-            };
-            let byte_limit = match used {
-                0 => pass.byte_limit,
-                _ => prepare_limit.saturating_sub(used),
-            };
-            match self.prepare_queued_entry(
-                &mut caches,
-                PrepareSubject {
-                    store: pass.store,
-                    graph: &entry.graph,
-                    subject: entry.subject,
-                    byte_limit,
-                    generation,
-                    control: &pass.control,
-                },
-            ) {
-                Ok(op) => {
-                    prepared_bytes = prepared_bytes.saturating_add(op.held_bytes());
-                    prepared.push((op, entry.clone()));
-                }
-                Err(
-                    SearchError::ItemTooLarge { .. }
-                    | SearchError::SourceTooLarge { .. }
-                    | SearchError::ListTooLarge { .. },
-                ) if used > 0 => {
-                    self.leave_from(entry);
-                    pass.progress.remaining = true;
-                    break;
-                }
-                Err(error) if matches!(error, SearchError::Cancelled) => return Err(error),
-                Err(error) => {
-                    let input = FailureInput {
-                        id: &id,
-                        owed_from: entry.tokens.oldest,
-                        target: entry.tokens.latest,
-                    };
-                    pass.progress
-                        .failures
-                        .push(self.record_failure(pass.store, FailedItem { input, error })?);
+                None if pass.store.graph_tombstoned(&entry.graph)? => deleted.push(entry.clone()),
+                None => {
+                    let graph = entry.graph.to_string();
+                    return Err(crate::store::StoreError::GraphNotFound(graph).into());
                 }
             }
         }
-
-        // Phase 2: apply the prepared ops in queue order under the writer lock.
-        let mut applied = Vec::with_capacity(prepared.len());
-        let mut apply_error = None;
-        {
-            // Guards the Tantivy writer; no store reads happen inside.
-            let mut writer = self.writer()?;
-            for (op, entry) in &prepared {
-                self.check_cancel(&pass.control)?;
-                match self.apply_prepared_op(&mut writer, op) {
-                    Ok(()) => applied.push(entry.clone()),
-                    Err(error) => {
-                        apply_error = Some((entry.clone(), error));
-                        break;
-                    }
+        pass.store.acknowledge_fts_queue(&deleted)?;
+        pass.progress.covered += deleted.len();
+        let limit = pass.byte_limit.saturating_sub(page.bytes);
+        let outcomes = self.prepare_entries(pass, (&wanted, limit))?;
+        let mut updates = Vec::with_capacity(wanted.len());
+        let mut left = false;
+        for ((entry, _), outcome) in wanted.into_iter().zip(outcomes) {
+            match outcome {
+                Some(Ok(update)) => updates.extend(update.map(|update| (update, entry.clone()))),
+                Some(Err(error)) => self.fail_subject(pass, (entry, error))?,
+                // What this pass had no room for stays queued. Acknowledging it would drop its
+                // update permanently.
+                None if !left => {
+                    self.leave_from(entry);
+                    pass.progress.remaining = true;
+                    left = true;
                 }
+                None => {}
+            }
+        }
+
+        Ok(SubjectPage {
+            updates,
+            failed,
+            end: match (left, page.remaining) {
+                (true, _) => PageEnd::Left,
+                (false, true) => PageEnd::More,
+                (false, false) => PageEnd::Last(page.next),
+            },
+            _guards: rebuild_guards,
+        })
+    }
+
+    /// Phase 2: hands the updates of a page to the index in queue order and returns their entries,
+    /// which stay queued until a commit holds them.
+    fn apply_page(
+        &self,
+        pass: &mut DrainPass<'_>,
+        mut page: SubjectPage<'_>,
+    ) -> Result<Vec<DirtySubject>> {
+        let mut covered = Vec::with_capacity(page.updates.len());
+        let mut apply_error = None;
+        self.check_cancel(&pass.control)?;
+        if !page.updates.is_empty() {
+            // Guards the Tantivy writer; no store reads happen inside.
+            let writer = self.writer()?;
+            // Nothing stops the pass between the removal of the earlier texts and the new ones.
+            let earlier = page.updates.iter_mut();
+            let earlier = earlier.map(|(update, _)| std::mem::take(&mut update.key));
+            writer.delete_query(KeyedDocs::of_subjects(self.f_doc_key, earlier.collect()))?;
+            self.write_epoch.fetch_add(1, Ordering::SeqCst);
+            for (update, entry) in page.updates {
+                if let Some(document) = update.document
+                    && let Err(error) = writer.add_document(document)
+                {
+                    apply_error = Some((entry, error.into()));
+                    break;
+                }
+                self.write_epoch.fetch_add(1, Ordering::SeqCst);
+                covered.push(entry);
             }
         }
         if let Some((entry, error)) = apply_error {
-            let id = subject_queue_id(&entry.graph, entry.subject);
-            pass.progress.failures.push(self.record_failure(
-                pass.store,
-                FailedItem {
-                    input: FailureInput {
-                        id: &id,
-                        owed_from: entry.tokens.oldest,
-                        target: entry.tokens.latest,
-                    },
-                    error,
-                },
-            )?);
+            self.fail_subject(pass, (&entry, error))?;
         }
-        let mut covered = Vec::with_capacity(applied.len());
-        for entry in applied {
-            let id = subject_queue_id(&entry.graph, entry.subject);
-            self.clear_failure(pass.store, &id)?;
-            covered.push(entry);
+        if page.failed {
+            for entry in &covered {
+                let id = subject_queue_id(&entry.graph, entry.subject);
+                self.clear_failure(pass.store, &id)?;
+            }
         }
-        drop(rebuild_guards);
+        Ok(covered)
+    }
 
-        if covered.is_empty() {
-            return Ok(());
-        }
-
-        self.commit()?;
-        pass.store.acknowledge_fts_queue(&covered)?;
-        pass.progress.covered += covered.len();
+    /// Records why the update of a queued subject failed.
+    fn fail_subject(
+        &self,
+        pass: &mut DrainPass<'_>,
+        (entry, error): (&DirtySubject, SearchError),
+    ) -> Result<()> {
+        let id = subject_queue_id(&entry.graph, entry.subject);
+        let input = FailureInput {
+            id: &id,
+            owed_from: entry.tokens.oldest,
+            target: entry.tokens.latest,
+        };
+        let failure = self.record_failure(pass.store, FailedItem { input, error })?;
+        pass.progress.failures.push(failure);
         Ok(())
+    }
+
+    /// Reads the entries of a pass in their order, side by side when there are many. One without
+    /// room has no outcome, and one whose graph just failed has an empty one.
+    fn prepare_entries(
+        &self,
+        pass: &DrainPass<'_>,
+        (entries, limit): (&[ReadyEntry<'_>], usize),
+    ) -> Result<Vec<Option<Result<Option<ReadyUpdate>>>>> {
+        let mut outcomes: Vec<_> = entries.iter().map(|_| None).collect();
+        let Some(oldest) = entries.first() else {
+            return Ok(outcomes);
+        };
+        let count = self.part_count(entries.len());
+        // All entries of a graph are in one part, whose snapshot decides over texts and policy.
+        let part_of = |entry: &DirtySubject| GenerationView::part_of(entry.graph.as_str()) % count;
+        let mut parts: Vec<PreparePart> = Vec::new();
+        parts.resize_with(count, PreparePart::default);
+        for (place, entry) in entries.iter().enumerate() {
+            parts[part_of(entry.0)].waiting.push_back((place, *entry));
+        }
+        parts.swap(0, part_of(oldest.0));
+        // The oldest text has the whole budget, so only its own size makes it too large. When all
+        // texts of its part fail, the next part has it.
+        for next in 0..count {
+            parts.swap(0, next);
+            self.prepare_part(pass, (&mut parts[0], PartLimit::Oldest))?;
+            if parts[0].held > 0 {
+                break;
+            }
+            parts[0].caches = None;
+        }
+        let (own, others) = parts.split_at_mut(1);
+        let own = &mut own[0];
+        let used = own.used();
+        let share = limit.saturating_sub(used) / count;
+        std::thread::scope(|scope| {
+            let others: Vec<_> = (others.iter_mut())
+                .map(|part| {
+                    scope.spawn(move || self.prepare_part(pass, (part, PartLimit::Share(share))))
+                })
+                .collect();
+            let mut result = self.prepare_part(pass, (own, PartLimit::Share(used + share)));
+            for other in others {
+                let other = other.join();
+                result = result.and(other.unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            result
+        })?;
+        for (place, outcome) in parts.into_iter().flat_map(|part| part.outcomes) {
+            outcomes[place] = Some(outcome);
+        }
+        Ok(outcomes)
+    }
+
+    /// How many threads prepare this many entries. Few entries are not worth a thread.
+    fn part_count(&self, entries: usize) -> usize {
+        #[cfg(test)]
+        if let count @ 1.. = self.hooks.parts.load(Ordering::SeqCst) {
+            return count;
+        }
+        let threads = std::thread::available_parallelism().map_or(1, |count| count.get() / 2);
+        threads
+            .min(entries / PART_ENTRIES)
+            .clamp(1, PREPARE_THREADS)
+    }
+
+    /// Prepares the next entries of a part within its limit. The rest stays in the part.
+    fn prepare_part(
+        &self,
+        pass: &DrainPass<'_>,
+        (part, limit): (&mut PreparePart<'_>, PartLimit),
+    ) -> Result<()> {
+        while let Some((place, (entry, generation))) = part.waiting.front().copied() {
+            self.check_cancel(&pass.control)?;
+            let byte_limit = match limit {
+                PartLimit::Oldest if part.held > 0 => return Ok(()),
+                PartLimit::Oldest => pass.byte_limit,
+                PartLimit::Share(share) => share.saturating_sub(part.used()),
+            };
+            if byte_limit == 0 {
+                return Ok(());
+            }
+            let caches = part.caches.get_or_insert_with(|| {
+                #[cfg(test)]
+                if let Some(hook) = self.hooks.snapshot.lock().unwrap().as_mut() {
+                    hook();
+                }
+                StoreSyncCaches::new(pass.store)
+            });
+            // Reading them may take the whole graph, so one try a pass is enough.
+            if caches.unlisted.contains(&entry.graph) {
+                part.outcomes.push((place, Ok(None)));
+                part.waiting.pop_front();
+                continue;
+            }
+            let request = PrepareSubject {
+                store: pass.store,
+                graph: &entry.graph,
+                subject: entry.subject,
+                byte_limit,
+                generation,
+                control: &pass.control,
+            };
+            let outcome = match (self.prepare_queued_entry(caches, request), limit) {
+                (Err(SearchError::Cancelled), _) => return Err(SearchError::Cancelled),
+                (
+                    Err(
+                        SearchError::ItemTooLarge { .. }
+                        | SearchError::SourceTooLarge { .. }
+                        | SearchError::ListTooLarge { .. },
+                    ),
+                    PartLimit::Share(_),
+                ) => return Ok(()),
+                (outcome, _) => outcome,
+            };
+            let outcome = outcome.map(|op| self.ready_update(&op));
+            part.held += outcome.as_ref().map_or(0, |update| update.held);
+            part.outcomes.push((place, outcome.map(Some)));
+            part.waiting.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Makes the document of an update, which costs more than to hand it over.
+    fn ready_update(&self, op: &PreparedDocOp) -> ReadyUpdate {
+        let doc = op.identity();
+        let document = op.resource().map(|doc| self.document(&doc));
+        // A document holds its names once more, as stored values beside the text.
+        let names = doc.graph_iri.len().saturating_add(doc.subject_iri.len());
+        ReadyUpdate {
+            key: (Some(doc.generation), doc.key()),
+            document,
+            held: op.held_bytes().saturating_add(names),
+        }
     }
 
     /// Read one queued subject, with the per-entry failure hook applied first.
@@ -3156,25 +3921,52 @@ impl SearchIndex {
     }
 
     fn apply_prepared_op(&self, writer: &mut IndexWriter, op: &PreparedDocOp) -> Result<()> {
-        match op {
-            PreparedDocOp::Delete { doc } => {
-                self.delete_doc(writer, doc);
-                Ok(())
-            }
-            PreparedDocOp::Upsert { doc, all_text } => self.add_document(
-                writer,
-                ResourceDoc {
-                    graph_id: &doc.graph_iri,
-                    subject_iri: &doc.subject_iri,
-                    generation: doc.generation,
-                    all_text: all_text.as_deref(),
-                    delete_existing: true,
-                },
-            ),
+        self.delete_doc(writer, op.identity());
+        match op.resource() {
+            Some(doc) => self.add_document(writer, doc),
+            None => Ok(()),
         }
     }
 
+    /// Stages one page of a graph and commits it.
     fn stage_graph(&self, work: GraphWork<'_>, target: u64) -> Result<StageOutcome> {
+        let bound = StageBound {
+            target,
+            subjects: STAGE_PAGE_SUBJECTS,
+        };
+        let page = self.stage_page(&work, bound)?;
+        let (jobs, outcome) = match page {
+            StagePage::Applied { job, indexed, .. } => (vec![job], StageOutcome::Pending(indexed)),
+            StagePage::Covered(target) => (Vec::new(), StageOutcome::Covered(target)),
+        };
+        self.commit_stages(StagedJobs {
+            store: work.store,
+            control: work.control,
+            jobs: &jobs,
+        })?;
+        #[cfg(test)]
+        if !jobs.is_empty() {
+            self.hooks.rebuild.run();
+        }
+        Ok(outcome)
+    }
+
+    /// Commits the index once and only then stores the cursors of the staged jobs.
+    fn commit_stages(&self, staged: StagedJobs<'_>) -> Result<()> {
+        self.commit()?;
+        if staged.jobs.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.hooks.page.run();
+        self.check_cancel(staged.control)?;
+        Ok(staged.store.advance_search_stages(staged.jobs)?)
+    }
+
+    /// Applies the next subjects of a graph to its staged generation without a commit. A stage
+    /// is switched only when nothing is left to apply, so a commit already holds all of it.
+    fn stage_page(&self, work: &GraphWork<'_>, bound: StageBound) -> Result<StagePage> {
+        let target = bound.target;
         let request = GenerationRequest {
             index_id: self.index_id,
             graph: work.graph.clone(),
@@ -3183,7 +3975,7 @@ impl SearchIndex {
         let prior = work.store.search_stage(&request)?;
         if current.active.is_some() && current.covered >= target {
             self.set_generation(work.graph.as_str(), current.active);
-            return Ok(StageOutcome::Covered(target));
+            return Ok(StagePage::Covered(target));
         }
 
         let graph_term = EncodedTerm::from_named_node(&work.graph.0);
@@ -3204,21 +3996,24 @@ impl SearchIndex {
             }
             self.apply_switch(&switched);
             self.delete_documents_locked(work.graph.as_str())?;
-            self.commit()?;
-            return Ok(StageOutcome::Covered(target));
+            return Ok(StagePage::Covered(target));
         };
         // A stage whose source is gone was given up, and what it applied must not be published.
-        let resumed = prior.as_ref().filter(|job| {
+        let (resumed, anew) = {
             let sources = self.stage_sources.lock();
             let sources = sources.unwrap_or_else(PoisonError::into_inner);
-            job.complete || sources.contains_key(&job.generation)
-        });
-        let stage_target = resumed.map_or(target, |job| job.target);
+            let resumed = (prior.as_ref())
+                .filter(|job| job.complete || sources.read(job).is_some())
+                .map(|job| job.target);
+            let behind = |job: &StageJob| !job.complete && sources.is_behind(job);
+            (resumed, prior.as_ref().is_some_and(behind))
+        };
         let mut job = work.store.begin_search_stage(&StageRequest {
             index_id: self.index_id,
             graph: work.graph.clone(),
-            target: stage_target,
+            target: resumed.unwrap_or(target),
             session: self.session,
+            anew,
         })?;
         if let Some(prior) = prior.filter(|prior| prior.generation != job.generation) {
             self.stage_sources
@@ -3240,10 +4035,11 @@ impl SearchIndex {
                 .stage_sources
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            sources.get(&job.generation).cloned()
+            sources.read(&job)
         };
         let source = match source {
-            Some(source) => source,
+            Some(StageRead::Open(source)) => source,
+            Some(StageRead::Whole { .. }) => return self.finish_stage(work, job),
             None => {
                 let snapshot = work.store.search_snapshot();
                 let mut sources = self
@@ -3290,73 +4086,88 @@ impl SearchIndex {
                     });
                 }
                 let source = Arc::new(StageSource {
+                    policy: Arc::from(snapshot.graph_policy(graph_tid)?.index_bytes()),
                     snapshot,
                     orphaned,
                     bytes,
                 });
-                sources.insert(job.generation, source.clone());
+                sources.insert(job.generation, StageRead::Open(source.clone()));
                 source
             }
         };
 
-        self.check_cancel(work.control)?;
         // The source is staged memory, so each subject has the whole budget as in the queue.
-        let page = source.snapshot.scan_graph(&GraphScan {
-            graph: graph_tid,
-            after: job.cursor,
-            row_limit: 1,
-            byte_limit: work_limit / 2,
-        })?;
-        if let Some(oversized) = page.oversized {
-            return Err(SearchError::ItemTooLarge {
-                bytes: oversized.bytes,
-                limit: oversized.limit,
-            });
-        }
-        let Some(quad) = page.entries.first().copied() else {
-            job.complete = true;
-            work.store.finish_search_stage(&job)?;
-            #[cfg(test)]
-            self.hooks.stage.run();
+        let (mut subjects, mut indexed) = (0usize, 0usize);
+        while subjects < bound.subjects {
             self.check_cancel(work.control)?;
-            return self.switch_stage(work.store, &job);
-        };
+            let page = source.snapshot.scan_graph(&GraphScan {
+                graph: graph_tid,
+                after: job.cursor,
+                row_limit: 1,
+                byte_limit: work_limit / 2,
+            })?;
+            if let Some(oversized) = page.oversized {
+                return Err(SearchError::ItemTooLarge {
+                    bytes: oversized.bytes,
+                    limit: oversized.limit,
+                });
+            }
+            let Some(quad) = page.entries.first().copied() else {
+                if subjects == 0 {
+                    return self.finish_stage(work, job);
+                }
+                if let Some(last) = job.cursor {
+                    let bytes = source.bytes;
+                    self.stage_sources
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(job.generation, StageRead::Whole { last, bytes });
+                }
+                break;
+            };
 
-        let prepared = self.prepare_stage(StageSubject {
-            store: work.store,
-            source: &source,
-            graph: work.graph,
-            graph_tid,
-            subject: quad.subject,
-            generation: job.generation,
-            control: work.control,
-            byte_limit: work_limit,
-        })?;
-        let indexed = usize::from(matches!(&prepared.op, PreparedDocOp::Upsert { .. }));
-        {
-            let mut writer = self.writer()?;
-            self.apply_prepared_op(&mut writer, &prepared.op)?;
+            let prepared = self.prepare_stage(StageSubject {
+                store: work.store,
+                source: &source,
+                graph: work.graph,
+                graph_tid,
+                subject: quad.subject,
+                generation: job.generation,
+                control: work.control,
+                byte_limit: work_limit,
+            })?;
+            {
+                let mut writer = self.writer()?;
+                self.apply_prepared_op(&mut writer, &prepared.op)?;
+            }
+            subjects += 1;
+            indexed += usize::from(matches!(&prepared.op, PreparedDocOp::Upsert { .. }));
+            job.cursor = Some(subject_cursor(graph_tid, quad.subject));
+            job.rows = job.rows.saturating_add(
+                u64::try_from(prepared.rows.saturating_add(page.rows)).unwrap_or(u64::MAX),
+            );
+            job.bytes = job.bytes.saturating_add(
+                u64::try_from(prepared.bytes.saturating_add(page.bytes)).unwrap_or(u64::MAX),
+            );
         }
-        self.commit()?;
-        #[cfg(test)]
-        self.hooks.page.run();
-        self.check_cancel(work.control)?;
-        job.cursor = Some(subject_cursor(graph_tid, quad.subject));
-        job.rows = job.rows.saturating_add(
-            u64::try_from(prepared.rows.saturating_add(page.rows)).unwrap_or(u64::MAX),
-        );
-        job.bytes = job.bytes.saturating_add(
-            u64::try_from(prepared.bytes.saturating_add(page.bytes)).unwrap_or(u64::MAX),
-        );
-        work.store.advance_search_stage(&job)?;
-
-        #[cfg(test)]
-        self.hooks.rebuild.run();
-
-        Ok(StageOutcome::Pending(indexed))
+        Ok(StagePage::Applied {
+            job,
+            subjects,
+            indexed,
+        })
     }
 
-    fn switch_stage(&self, store: &GraphStore, job: &StageJob) -> Result<StageOutcome> {
+    /// Publishes a graph whose subjects are all applied and committed.
+    fn finish_stage(&self, work: &GraphWork<'_>, mut job: StageJob) -> Result<StagePage> {
+        job.complete = true;
+        work.store.finish_search_stage(&job)?;
+        #[cfg(test)]
+        self.hooks.stage.run();
+        self.check_cancel(work.control)?;
+        self.switch_stage(work.store, &job)
+    }
+
+    fn switch_stage(&self, store: &GraphStore, job: &StageJob) -> Result<StagePage> {
         let switched = store.switch_search_stage(job)?;
         self.stage_sources
             .lock()
@@ -3365,7 +4176,7 @@ impl SearchIndex {
         self.apply_switch(&switched);
         #[cfg(test)]
         self.hooks.switch.run();
-        Ok(StageOutcome::Covered(job.target))
+        Ok(StagePage::Covered(job.target))
     }
 
     fn prepare_stage(&self, req: StageSubject<'_>) -> Result<PreparedStage> {
@@ -3455,6 +4266,7 @@ impl SearchIndex {
             PreparedDocOp::Upsert {
                 doc,
                 all_text: (!all_text.is_empty()).then_some(all_text),
+                policy: Arc::clone(&req.source.policy),
             }
         } else {
             PreparedDocOp::Delete { doc }
@@ -3506,20 +4318,14 @@ impl SearchIndex {
     fn doc_to_hit(&self, doc: TantivyDocument, score: f32) -> Result<SearchHit> {
         let graph_id = first_text(&doc, self.f_graph_id);
         let subject_iri = first_text(&doc, self.f_subject_iri);
-        let (graph_id, subject_iri) = match (graph_id, subject_iri) {
-            (Some(graph_id), Some(subject_iri)) => (graph_id, subject_iri),
-            _ => first_text(&doc, self.f_doc_key)
-                .as_deref()
-                .and_then(split_doc_key)
-                .ok_or(SearchError::Damaged {
-                    detail: "stored identity",
-                })?,
-        };
-        if graph_id.is_empty() || subject_iri.is_empty() {
+        let names = graph_id.zip(subject_iri);
+        let Some((graph_id, subject_iri)) =
+            names.filter(|(graph, subject)| !graph.is_empty() && !subject.is_empty())
+        else {
             return Err(SearchError::Damaged {
                 detail: "stored identity",
             });
-        }
+        };
         Ok(SearchHit {
             graph_id,
             subject_iri,
@@ -3682,7 +4488,8 @@ impl SearchIndex {
                 detail: "generation scope",
             }));
         };
-        if !req.view.generations.is_active(self.index_id, &scope) || !(req.allows)(graph)? {
+        let policy = scope_policy(&scope);
+        if !req.view.generations.is_active(self.index_id, &scope) || !(req.allows)(graph, policy)? {
             return Ok(None);
         }
         let stable = column_bytes(req.stable, req.doc).and_then(|stable| {
@@ -3736,10 +4543,7 @@ impl SearchIndex {
         &self,
         view: &SearchView,
         reader: &tantivy::SegmentReader,
-    ) -> Result<(
-        Option<tantivy::columnar::BytesColumn>,
-        Option<tantivy::columnar::BytesColumn>,
-    )> {
+    ) -> Result<(Option<BytesColumn>, Option<BytesColumn>)> {
         let open = |field| {
             #[cfg(test)]
             if let Some(error) = self
@@ -3855,10 +4659,7 @@ impl SearchIndex {
     }
 
     fn delete_doc(&self, writer: &mut IndexWriter, doc: &DocIdentity) {
-        writer.delete_term(Term::from_field_text(
-            self.f_doc_key,
-            &doc_key(&doc.graph_iri, doc.generation, &doc.subject_iri),
-        ));
+        writer.delete_term(Term::from_field_bytes(self.f_doc_key, &doc.key()));
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -3866,7 +4667,8 @@ impl SearchIndex {
     /// The caller MUST hold this graph's rebuild shard.
     fn delete_documents_locked(&self, graph_id: &str) -> Result<()> {
         let writer = self.writer()?;
-        writer.delete_term(Term::from_field_text(self.f_graph_id, graph_id));
+        let key = name_hash(graph_id).to_vec();
+        writer.delete_query(KeyedDocs::new(self.f_doc_key, vec![key]))?;
         self.write_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -3984,6 +4786,7 @@ fn prepare_subject_op(
     Ok(PreparedDocOp::Upsert {
         doc,
         all_text: (!all_text.is_empty()).then_some(all_text),
+        policy: caches.policy(req.graph, graph_tid)?,
     })
 }
 
@@ -3994,22 +4797,28 @@ fn first_text(doc: &TantivyDocument, field: Field) -> Option<String> {
         .and_then(|value| value.as_str().map(str::to_string))
 }
 
-fn doc_key(graph_id: &str, generation: GenerationId, subject_iri: &str) -> String {
-    format!("{graph_id}\u{1f}{}\u{1f}{subject_iri}", generation.0)
+/// What the index lists for a graph or a subject.
+fn name_hash(name: &str) -> [u8; NAME_BYTES] {
+    let hash = blake3::hash(name.as_bytes());
+    std::array::from_fn(|place| hash.as_bytes()[place])
 }
 
-fn split_doc_key(doc_key: &str) -> Option<(String, String)> {
-    let (graph_id, remainder) = doc_key.split_once('\u{1f}')?;
-    let (_, subject_iri) = remainder.split_once('\u{1f}')?;
-    Some((graph_id.to_string(), subject_iri.to_string()))
+/// The key of a document. It begins with that of its generation, and that with its graph.
+fn doc_key(graph_id: &str, generation: GenerationId, subject_iri: &str) -> Vec<u8> {
+    let mut key = generation_key(graph_id, generation);
+    key.extend(&name_hash(subject_iri)[..WITHIN_BYTES]);
+    key
 }
 
-fn generation_key(index_id: [u8; 16], graph_id: &str, generation: GenerationId) -> String {
-    format!(
-        "{}\u{1f}{graph_id}\u{1f}{}",
-        uuid::Uuid::from_bytes(index_id),
-        generation.0
-    )
+/// The size of the number comes first, so that no generation begins like another one.
+fn generation_key(graph_id: &str, generation: GenerationId) -> Vec<u8> {
+    let number = generation.0.to_be_bytes();
+    let number = &number[generation.0.leading_zeros() as usize / 8..];
+    let mut key = Vec::with_capacity(NAME_BYTES + 1 + number.len() + WITHIN_BYTES);
+    key.extend(name_hash(graph_id));
+    key.push(number.len() as u8);
+    key.extend(number);
+    key
 }
 
 fn generation_scope(index_id: [u8; 16], graph_id: &str, generation: GenerationId) -> Vec<u8> {
@@ -4020,11 +4829,19 @@ fn generation_scope(index_id: [u8; 16], graph_id: &str, generation: GenerationId
     scope
 }
 
+/// The graph of a scope and the policy that its text was indexed under, parted by a zero byte.
+fn scope_names(scope: &[u8]) -> Option<(&[u8], &[u8])> {
+    let names = scope.get(16..scope.len().checked_sub(8)?)?;
+    let end = names.iter().position(|byte| *byte == 0);
+    Some(end.map_or((names, &[]), |end| (&names[..end], &names[end + 1..])))
+}
+
+fn scope_policy(scope: &[u8]) -> &[u8] {
+    scope_names(scope).map_or(&[], |(_, policy)| policy)
+}
+
 fn scope_graph(scope: &[u8]) -> Option<&str> {
-    if scope.len() < 24 {
-        return None;
-    }
-    std::str::from_utf8(&scope[16..scope.len() - 8]).ok()
+    std::str::from_utf8(scope_names(scope)?.0).ok()
 }
 
 fn scope_parts(scope: &[u8]) -> Option<(&str, GenerationId)> {
@@ -4058,7 +4875,7 @@ fn scope_at(view: &SearchView, address: DocAddress) -> Option<Vec<u8>> {
 }
 
 /// Reads a required single-value bytes field that every current document carries.
-fn column_bytes(column: Option<&tantivy::columnar::BytesColumn>, doc: DocId) -> Result<Vec<u8>> {
+fn column_bytes(column: Option<&BytesColumn>, doc: DocId) -> Result<Vec<u8>> {
     let damaged = || SearchError::Damaged {
         detail: "metadata column",
     };
@@ -4411,6 +5228,7 @@ mod tests {
 
         let source = StageSource {
             snapshot,
+            policy: Arc::from([]),
             orphaned: HashSet::new(),
             bytes: 0,
         };
@@ -4507,6 +5325,7 @@ mod tests {
         ));
         let source = StageSource {
             snapshot: snapshot.clone(),
+            policy: Arc::from([]),
             orphaned: HashSet::new(),
             bytes: 0,
         };
@@ -4882,7 +5701,8 @@ mod tests {
             .set_graph_diagnostics(&graph, &crate::GraphDiagnostics::default())
             .unwrap();
 
-        let mut target = store.current_dirty_token();
+        let written = store.current_dirty_token();
+        let mut target = written;
         let mut completed = false;
         for _ in 0..8 {
             let progress = search
@@ -4910,7 +5730,8 @@ mod tests {
                 && search.active_generation(graph.as_str()).is_none()
             {
                 let before = store.current_dirty_token();
-                assert_eq!((before, false), store.ensure_reindex(&graph).unwrap());
+                // The graph waits already, at the place of its first change.
+                assert_eq!((written, false), store.ensure_reindex(&graph).unwrap());
                 assert_eq!(before, store.current_dirty_token());
             }
             if !progress.remaining {
@@ -5152,6 +5973,7 @@ mod tests {
                         subject_iri: "urn:test:stale",
                         generation: GenerationId(3),
                         all_text: Some("collisionneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )
@@ -5164,6 +5986,7 @@ mod tests {
                         subject_iri: "urn:test:active",
                         generation: GenerationId(3),
                         all_text: Some("collisionneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )
@@ -5200,7 +6023,7 @@ mod tests {
             .index_resource(visible, "urn:test:wanted", Some("rankneedle"))
             .unwrap();
         index.commit().unwrap();
-        let allows = |graph: &str| Ok(graph == visible);
+        let allows = |graph: &str, _: &[u8]| Ok(graph == visible);
 
         let hits = index
             .search_authorized(AuthorizedQuery {
@@ -5227,7 +6050,7 @@ mod tests {
                 .unwrap();
         }
         index.commit().unwrap();
-        let allows = |_: &str| Ok(true);
+        let allows = |_: &str, _: &[u8]| Ok(true);
         let first = index
             .search_authorized(AuthorizedQuery {
                 query: "stableneedle",
@@ -5257,8 +6080,8 @@ mod tests {
         pub(super) scope: Option<Vec<u8>>,
         pub(super) stable: Option<Vec<u8>>,
         pub(super) identity: Option<(&'a str, &'a str)>,
-        /// Indexed generation key that ordinary cleanup deletes by.
-        pub(super) key: Option<String>,
+        /// Indexed key that ordinary cleanup deletes by.
+        pub(super) key: Option<Vec<u8>>,
     }
 
     pub(super) const RAW_GRAPH: &str = "urn:test:raw-graph";
@@ -5274,16 +6097,15 @@ mod tests {
                 )),
                 stable: Some(stable_hit_key(RAW_GRAPH, RAW_SUBJECT).to_vec()),
                 identity: Some((RAW_GRAPH, RAW_SUBJECT)),
-                key: Some(generation_key(index.index_id, RAW_GRAPH, DIRECT_GENERATION)),
+                key: Some(doc_key(RAW_GRAPH, DIRECT_GENERATION, RAW_SUBJECT)),
             }
         }
     }
 
     pub(super) fn write_raw(index: &SearchIndex, raw: RawDoc<'_>) {
         let mut document = TantivyDocument::default();
-        document.add_text(index.f_doc_key, "unsplittable");
         if let Some(key) = raw.key {
-            document.add_text(index.f_generation_key, &key);
+            document.add_bytes(index.f_doc_key, &key);
         }
         if let Some((graph, subject)) = raw.identity {
             document.add_text(index.f_graph_id, graph);
@@ -5299,6 +6121,39 @@ mod tests {
         index.writer().unwrap().add_document(document).unwrap();
         index.write_epoch.fetch_add(1, Ordering::SeqCst);
         index.commit().unwrap();
+    }
+
+    /// A key finds the documents of one generation, or of one graph, and nobody else's.
+    #[test]
+    fn keys_find_theirs() {
+        let index = SearchIndex::open_in_memory().unwrap();
+        let docs = [("a", 1), ("a", 257), ("a", u64::MAX), ("b", 1)];
+        for (graph, generation) in docs {
+            for subject in ["urn:one", "urn:two"] {
+                let doc = ResourceDoc {
+                    graph_id: graph,
+                    subject_iri: subject,
+                    generation: GenerationId(generation),
+                    all_text: None,
+                    policy: &[],
+                    delete_existing: true,
+                };
+                index
+                    .add_document(&mut index.writer().unwrap(), doc)
+                    .unwrap();
+            }
+        }
+        index.commit().unwrap();
+        let count = || index.pin_view().searcher.num_docs();
+        assert_eq!(count(), 8);
+        let one = generation_key("a", GenerationId(1));
+        for (key, left) in [(one, 6), (name_hash("a").to_vec(), 2)] {
+            let query = KeyedDocs::new(index.f_doc_key, vec![key]);
+            index.writer().unwrap().delete_query(query).unwrap();
+            index.write_epoch.fetch_add(1, Ordering::SeqCst);
+            index.commit().unwrap();
+            assert_eq!(count(), left);
+        }
     }
 
     pub(super) fn raw_search(index: &SearchIndex) -> Result<Vec<SearchHit>> {
@@ -5419,7 +6274,7 @@ mod tests {
                 .unwrap();
         }
         index.commit().unwrap();
-        let allows = |_: &str| Ok::<_, SearchError>(true);
+        let allows = |_: &str, _: &[u8]| Ok::<_, SearchError>(true);
         let check = || Ok::<_, SearchError>(());
         let prepared = std::cell::Cell::new(false);
         let prepare = || {
@@ -5549,7 +6404,7 @@ mod tests {
             .index_resource("urn:test:scope:b", "urn:test:d", Some("needle"))
             .unwrap();
         index.commit().unwrap();
-        let allows = |graph: &str| Ok::<_, SearchError>(graph == "urn:test:scope:b");
+        let allows = |graph: &str, _: &[u8]| Ok::<_, SearchError>(graph == "urn:test:scope:b");
         let hits = index
             .collect_complete(FilterQuery {
                 candidates: None,
@@ -5850,7 +6705,7 @@ mod tests {
         query: &str,
         (limit, sparse): (usize, bool),
     ) -> Vec<SearchHit> {
-        let allows = |graph: &str| {
+        let allows = |graph: &str, _: &[u8]| {
             Ok::<bool, SearchError>(!sparse || !graph.ends_with(":0") && !graph.ends_with(":3"))
         };
         let check = || Ok::<(), SearchError>(());
@@ -5986,6 +6841,23 @@ mod tests {
     }
 
     #[test]
+    fn commit_writes_segment() {
+        let dir = tempdir().unwrap();
+        // This budget would give the default writer eight threads, so up to eight segments.
+        let budget = MemoryBudget::new(1 << 30, 256 << 20).with_search_writer(120_000_000);
+        let index = SearchIndex::open_with_budget(dir.path(), budget).unwrap();
+        for position in 0..64 {
+            let subject = format!("urn:test:segment:{position}");
+            index
+                .index_resource("urn:test:segment", &subject, Some("segmentneedle"))
+                .unwrap();
+        }
+        index.commit().unwrap();
+        assert_eq!(1, index.pin_view().searcher.segment_readers().len());
+        assert_eq!(64, index.search("segmentneedle", 100).unwrap().len());
+    }
+
+    #[test]
     fn tail_winner_preserved() {
         // One writer preserves the final posting's position in the partial block.
         let budget = MemoryBudget::new(1 << 30, 256 << 20).with_search_writer(20_000_000);
@@ -6076,6 +6948,54 @@ mod tests {
         assert!(hits.iter().all(|hit| hit.graph_id != prune_graph(1)));
     }
 
+    /// Equal scores rank by key, whichever segment holds them, and few of them are unpacked.
+    #[test]
+    fn ties_match_exhaustive() {
+        // One writer keeps the documents in the same order in every run.
+        let budget = MemoryBudget::new(1 << 30, 256 << 20).with_search_writer(20_000_000);
+        let index = SearchIndex::memory_with_budget(budget).unwrap();
+        index
+            .writer()
+            .unwrap()
+            .set_merge_policy(Box::new(tantivy::indexer::NoMergePolicy));
+        for segment in 0..4 {
+            for position in 0..300 {
+                let subject = format!("urn:test:tied:{segment}:{position}");
+                // Two scores with many documents each.
+                let text = ["tied", "tied tied"][position % 2];
+                index
+                    .index_resource(&prune_graph(position), &subject, Some(text))
+                    .unwrap();
+            }
+            // A second copy of a document of an earlier segment.
+            if segment > 0 {
+                let subject = format!("urn:test:tied:0:{segment}");
+                index
+                    .seed_duplicate(&prune_graph(segment), &subject)
+                    .unwrap();
+            }
+            index.commit().unwrap();
+        }
+        assert!(index.pin_view().searcher.segment_readers().len() >= 4);
+        for limit in [1, 2, 3, 5, 7, 11, 23, 50, 299, 1_199, 2_000] {
+            for request in [(limit, false), (limit, true)] {
+                index.hooks.exhaustive.store(true, Ordering::SeqCst);
+                let oracle = prune_hits(&index, "tied", request);
+                index.hooks.exhaustive.store(false, Ordering::SeqCst);
+                let before = index.hooks.scope_decodes.load(Ordering::SeqCst);
+                let hits = prune_hits(&index, "tied", request);
+                let decoded = index.hooks.scope_decodes.load(Ordering::SeqCst) - before;
+                let order = |hits: &[SearchHit]| -> Vec<_> {
+                    let hits = hits.iter();
+                    hits.map(|hit| (hit.subject_iri.clone(), hit.score.to_bits()))
+                        .collect()
+                };
+                assert_eq!(order(&oracle), order(&hits), "{request:?}");
+                assert!(limit > 50 || decoded < 800, "{decoded} for {request:?}");
+            }
+        }
+    }
+
     #[test]
     fn duplicate_keeps_score() {
         let index = SearchIndex::open_in_memory().unwrap();
@@ -6092,6 +7012,7 @@ mod tests {
                             subject_iri: "urn:test:subject",
                             generation: DIRECT_GENERATION,
                             all_text: Some(text),
+                            policy: &[],
                             delete_existing: false,
                         },
                     )
@@ -6114,7 +7035,7 @@ mod tests {
             .map(|hit| hit.score)
             .max_by(f32::total_cmp)
             .unwrap();
-        let allows = |_: &str| Ok(true);
+        let allows = |_: &str, _: &[u8]| Ok(true);
         let hits = index
             .search_authorized(AuthorizedQuery {
                 query: "boostneedle",
@@ -6194,6 +7115,7 @@ mod tests {
                         subject_iri: "urn:test:new",
                         generation: GenerationId(2),
                         all_text: Some("newneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )
@@ -6208,10 +7130,9 @@ mod tests {
         assert_eq!(1, index.search("newneedle", 10).unwrap().len());
         {
             let writer = index.writer().unwrap();
-            writer.delete_term(Term::from_field_text(
-                index.f_generation_key,
-                &generation_key(index.index_id, graph.as_str(), DIRECT_GENERATION),
-            ));
+            let key = generation_key(graph.as_str(), DIRECT_GENERATION);
+            let old = KeyedDocs::new(index.f_doc_key, vec![key]);
+            writer.delete_query(old).unwrap();
             index.write_epoch.fetch_add(1, Ordering::SeqCst);
         }
         index.commit().unwrap();
@@ -7069,12 +7990,9 @@ mod tests {
         let search_path = dir.path().join("staged-search");
         let search = Arc::new(SearchIndex::open(&search_path).unwrap());
         assert!(search.bind_store(&store).unwrap().is_some());
-        let switched = store
-            .ensure_search_generation(&GenerationRequest {
-                index_id: search.index_id,
-                graph: graph.clone(),
-            })
-            .unwrap();
+        let graphs = std::slice::from_ref(&graph);
+        let switches = store.ensure_search_generations(search.index_id, graphs);
+        let switched = switches.unwrap().remove(0);
         search.apply_switch(&switched);
         {
             let mut writer = search.writer().unwrap();
@@ -7086,6 +8004,7 @@ mod tests {
                         subject_iri: graph.as_str(),
                         generation: switched.active.unwrap(),
                         all_text: Some("legacyneedle"),
+                        policy: &[],
                         delete_existing: true,
                     },
                 )

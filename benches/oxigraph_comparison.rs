@@ -11,7 +11,7 @@ use std::env;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use craqle::{CraqleFjallPersistMode as PersistMode, QueryOptions, QueryResults as CraqleResults};
+use craqle::{CraqlePersistMode as PersistMode, QueryOptions, QueryResults as CraqleResults};
 use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode as GraphNode, Quad, Term};
 use oxigraph::sparql::{PreparedSparqlQuery, QueryResults as OxigraphResults, SparqlEvaluator};
 use oxigraph::store::Store;

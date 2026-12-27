@@ -24,6 +24,7 @@ default = ["search"]
 search = ["dep:tantivy"]
 allocation-metrics = []
 iroh = ["irokle/iroh"]
+sqlite = ["commonstorage/sqlite"]
 shacl-core = [
     "dep:shacl",
     "dep:rudof_rdf",
@@ -35,8 +36,8 @@ shacl-core = [
 [dependencies]
 blake3 = "=1.8.9"
 chrono = { version = "0.4.46", features = ["serde"] }
-fjall = "3.1.13"
-irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "f40f2467e970a30f341604d4abb8b0bebaf919f5", features = [
+commonstorage = { git = "https://github.com/arunaengine/commonstorage", rev = "5a6b66406dfa4e3926ef43f42edf46dc8fa3007c", features = ["fjall"] }
+irokle = { git = "https://github.com/arunaengine/irokle.git", rev = "8f3259b05c4f2bd621aa1a815076065e4ab399ba", features = [
     "fjall",
 ] }
 oxrdf = { version = "0.3.6", features = ["rdf-12", "serde"] }

@@ -688,6 +688,16 @@ pub struct GraphPolicy {
 }
 
 impl GraphPolicy {
+    /// The policy as the text index keeps it beside a text.
+    pub(crate) fn index_bytes(&self) -> Vec<u8> {
+        postcard::to_allocvec(self).unwrap_or_default()
+    }
+
+    /// Reads what the text index keeps. Nobody may read a text whose policy is unknown.
+    pub(crate) fn from_index(bytes: &[u8]) -> Self {
+        postcard::from_bytes(bytes).unwrap_or_default()
+    }
+
     pub fn normalized(mut self) -> Self {
         self.permission_paths.sort();
         self.permission_paths.dedup();
