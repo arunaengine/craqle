@@ -3698,9 +3698,7 @@ impl CraqleNode {
     /// Set the hidden access policy described by `write`.
     pub fn set_policy_with(&self, auth: &dyn Authorizer, write: PolicyWrite<'_>) -> Result<()> {
         let policy = write.policy.normalized();
-        if write.durability.publishes_irokle() {
-            self.reconcile_pending(write.graph);
-        }
+        self.reconcile_pending(write.graph);
         let _write = self.lock_graph(write.graph)?;
         self.ensure_policy_action(write.graph, &policy, auth, Action::Write)?;
         if !write.durability.persists_store() {
@@ -7134,6 +7132,69 @@ mod tests {
         );
         assert!(late.is_err());
         assert_eq!(restored.graph_policy(&graph).unwrap(), policy);
+    }
+
+    /// The same for a policy that the caller has in a log of its own.
+    #[test]
+    fn logged_policy_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_irokle, restored_irokle) = (signed_irokle(152), series_irokle(152, 3));
+        let replica_irokle = signed_irokle(153);
+        let peers = [replica_irokle.peer_id()];
+        let origin = member_node(&dir.path().join("origin"), &origin_irokle, &peers);
+        let restored = member_node(&dir.path().join("restored"), &restored_irokle, &peers);
+        let graph = GraphId::new("urn:test:logged-policy");
+        let request = crate_request(&graph, "policy");
+        origin.create_crate(&writer_auth(), request).unwrap();
+        let topic = origin.irokle_topic_id(&graph).unwrap().unwrap();
+        let bring = || {
+            push_topic(&origin_irokle, &replica_irokle, topic);
+            push_topic(&replica_irokle, &restored_irokle, topic);
+        };
+        bring();
+        restored.reconcile_irokle().unwrap();
+        let policy = |public| GraphPolicy {
+            public,
+            permission_paths: Vec::new(),
+        };
+        let revoke = origin.set_graph_policy(&AllowAllAuthorizer, &graph, policy(false));
+        revoke.unwrap();
+        bring();
+        let write = PolicyWrite {
+            graph: &graph,
+            policy: policy(true),
+            durability: CraqleRequestDurability::WalAlreadyDurable,
+        };
+        assert!(restored.set_policy_with(&writer_auth(), write).is_err());
+        assert_eq!(restored.graph_policy(&graph).unwrap(), policy(false));
+    }
+
+    /// A record that Irokle takes in one frame never stops its topic.
+    #[test]
+    fn large_record_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_irokle, replica_irokle) = (signed_irokle(154), signed_irokle(155));
+        let (origin_id, replica_id) = (origin_irokle.peer_id(), replica_irokle.peer_id());
+        let origin = member_node(&dir.path().join("origin"), &origin_irokle, &[replica_id]);
+        let replica = member_node(&dir.path().join("replica"), &replica_irokle, &[origin_id]);
+        let graph = GraphId::new("urn:test:large-record");
+        let request = crate_request(&graph, "large");
+        origin.create_crate(&writer_auth(), request).unwrap();
+        let topic = origin.irokle_topic_id(&graph).unwrap().unwrap();
+        let texts = ["a", "b", "c"].map(|letter| letter.repeat(3 * 1024 * 1024));
+        let quads = texts.iter().map(|text| {
+            (
+                EncodedTerm::from_named_node(&graph.0),
+                EncodedTerm::from_named_node(&vocab::schema_keywords()),
+                keyword_object(text),
+            )
+        });
+        let quads = quads.collect();
+        let written = origin.insert_quads(&AllowAllAuthorizer, &graph, quads);
+        written.unwrap();
+        push_topic(&origin_irokle, &replica_irokle, topic);
+        replica.reconcile_irokle().unwrap();
+        assert!(texts.iter().all(|text| has_keyword(&replica, &graph, text)));
     }
 
     /// A node restored from a backup writes in another series, which counts just the same.
