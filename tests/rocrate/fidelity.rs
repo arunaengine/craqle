@@ -376,14 +376,20 @@ fn foreign_crate() -> Value {
             {
                 "@id": "ro-crate-metadata.json",
                 "@type": "CreativeWork",
-                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.1"},
+                "conformsTo": [
+                    {"@id": "https://w3id.org/ro/crate/1.1"},
+                    {"@id": "https://w3id.org/workflowhub/workflow-ro-crate/1.0"}
+                ],
                 "about": {"@id": "./"}
             },
             {
                 "@id": "./",
                 "@type": "Dataset",
-                "name": "Soil samples",
-                "description": "Samples from Gießen",
+                "name": [
+                    {"@value": "Bodenproben", "@language": "de"},
+                    {"@value": "Soil samples", "@language": "en"}
+                ],
+                "description": {"@value": "Proben aus Gießen", "@language": "de"},
                 "datePublished": "2026-07-23",
                 "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
                 "hasPart": {"@id": "images/"}

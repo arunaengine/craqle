@@ -1816,17 +1816,30 @@ impl RoCrateManager {
         )?;
         let mut document = serde_json::to_value(&rocrate)?;
         if !export.conforms
-            && let Some(metadata) = document
-                .get_mut("@graph")
-                .and_then(serde_json::Value::as_array_mut)
-                .and_then(|entries| {
-                    entries.iter_mut().find(|entry| {
-                        entry.get("@id").and_then(serde_json::Value::as_str) == Some(METADATA_ID)
-                    })
-                })
-                .and_then(serde_json::Value::as_object_mut)
+            && let Some(metadata) = graph_entry(&mut document, METADATA_ID)
         {
             metadata.remove("conformsTo");
+        }
+        // The typed model keeps one plain value of these, without its language.
+        for (id, key) in [
+            (METADATA_ID, "conformsTo"),
+            (METADATA_ID, "about"),
+            (cx.root_id(), "name"),
+            (cx.root_id(), "description"),
+            (cx.root_id(), "datePublished"),
+        ] {
+            let triples = self.export_triples(&export, id)?;
+            let stored = (triples.iter())
+                .filter(|(predicate, _)| predicate_key(predicate, &ctx) == key)
+                .map(|(_, object)| serde_json::to_value(value_from_term(object)));
+            let mut values = stored.collect::<Result<Vec<_>, _>>()?;
+            let value = match values.len() {
+                0 | 1 => values.pop(),
+                _ => Some(serde_json::Value::Array(values)),
+            };
+            if let (Some(value), Some(entry)) = (value, graph_entry(&mut document, id)) {
+                entry.insert(key.to_string(), value);
+            }
         }
         let license = EncodedTerm::from_named_node(&vocab::schema_license());
         let mut license_values = self
@@ -1840,16 +1853,7 @@ impl RoCrateManager {
             _ => Some(serde_json::Value::Array(license_values)),
         };
         let license = self.imported_license(cx, license)?;
-        if let Some(root) = document
-            .get_mut("@graph")
-            .and_then(serde_json::Value::as_array_mut)
-            .and_then(|entries| {
-                entries.iter_mut().find(|entry| {
-                    entry.get("@id").and_then(serde_json::Value::as_str) == Some(cx.root_id())
-                })
-            })
-            .and_then(serde_json::Value::as_object_mut)
-        {
+        if let Some(root) = graph_entry(&mut document, cx.root_id()) {
             match license {
                 Some(license) => drop(root.insert("license".to_string(), license)),
                 None => drop(root.remove("license")),
@@ -2172,6 +2176,17 @@ impl RoCrateManager {
 
         Ok(collected)
     }
+}
+
+/// The entry `id` of a rendered document.
+fn graph_entry<'a>(
+    document: &'a mut serde_json::Value,
+    id: &str,
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let entries = document.get_mut("@graph")?.as_array_mut()?;
+    let is_wanted =
+        |entry: &&mut serde_json::Value| entry.get("@id").is_some_and(|found| found == id);
+    entries.iter_mut().find(is_wanted)?.as_object_mut()
 }
 
 fn insert_change(
