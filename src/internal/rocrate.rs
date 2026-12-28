@@ -416,12 +416,15 @@ pub(crate) struct PropertyUpdate<'a> {
 /// and whether to pretty-print the result.
 struct ExportRender<'a> {
     page_entities: &'a [EncodedTerm],
+    /// Whether the export stands for the whole crate, so that saving it again changes nothing.
+    whole: bool,
     pretty: bool,
 }
 
 /// Inputs the view builder needs beyond the crate context.
 struct ExportView<'a> {
     page_entities: &'a [EncodedTerm],
+    whole: bool,
     ctx: &'a ContextTermMap,
     version: RoCrateVersion,
 }
@@ -984,6 +987,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &page,
+                whole: true,
                 pretty: true,
             },
         )
@@ -995,6 +999,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &[],
+                whole: false,
                 pretty: false,
             },
         )
@@ -1020,6 +1025,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &page,
+                whole: false,
                 pretty: false,
             },
         )?;
@@ -1099,6 +1105,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &page,
+                whole: false,
                 pretty: false,
             },
         )?;
@@ -1747,11 +1754,44 @@ impl RoCrateManager {
             }
             graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
         }
+        if view.whole {
+            let listed = graph.iter().map(|entity| entity.get_id().to_owned());
+            for subject_id in self.unlisted_subjects(cx, &listed.collect())? {
+                let triples = self.export_triples(export, &subject_id)?;
+                if !triples.is_empty() {
+                    graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
+                }
+            }
+        }
 
         Ok(RoCrate {
             context: default_context(view.version),
             graph,
         })
+    }
+
+    /// The visible entities that are not `listed`: the parts of a folder, and those that no other
+    /// entity names. A save would delete what a full export leaves out.
+    fn unlisted_subjects(
+        &self,
+        cx: &CrateCtx,
+        listed: &HashSet<String>,
+    ) -> Result<BTreeSet<String>, RoCrateError> {
+        let store = self.engine.store();
+        let mut unlisted = BTreeSet::new();
+        let Some(graph_tid) = cx.graph_tid else {
+            return Ok(unlisted);
+        };
+        let mut last = None;
+        store.visit_graph_quads::<crate::store::StoreError, _>(graph_tid, |quad| {
+            if last.replace(quad.subject) != Some(quad.subject) {
+                let subject = store.decode_term(quad.subject)?;
+                let id = encoded_reference_value(&subject).filter(|_| !cx.hides(&subject));
+                unlisted.extend(id.filter(|id| !listed.contains(id)));
+            }
+            Ok(())
+        })?;
+        Ok(unlisted)
     }
 
     /// Render JSON-LD with the stored raw context, or the bare default when none exists.
@@ -1769,6 +1809,7 @@ impl RoCrateManager {
             &export,
             ExportView {
                 page_entities: render.page_entities,
+                whole: render.whole,
                 ctx: &ctx,
                 version: export.version,
             },

@@ -367,3 +367,91 @@ proptest! {
         prop_assert_eq!(first, second);
     }
 }
+
+/// What people notice as missing when a crate of another program is opened and saved again.
+fn foreign_crate() -> Value {
+    json!({
+        "@context": "https://w3id.org/ro/crate/1.1/context",
+        "@graph": [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": {"@id": "https://w3id.org/ro/crate/1.1"},
+                "about": {"@id": "./"}
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": "Soil samples",
+                "description": "Samples from Gießen",
+                "datePublished": "2026-07-23",
+                "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+                "hasPart": {"@id": "images/"}
+            },
+            {
+                "@id": "images/",
+                "@type": "Dataset",
+                "name": "Images",
+                "hasPart": [{"@id": "images/a.png"}, {"@id": "images/raw/"}]
+            },
+            {"@id": "images/a.png", "@type": "File", "name": "First image"},
+            {
+                "@id": "images/raw/",
+                "@type": "Dataset",
+                "name": "Raw",
+                "hasPart": {"@id": "images/raw/b.tif"}
+            },
+            {
+                "@id": "images/raw/b.tif",
+                "@type": "File",
+                "name": "Raw image",
+                "author": {"@id": "#ada"}
+            },
+            {"@id": "#ada", "@type": "Person", "name": "Ada"},
+            {
+                "@id": "#sort",
+                "@type": "CreateAction",
+                "name": "Sorted the images",
+                "result": {"@id": "images/a.png"}
+            }
+        ]
+    })
+}
+
+#[test]
+fn export_saves_unchanged() {
+    let fixtures = [
+        "valid-1.1.json",
+        "valid-1.2.json",
+        "valid-1.3.json",
+        "array-1.3.json",
+        "bioschemas-1.3.json",
+        "custom-1.3.json",
+    ];
+    let fixtures = fixtures.map(|name| {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rocrate");
+        (
+            name,
+            std::fs::read_to_string(format!("{folder}/{name}")).unwrap(),
+        )
+    });
+    let foreign = [("foreign", foreign_crate().to_string())];
+    let mut lost = Vec::new();
+    for (name, document) in fixtures.into_iter().chain(foreign) {
+        let directory = tempfile::tempdir().unwrap();
+        let node = CraqleNode::open(directory.path()).unwrap();
+        let graph = GraphId::new("urn:test:unchanged");
+        let auth = writer_auth();
+        node.apply_rocrate_document_checked_with_policy(
+            &auth,
+            graph.clone(),
+            &document,
+            public_policy(),
+        )
+        .unwrap();
+        let exported = node.export_rocrate(&auth, &graph).unwrap();
+        let changes = node.plan_rocrate_document_checked(&auth, &graph, &exported);
+        lost.extend(changes.unwrap().into_iter().map(|change| (name, change)));
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
