@@ -2184,10 +2184,14 @@ impl RoCrateManager {
 /// Whether `context`, or one inside it, reads the values of `term` as a map, such as one from
 /// languages to texts, where an object with one value could not be read again.
 fn is_map(context: &serde_json::Value, term: &str) -> bool {
+    let has_keys = |definition: &serde_json::Value| {
+        let container = definition.get("@container").map(ToString::to_string);
+        container.is_some_and(|kind| kind.contains("@language") || kind.contains("@index"))
+    };
     match context {
         serde_json::Value::Array(contexts) => contexts.iter().any(|context| is_map(context, term)),
         serde_json::Value::Object(terms) => terms.iter().any(|(name, definition)| {
-            (name == term && definition.get("@container").is_some()) || is_map(definition, term)
+            (name == term && has_keys(definition)) || is_map(definition, term)
         }),
         _ => false,
     }

@@ -499,8 +499,11 @@ fn export_saves_unchanged() {
         )
     });
     let mut typed = foreign_crate();
-    let parts = json!({"hasPart": {"@id": "http://schema.org/hasPart", "@type": "@id"}});
-    typed["@context"] = json!([typed["@context"], parts]);
+    let terms = json!({
+        "hasPart": {"@id": "http://schema.org/hasPart", "@type": "@id"},
+        "name": {"@id": "http://schema.org/name", "@container": "@set"}
+    });
+    typed["@context"] = json!([typed["@context"], terms]);
     typed["@graph"][2]["hasPart"] = json!(["images/a.png", "images/raw/", "./scan:1/c.png"]);
     let scan = json!({"@id": "./scan:1/c.png", "@type": "File", "name": "Scan"});
     typed["@graph"].as_array_mut().unwrap().push(scan);
