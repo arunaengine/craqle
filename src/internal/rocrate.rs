@@ -1839,7 +1839,7 @@ impl RoCrateManager {
                 0 | 1 => None,
                 _ => Some(serde_json::Value::Array(values)),
             };
-            let value = value.filter(|_| !is_language_map(&context, key));
+            let value = value.filter(|_| !is_map(&context, key));
             if let (Some(value), Some(entry)) = (value, graph_entry(&mut document, id)) {
                 entry.insert(key.to_string(), value);
             }
@@ -2181,19 +2181,13 @@ impl RoCrateManager {
     }
 }
 
-/// Whether `context`, or one inside it, reads the values of `term` as a map from languages to
-/// texts, where an object with one value could not be read again.
-fn is_language_map(context: &serde_json::Value, term: &str) -> bool {
-    let is_map = |definition: &serde_json::Value| {
-        (definition.get("@container"))
-            .is_some_and(|container| container.to_string().contains("@language"))
-    };
+/// Whether `context`, or one inside it, reads the values of `term` as a map, such as one from
+/// languages to texts, where an object with one value could not be read again.
+fn is_map(context: &serde_json::Value, term: &str) -> bool {
     match context {
-        serde_json::Value::Array(contexts) => {
-            (contexts.iter()).any(|context| is_language_map(context, term))
-        }
+        serde_json::Value::Array(contexts) => contexts.iter().any(|context| is_map(context, term)),
         serde_json::Value::Object(terms) => terms.iter().any(|(name, definition)| {
-            (name == term && is_map(definition)) || is_language_map(definition, term)
+            (name == term && definition.get("@container").is_some()) || is_map(definition, term)
         }),
         _ => false,
     }
@@ -4079,12 +4073,16 @@ fn value_from_term(term: &EncodedTerm) -> EntityValue {
 fn context_value(ctx: &ContextTermMap, key: &str, term: &EncodedTerm) -> EntityValue {
     if ctx.identifier_terms.contains(key) {
         return match term.to_term() {
-            Some(Term::NamedNode(node)) => EntityValue::EntityString(
-                node.as_str()
-                    .strip_prefix("./")
-                    .unwrap_or(node.as_str())
-                    .to_string(),
-            ),
+            Some(Term::NamedNode(node)) => {
+                // With a colon in its first part, a bare path would be read as an address.
+                let bare = (node.as_str().strip_prefix("./")).filter(|bare| {
+                    !bare
+                        .split('/')
+                        .next()
+                        .is_some_and(|part| part.contains(':'))
+                });
+                EntityValue::EntityString(bare.unwrap_or(node.as_str()).to_string())
+            }
             Some(Term::BlankNode(node)) => {
                 EntityValue::EntityString(format!("_:{}", node.as_str()))
             }

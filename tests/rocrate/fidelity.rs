@@ -449,7 +449,14 @@ fn plain_values_stay() {
         "description": {"@id": "http://schema.org/description", "@container": "@language"}
     });
     let scoped = json!({"Dataset": {"@id": "http://schema.org/Dataset", "@context": map}});
-    for context in [map, scoped] {
+    let index = json!({
+        "description": {
+            "@id": "http://schema.org/description",
+            "@container": "@index",
+            "@language": "en"
+        }
+    });
+    for context in [map, scoped, index] {
         keeps_plain_values(&context);
     }
 }
@@ -491,7 +498,13 @@ fn export_saves_unchanged() {
             std::fs::read_to_string(format!("{folder}/{name}")).unwrap(),
         )
     });
-    let foreign = [("foreign", foreign_crate().to_string())];
+    let mut typed = foreign_crate();
+    let parts = json!({"hasPart": {"@id": "http://schema.org/hasPart", "@type": "@id"}});
+    typed["@context"] = json!([typed["@context"], parts]);
+    typed["@graph"][2]["hasPart"] = json!(["images/a.png", "images/raw/", "./scan:1/c.png"]);
+    let scan = json!({"@id": "./scan:1/c.png", "@type": "File", "name": "Scan"});
+    typed["@graph"].as_array_mut().unwrap().push(scan);
+    let foreign = [foreign_crate(), typed].map(|document| ("foreign", document.to_string()));
     let mut lost = Vec::new();
     for (name, document) in fixtures.into_iter().chain(foreign) {
         let (_directory, node, graph) = stored_crate(&document);
