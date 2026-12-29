@@ -473,7 +473,17 @@ fn mapped_values_stay() {
             "@context": {"name": {"@id": "http://schema.org/name", "@container": "@index"}}
         }
     });
-    for context in [languages, index, scoped] {
+    let prefixed = json!({
+        "Dataset": {"@id": "schema:Dataset", "@context": languages},
+        "File": {"@id": "schema:MediaObject", "@context": languages},
+        "title": "schema:name"
+    });
+    let vocab = json!({
+        "@vocab": "http://schema.org/",
+        "Dataset": {"@context": languages},
+        "File": {"@id": "MediaObject", "@context": languages}
+    });
+    for context in [languages, index, scoped, prefixed, vocab] {
         let mut document = foreign_crate();
         document["@context"] = json!([document["@context"], context]);
         document["@graph"][1]["description"] = json!({"de": "Proben"});
