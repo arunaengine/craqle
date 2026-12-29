@@ -416,12 +416,15 @@ pub(crate) struct PropertyUpdate<'a> {
 /// and whether to pretty-print the result.
 struct ExportRender<'a> {
     page_entities: &'a [EncodedTerm],
+    /// Whether the export stands for the whole crate, so that saving it again changes nothing.
+    whole: bool,
     pretty: bool,
 }
 
 /// Inputs the view builder needs beyond the crate context.
 struct ExportView<'a> {
     page_entities: &'a [EncodedTerm],
+    whole: bool,
     ctx: &'a ContextTermMap,
     version: RoCrateVersion,
 }
@@ -984,6 +987,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &page,
+                whole: true,
                 pretty: true,
             },
         )
@@ -995,6 +999,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &[],
+                whole: false,
                 pretty: false,
             },
         )
@@ -1020,6 +1025,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &page,
+                whole: false,
                 pretty: false,
             },
         )?;
@@ -1099,6 +1105,7 @@ impl RoCrateManager {
             &cx,
             ExportRender {
                 page_entities: &page,
+                whole: false,
                 pretty: false,
             },
         )?;
@@ -1711,9 +1718,9 @@ impl RoCrateManager {
             if triples.is_empty() {
                 continue;
             }
-            // Only artifacts that made it into the document get a link, so the
-            // root never points at an entity this export does not describe.
-            if extra.artifacts.contains(subject_id) {
+            // Only artifacts in the document get a link, so the root names nothing that is left out.
+            // A whole export has the folder that already links them.
+            if !view.whole && extra.artifacts.contains(subject_id) {
                 has_part.push(subject_id.clone());
             }
             entities.push(export_graph_entity(subject_id, &triples, view.ctx)?);
@@ -1747,11 +1754,44 @@ impl RoCrateManager {
             }
             graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
         }
+        if view.whole {
+            let listed = graph.iter().map(|entity| entity.get_id().to_owned());
+            for subject_id in self.unlisted_subjects(cx, &listed.collect())? {
+                let triples = self.export_triples(export, &subject_id)?;
+                if !triples.is_empty() {
+                    graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
+                }
+            }
+        }
 
         Ok(RoCrate {
             context: default_context(view.version),
             graph,
         })
+    }
+
+    /// The visible entities that are not `listed`: the parts of a folder, and those that no other
+    /// entity names. A save would delete what a full export leaves out.
+    fn unlisted_subjects(
+        &self,
+        cx: &CrateCtx,
+        listed: &HashSet<String>,
+    ) -> Result<BTreeSet<String>, RoCrateError> {
+        let store = self.engine.store();
+        let mut unlisted = BTreeSet::new();
+        let Some(graph_tid) = cx.graph_tid else {
+            return Ok(unlisted);
+        };
+        let mut last = None;
+        store.visit_graph_quads::<crate::store::StoreError, _>(graph_tid, |quad| {
+            if last.replace(quad.subject) != Some(quad.subject) {
+                let subject = store.decode_term(quad.subject)?;
+                let id = encoded_reference_value(&subject).filter(|_| !cx.hides(&subject));
+                unlisted.extend(id.filter(|id| !listed.contains(id)));
+            }
+            Ok(())
+        })?;
+        Ok(unlisted)
     }
 
     /// Render JSON-LD with the stored raw context, or the bare default when none exists.
@@ -1762,30 +1802,55 @@ impl RoCrateManager {
     ) -> Result<String, RoCrateError> {
         let raw_context = self.engine.store().graph_context(&cx.graph)?;
         let export = self.export_ctx(cx, raw_context.as_deref())?;
-        let ctx = ContextTermMap::from_raw(raw_context.as_deref());
+        let ctx = ContextTermMap::from_raw(raw_context.as_deref(), export.version);
         #[cfg(test)]
         tests::pause_export();
         let rocrate = self.build_export_view(
             &export,
             ExportView {
                 page_entities: render.page_entities,
+                whole: render.whole,
                 ctx: &ctx,
                 version: export.version,
             },
         )?;
         let mut document = serde_json::to_value(&rocrate)?;
         if !export.conforms
-            && let Some(metadata) = document
-                .get_mut("@graph")
-                .and_then(serde_json::Value::as_array_mut)
-                .and_then(|entries| {
-                    entries.iter_mut().find(|entry| {
-                        entry.get("@id").and_then(serde_json::Value::as_str) == Some(METADATA_ID)
-                    })
-                })
-                .and_then(serde_json::Value::as_object_mut)
+            && let Some(metadata) = graph_entry(&mut document, METADATA_ID)
         {
             metadata.remove("conformsTo");
+        }
+        // The typed model keeps one plain value of these, without its language.
+        let context = raw_context.as_deref().map(serde_json::from_str);
+        let context: serde_json::Value = context.transpose()?.unwrap_or_default();
+        for (id, key) in [
+            (METADATA_ID, "conformsTo"),
+            (cx.root_id(), "name"),
+            (cx.root_id(), "description"),
+        ] {
+            let triples = self.export_triples(&export, id)?;
+            let stored = (triples.iter())
+                .filter(|(predicate, _)| predicate_key(predicate, &ctx) == key)
+                .map(|(_, object)| serde_json::to_value(value_from_term(object)));
+            let mut values = stored.collect::<Result<Vec<_>, _>>()?;
+            let value = match values.len() {
+                1 if values[0].get("@language").is_some() => values.pop(),
+                0 | 1 => None,
+                _ => Some(serde_json::Value::Array(values)),
+            };
+            if let (Some(value), Some(entry)) = (value, graph_entry(&mut document, id)) {
+                entry.insert(key.to_string(), value);
+            }
+        }
+        // Where the context reads a map, an object is taken for one unless it stands in a list.
+        // The license comes afterwards, since it stays as the document had it.
+        let graph = (raw_context.as_deref()).filter(|raw| raw.contains("@container"));
+        let graph = graph.and_then(|_| document["@graph"].as_array_mut());
+        let entries = graph.into_iter().flatten();
+        for (key, value) in entries.filter_map(|entry| entry.as_object_mut()).flatten() {
+            if value.is_object() && has_container(&context, key) {
+                *value = serde_json::Value::Array(vec![value.take()]);
+            }
         }
         let license = EncodedTerm::from_named_node(&vocab::schema_license());
         let mut license_values = self
@@ -1799,16 +1864,7 @@ impl RoCrateManager {
             _ => Some(serde_json::Value::Array(license_values)),
         };
         let license = self.imported_license(cx, license)?;
-        if let Some(root) = document
-            .get_mut("@graph")
-            .and_then(serde_json::Value::as_array_mut)
-            .and_then(|entries| {
-                entries.iter_mut().find(|entry| {
-                    entry.get("@id").and_then(serde_json::Value::as_str) == Some(cx.root_id())
-                })
-            })
-            .and_then(serde_json::Value::as_object_mut)
-        {
+        if let Some(root) = graph_entry(&mut document, cx.root_id()) {
             match license {
                 Some(license) => drop(root.insert("license".to_string(), license)),
                 None => drop(root.remove("license")),
@@ -2131,6 +2187,32 @@ impl RoCrateManager {
 
         Ok(collected)
     }
+}
+
+/// Whether `context`, or one inside it, gives `term` a container, such as a map from languages to
+/// texts.
+fn has_container(context: &serde_json::Value, term: &str) -> bool {
+    match context {
+        serde_json::Value::Array(contexts) => {
+            (contexts.iter()).any(|context| has_container(context, term))
+        }
+        serde_json::Value::Object(terms) => terms.iter().any(|(name, definition)| {
+            (name == term && definition.get("@container").is_some())
+                || has_container(definition, term)
+        }),
+        _ => false,
+    }
+}
+
+/// The entry `id` of a rendered document.
+fn graph_entry<'a>(
+    document: &'a mut serde_json::Value,
+    id: &str,
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    let entries = document.get_mut("@graph")?.as_array_mut()?;
+    let is_wanted =
+        |entry: &&mut serde_json::Value| entry.get("@id").is_some_and(|found| found == id);
+    entries.iter_mut().find(is_wanted)?.as_object_mut()
 }
 
 fn insert_change(
@@ -3634,8 +3716,8 @@ fn export_metadata_descriptor(
         let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(object) {
-                    type_terms.push(value);
+                if let Some(node) = object.to_named_node() {
+                    type_terms.push(view.ctx.compact_type(node.as_str()));
                 }
             }
             "conformsTo" => conforms_to = Some(id_from_term(object)),
@@ -3671,8 +3753,8 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
         let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(object) {
-                    type_terms.push(value);
+                if let Some(node) = object.to_named_node() {
+                    type_terms.push(view.ctx.compact_type(node.as_str()));
                 }
             }
             "name" => name = Some(literal_string(object)?),
@@ -3728,8 +3810,8 @@ fn export_graph_entity(
         let key = predicate_key(predicate, ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(object) {
-                    type_terms.push(value);
+                if let Some(node) = object.to_named_node() {
+                    type_terms.push(ctx.compact_type(node.as_str()));
                 }
             }
             _ => {
@@ -4002,12 +4084,16 @@ fn value_from_term(term: &EncodedTerm) -> EntityValue {
 fn context_value(ctx: &ContextTermMap, key: &str, term: &EncodedTerm) -> EntityValue {
     if ctx.identifier_terms.contains(key) {
         return match term.to_term() {
-            Some(Term::NamedNode(node)) => EntityValue::EntityString(
-                node.as_str()
-                    .strip_prefix("./")
-                    .unwrap_or(node.as_str())
-                    .to_string(),
-            ),
+            Some(Term::NamedNode(node)) => {
+                // With a colon in its first part, a bare path would be read as an address.
+                let bare = (node.as_str().strip_prefix("./")).filter(|bare| {
+                    !bare
+                        .split('/')
+                        .next()
+                        .is_some_and(|part| part.contains(':'))
+                });
+                EntityValue::EntityString(bare.unwrap_or(node.as_str()).to_string())
+            }
             Some(Term::BlankNode(node)) => {
                 EntityValue::EntityString(format!("_:{}", node.as_str()))
             }
@@ -4128,12 +4214,17 @@ struct ContextTermMap {
     forward: HashMap<String, String>,
     reverse: HashMap<String, String>,
     identifier_terms: HashSet<String>,
+    /// The context that the document gets, by default that of its version.
+    context: serde_json::Value,
+    /// The names of the types written so far, by their full names.
+    types: RefCell<HashMap<String, String>>,
 }
 
 impl ContextTermMap {
-    fn from_raw(raw: Option<&str>) -> Self {
+    fn from_raw(raw: Option<&str>, version: RoCrateVersion) -> Self {
         let mut forward = HashMap::new();
         let mut identifier_terms = HashSet::new();
+        let mut context = serde_json::Value::from(version.context_url());
         if let Some(raw) = raw {
             match serde_json::from_str::<serde_json::Value>(raw) {
                 // Export path: the context was already validated and warned about
@@ -4141,6 +4232,7 @@ impl ContextTermMap {
                 Ok(value) => {
                     collect_context_terms(&value, &mut forward, false);
                     collect_identifier_terms(&value, &mut identifier_terms);
+                    context = value;
                 }
                 Err(error) => tracing::debug!(
                     %error,
@@ -4148,7 +4240,38 @@ impl ContextTermMap {
                 ),
             }
         }
-        Self::from_forward(forward, identifier_terms)
+        Self {
+            context,
+            ..Self::from_forward(forward, identifier_terms)
+        }
+    }
+
+    /// The short form of a type, if the document reads it back as the same type.
+    fn compact_type(&self, iri: &str) -> String {
+        let mut types = self.types.borrow_mut();
+        let written = types.entry(iri.to_string()).or_insert_with(|| {
+            let term = normalize_compact_term(iri);
+            match self.reads_type(&term, iri) {
+                true => term,
+                false => iri.to_string(),
+            }
+        });
+        written.clone()
+    }
+
+    /// Whether an entity with the type `term` has the type `iri` when the document is read.
+    fn reads_type(&self, term: &str, iri: &str) -> bool {
+        let mut document = serde_json::json!({
+            "@context": self.context,
+            "@id": "urn:craqle:entity",
+            "@type": term
+        });
+        inline_used_context(&mut document);
+        let quads = parse_jsonld(document.to_string().as_bytes(), None);
+        quads.is_ok_and(|quads| {
+            (quads.iter())
+                .any(|quad| matches!(&quad.object, Term::NamedNode(node) if node.as_str() == iri))
+        })
     }
 
     fn from_forward(forward: HashMap<String, String>, identifier_terms: HashSet<String>) -> Self {
@@ -4167,6 +4290,7 @@ impl ContextTermMap {
             forward,
             reverse,
             identifier_terms,
+            ..Self::default()
         }
     }
 

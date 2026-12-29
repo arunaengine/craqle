@@ -388,6 +388,8 @@ fn caches_skip_changes() {
 fn lag_stays_bounded() {
     let directory = tempfile::tempdir().unwrap();
     let node = open_node(directory.path());
+    // The search thread would catch the index up too.
+    stop_search(&node);
     let graph = GraphId::new("urn:test:lag");
     let write = |range: std::ops::Range<usize>| {
         let changes = range.map(|index| {
@@ -431,6 +433,8 @@ fn lag_stays_bounded() {
 fn receipt_awaits_index() {
     let directory = tempfile::tempdir().unwrap();
     let node = open_node(directory.path());
+    // The search thread would catch the index up too.
+    stop_search(&node);
     let [batch, other] = [1, 2].map(|author| author_batches(author, 1).remove(0));
     node.merge_batch(&other).unwrap();
     node.wait_query_index().unwrap();

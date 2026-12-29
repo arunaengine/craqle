@@ -367,3 +367,233 @@ proptest! {
         prop_assert_eq!(first, second);
     }
 }
+
+/// What people notice as missing when a crate of another program is opened and saved again.
+fn foreign_crate() -> Value {
+    json!({
+        "@context": "https://w3id.org/ro/crate/1.1/context",
+        "@graph": [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": [
+                    {"@id": "https://w3id.org/ro/crate/1.1"},
+                    {"@id": "https://w3id.org/workflowhub/workflow-ro-crate/1.0"}
+                ],
+                "about": {"@id": "./"}
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": [
+                    {"@value": "Bodenproben", "@language": "de"},
+                    {"@value": "Soil samples", "@language": "en"}
+                ],
+                "description": {"@value": "Proben aus Gießen", "@language": "de"},
+                "datePublished": "2026-07-23",
+                "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+                "mentions": {"@id": "#rules"},
+                "hasPart": {"@id": "images/"}
+            },
+            {
+                "@id": "images/",
+                "@type": "Dataset",
+                "name": "Images",
+                "hasPart": [{"@id": "images/a.png"}, {"@id": "images/raw/"}]
+            },
+            {"@id": "images/a.png", "@type": "File", "name": "First image"},
+            {
+                "@id": "images/raw/",
+                "@type": "Dataset",
+                "name": "Raw",
+                "hasPart": {"@id": "images/raw/b.tif"}
+            },
+            {
+                "@id": "images/raw/b.tif",
+                "@type": "File",
+                "name": "Raw image",
+                "author": {"@id": "#ada"}
+            },
+            {"@id": "#ada", "@type": "Person", "name": "Ada"},
+            {
+                "@id": "#rules",
+                "@type": "http://www.w3.org/ns/dx/prof#ResourceDescriptor",
+                "http://www.w3.org/ns/dx/prof#hasArtifact": {"@id": "images/a.png"}
+            },
+            {
+                "@id": "#sort",
+                "@type": ["CreateAction", "http://schema.org/Gene", "https://schema.org/Action"],
+                "name": "Sorted the images",
+                "result": {"@id": "images/a.png"}
+            }
+        ]
+    })
+}
+
+/// Imports `document` into a new store.
+fn stored_crate(document: &str) -> (tempfile::TempDir, CraqleNode, GraphId) {
+    let directory = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(directory.path()).unwrap();
+    let graph = GraphId::new("urn:test:unchanged");
+    let (auth, policy) = (writer_auth(), public_policy());
+    node.apply_rocrate_document_checked_with_policy(&auth, graph.clone(), document, policy)
+        .unwrap();
+    (directory, node, graph)
+}
+
+/// What saving the unchanged export of `document` would change.
+fn unchanged_save(document: &Value) -> (Value, Vec<String>) {
+    let (_directory, node, graph) = stored_crate(&document.to_string());
+    let exported = node.export_rocrate(&writer_auth(), &graph).unwrap();
+    let changes = node.plan_rocrate_document_checked(&writer_auth(), &graph, &exported);
+    let changes = changes.unwrap().into_iter();
+    let changes = changes.map(|change| format!("{change:?}")).collect();
+    (serde_json::from_str(&exported).unwrap(), changes)
+}
+
+// A context can read texts as a map from languages or other keys, also for some types only.
+#[test]
+fn mapped_values_stay() {
+    let languages = json!({
+        "description": {"@id": "http://schema.org/description", "@container": "@language"},
+        "license": {"@id": "http://schema.org/license", "@container": "@language"}
+    });
+    let index = json!({
+        "description": {
+            "@id": "http://schema.org/description",
+            "@container": "@index",
+            "@language": "de"
+        }
+    });
+    let scoped = json!({
+        "Dataset": {"@id": "http://schema.org/Dataset", "@context": languages},
+        "File": {"@id": "http://schema.org/MediaObject", "@context": languages},
+        "Person": {
+            "@id": "http://schema.org/Person",
+            "@context": {"name": {"@id": "http://schema.org/name", "@container": "@index"}}
+        }
+    });
+    let prefixed = json!({
+        "Dataset": {"@id": "schema:Dataset", "@context": languages},
+        "File": {"@id": "schema:MediaObject", "@context": languages},
+        "title": "schema:name"
+    });
+    let vocab = json!({
+        "@vocab": "http://schema.org/",
+        "Dataset": {"@context": languages},
+        "File": {"@id": "MediaObject", "@context": languages}
+    });
+    // Neither a later prefix nor a vocabulary changes a term that has a definition.
+    let later = json!([prefixed, {"schema": "https://schema.org/"}]);
+    let secure = json!([languages, {"@vocab": "https://schema.org/"}]);
+    for context in [languages, index, scoped, prefixed, vocab, later, secure] {
+        let mut document = foreign_crate();
+        let mut contexts = vec![document["@context"].clone()];
+        match &context {
+            Value::Array(several) => contexts.extend(several.clone()),
+            one => contexts.push(one.clone()),
+        }
+        document["@context"] = Value::Array(contexts);
+        document["@graph"][1]["description"] = json!({"de": "Proben"});
+        document["@graph"][3]["description"] = json!({"de": "Bild"});
+        if context.to_string().contains("license") {
+            document["@graph"][1]["license"] =
+                json!({"de": "Nur Forschung", "en": "Research only"});
+        }
+        let (exported, changes) = unchanged_save(&document);
+        assert_eq!(changes, Vec::<String>::new(), "{context}");
+        assert!(
+            exported
+                .to_string()
+                .contains(r#"{"@language":"de","@value":"Bild"}"#)
+        );
+    }
+}
+
+// The context of such a document says all there is about its terms.
+#[test]
+fn own_context_stays() {
+    let mut document = foreign_crate();
+    let terms = [
+        "name",
+        "description",
+        "datePublished",
+        "license",
+        "about",
+        "mentions",
+    ];
+    let types = [
+        "Dataset",
+        "CreativeWork",
+        "hasPart",
+        "author",
+        "result",
+        "CreateAction",
+    ];
+    let mut context: serde_json::Map<_, _> = (terms.iter().chain(&types))
+        .map(|term| (term.to_string(), json!(format!("http://schema.org/{term}"))))
+        .collect();
+    let conforms_to = "http://purl.org/dc/terms/conformsTo";
+    context.insert("conformsTo".to_string(), json!(conforms_to));
+    context.insert("File".to_string(), json!("http://schema.org/MediaObject"));
+    document["@context"] = Value::Object(context);
+    document["@graph"][6]["@type"] = json!("http://schema.org/Person");
+    let (exported, changes) = unchanged_save(&document);
+    assert_eq!(changes, Vec::<String>::new());
+    assert!(
+        exported
+            .to_string()
+            .contains(r#""@type":"http://schema.org/Person""#)
+    );
+}
+
+// A date with a type stays a plain text for the readers of an export.
+#[test]
+fn typed_date_plain() {
+    let mut document = foreign_crate();
+    document["@graph"][1]["datePublished"] =
+        json!({"@value": "2026-07-23", "@type": "http://www.w3.org/2001/XMLSchema#date"});
+    let (exported, _) = unchanged_save(&document);
+    assert!(
+        exported
+            .to_string()
+            .contains(r#""datePublished":"2026-07-23""#)
+    );
+}
+
+#[test]
+fn export_saves_unchanged() {
+    let fixtures = [
+        "valid-1.1.json",
+        "valid-1.2.json",
+        "valid-1.3.json",
+        "array-1.3.json",
+        "bioschemas-1.3.json",
+        "custom-1.3.json",
+    ];
+    let fixtures = fixtures.map(|name| {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rocrate");
+        (
+            name,
+            std::fs::read_to_string(format!("{folder}/{name}")).unwrap(),
+        )
+    });
+    let mut typed = foreign_crate();
+    let terms = json!({
+        "hasPart": {"@id": "http://schema.org/hasPart", "@type": "@id"},
+        "name": {"@id": "http://schema.org/name", "@container": "@set"}
+    });
+    typed["@context"] = json!([typed["@context"], terms]);
+    typed["@graph"][2]["hasPart"] = json!(["images/a.png", "images/raw/", "./scan:1/c.png"]);
+    let scan = json!({"@id": "./scan:1/c.png", "@type": "File", "name": "Scan"});
+    typed["@graph"].as_array_mut().unwrap().push(scan);
+    let foreign = [foreign_crate(), typed].map(|document| ("foreign", document.to_string()));
+    let mut lost = Vec::new();
+    for (name, document) in fixtures.into_iter().chain(foreign) {
+        let (_directory, node, graph) = stored_crate(&document);
+        let exported = node.export_rocrate(&writer_auth(), &graph).unwrap();
+        let changes = node.plan_rocrate_document_checked(&writer_auth(), &graph, &exported);
+        lost.extend(changes.unwrap().into_iter().map(|change| (name, change)));
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
