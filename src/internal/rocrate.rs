@@ -1723,7 +1723,7 @@ impl RoCrateManager {
             if !view.whole && extra.artifacts.contains(subject_id) {
                 has_part.push(subject_id.clone());
             }
-            entities.push(export_graph_entity(subject_id, &triples, view.ctx)?);
+            entities.push(export_graph_entity(subject_id, &triples, view.ctx, false)?);
         }
 
         let root = export_root_entity(RootExportView {
@@ -1752,14 +1752,14 @@ impl RoCrateManager {
             if triples.is_empty() {
                 continue;
             }
-            graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
+            graph.push(export_graph_entity(&subject_id, &triples, view.ctx, true)?);
         }
         if view.whole {
             let listed = graph.iter().map(|entity| entity.get_id().to_owned());
             for subject_id in self.unlisted_subjects(cx, &listed.collect())? {
                 let triples = self.export_triples(export, &subject_id)?;
                 if !triples.is_empty() {
-                    graph.push(export_graph_entity(&subject_id, &triples, view.ctx)?);
+                    graph.push(export_graph_entity(&subject_id, &triples, view.ctx, false)?);
                 }
             }
         }
@@ -3717,7 +3717,7 @@ fn export_metadata_descriptor(
         match key.as_str() {
             "type" | "@type" => {
                 if let Some(node) = object.to_named_node() {
-                    type_terms.push(view.ctx.compact_type(node.as_str()));
+                    type_terms.push(view.ctx.compact_type(node.as_str(), false));
                 }
             }
             "conformsTo" => conforms_to = Some(id_from_term(object)),
@@ -3754,7 +3754,7 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
         match key.as_str() {
             "type" | "@type" => {
                 if let Some(node) = object.to_named_node() {
-                    type_terms.push(view.ctx.compact_type(node.as_str()));
+                    type_terms.push(view.ctx.compact_type(node.as_str(), false));
                 }
             }
             "name" => name = Some(literal_string(object)?),
@@ -3796,10 +3796,12 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
     })
 }
 
+/// `is_part` tells that the root links the entity, so its type can become that of a file.
 fn export_graph_entity(
     subject_id: &str,
     triples: &[SubjectPair],
     ctx: &ContextTermMap,
+    is_part: bool,
 ) -> Result<GraphVector, RoCrateError> {
     let mut type_terms = Vec::new();
     let mut dynamic = HashMap::new();
@@ -3811,7 +3813,7 @@ fn export_graph_entity(
         match key.as_str() {
             "type" | "@type" => {
                 if let Some(node) = object.to_named_node() {
-                    type_terms.push(ctx.compact_type(node.as_str()));
+                    type_terms.push(ctx.compact_type(node.as_str(), is_part));
                 }
             }
             _ => {
@@ -4216,8 +4218,8 @@ struct ContextTermMap {
     identifier_terms: HashSet<String>,
     /// The context that the document gets, by default that of its version.
     context: serde_json::Value,
-    /// The names of the types written so far, by their full names.
-    types: RefCell<HashMap<String, String>>,
+    /// The names of the types written so far, by their full names and whether a part has them.
+    types: RefCell<HashMap<(String, bool), String>>,
 }
 
 impl ContextTermMap {
@@ -4246,12 +4248,17 @@ impl ContextTermMap {
         }
     }
 
-    /// The short form of a type, if the document reads it back as the same type.
-    fn compact_type(&self, iri: &str) -> String {
+    /// The short form of a type, if the document reads it back as the same type. That of a part can
+    /// also become what RO-Crate means by it: older data has names such as `http://schema.org/File`.
+    fn compact_type(&self, iri: &str, is_part: bool) -> String {
         let mut types = self.types.borrow_mut();
-        let written = types.entry(iri.to_string()).or_insert_with(|| {
+        let written = types.entry((iri.to_string(), is_part)).or_insert_with(|| {
             let term = normalize_compact_term(iri);
-            match self.reads_type(&term, iri) {
+            let is_known = self.reads_type(&term, iri)
+                || (is_part
+                    && meant_types(iri, &term).any(|meant| self.reads_type(&term, meant))
+                    && !has_scope(&self.context, &term));
+            match is_known {
                 true => term,
                 false => iri.to_string(),
             }
@@ -4307,6 +4314,25 @@ impl ContextTermMap {
             return iri.to_string();
         }
         builtin
+    }
+}
+
+/// What the built-in contexts mean by `term`, if `iri` is the name that older data has for it.
+fn meant_types<'a>(iri: &str, term: &'a str) -> impl Iterator<Item = &'static str> + use<'a> {
+    let is_older = iri.starts_with("http://schema.org/");
+    let contexts = CONTEXT_TERMS.values().filter(move |_| is_older);
+    contexts.filter_map(move |terms| terms.get(term)?.as_str())
+}
+
+/// Whether `context` reads the properties of entities with the type `term` in another way.
+fn has_scope(context: &serde_json::Value, term: &str) -> bool {
+    match context {
+        serde_json::Value::Array(contexts) => {
+            (contexts.iter()).any(|context| has_scope(context, term))
+        }
+        context => {
+            (context.get(term)).is_some_and(|definition| definition.get("@context").is_some())
+        }
     }
 }
 

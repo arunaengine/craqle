@@ -392,7 +392,7 @@ fn foreign_crate() -> Value {
                 "description": {"@value": "Proben aus Gießen", "@language": "de"},
                 "datePublished": "2026-07-23",
                 "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
-                "mentions": {"@id": "#rules"},
+                "mentions": [{"@id": "#rules"}, {"@id": "https://example.org/soil"}],
                 "hasPart": {"@id": "images/"}
             },
             {
@@ -416,13 +416,23 @@ fn foreign_crate() -> Value {
             },
             {"@id": "#ada", "@type": "Person", "name": "Ada"},
             {
+                "@id": "https://example.org/soil",
+                "@type": "https://schema.org/Dataset",
+                "name": "Soil data of another group"
+            },
+            {
                 "@id": "#rules",
                 "@type": "http://www.w3.org/ns/dx/prof#ResourceDescriptor",
                 "http://www.w3.org/ns/dx/prof#hasArtifact": {"@id": "images/a.png"}
             },
             {
                 "@id": "#sort",
-                "@type": ["CreateAction", "http://schema.org/Gene", "https://schema.org/Action"],
+                "@type": [
+                    "CreateAction",
+                    "http://schema.org/Gene",
+                    "https://schema.org/Action",
+                    "http://www.w3.org/2000/01/rdf-schema#Class"
+                ],
                 "name": "Sorted the images",
                 "result": {"@id": "images/a.png"}
             }
@@ -545,6 +555,48 @@ fn own_context_stays() {
             .to_string()
             .contains(r#""@type":"http://schema.org/Person""#)
     );
+}
+
+// Earlier releases stored the word `File` as a name that nobody else knows. Readers of an export
+// find the short form of it, unless the context gives the word a meaning or properties of its own.
+#[test]
+fn known_types_short() {
+    let mut document = foreign_crate();
+    let older = "http://schema.org/File";
+    let table = json!({"@id": "table.csv", "@type": older, "name": "Table"});
+    let mentioned = json!({"@id": "https://example.org/a.pdf", "@type": older, "name": "Paper"});
+    document["@graph"]
+        .as_array_mut()
+        .unwrap()
+        .extend([table, mentioned]);
+    let root = document["@graph"][1].as_object_mut().unwrap();
+    root.insert(
+        "hasPart".into(),
+        json!([{"@id": "images/"}, {"@id": "table.csv"}]),
+    );
+    root.insert(
+        "mentions".into(),
+        json!({"@id": "https://example.org/a.pdf"}),
+    );
+    let types = |document: &Value| {
+        let (exported, changes) = unchanged_save(document);
+        let entries = exported["@graph"].as_array().unwrap().clone();
+        let found = |id: &str| {
+            let entry = entries.iter().find(|entry| entry["@id"] == id).unwrap();
+            entry["@type"].clone()
+        };
+        let found = [found("./table.csv"), found("https://example.org/a.pdf")];
+        (found, changes.len())
+    };
+    // Saving gives the file the right type. One that is only mentioned is no part of the dataset.
+    assert_eq!(types(&document), ([json!("File"), json!(older)], 2));
+    let title = json!({"name": "http://purl.org/dc/terms/title"});
+    let scoped = json!({"File": {"@id": "http://schema.org/MediaObject", "@context": title}});
+    let context = document["@context"].take();
+    for own in [json!({"File": "http://example.org/File"}), scoped] {
+        document["@context"] = json!([context, own]);
+        assert_eq!(types(&document), ([json!(older), json!(older)], 0));
+    }
 }
 
 // A date with a type stays a plain text for the readers of an export.
