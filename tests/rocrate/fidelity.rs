@@ -441,44 +441,101 @@ fn stored_crate(document: &str) -> (tempfile::TempDir, CraqleNode, GraphId) {
     (directory, node, graph)
 }
 
-// A context can read texts as a map from languages, which no single value can stand for. And a date
-// with a type stays a plain text for the readers of an export.
+/// What saving the unchanged export of `document` would change.
+fn unchanged_save(document: &Value) -> (Value, Vec<String>) {
+    let (_directory, node, graph) = stored_crate(&document.to_string());
+    let exported = node.export_rocrate(&writer_auth(), &graph).unwrap();
+    let changes = node.plan_rocrate_document_checked(&writer_auth(), &graph, &exported);
+    let changes = changes.unwrap().into_iter();
+    let changes = changes.map(|change| format!("{change:?}")).collect();
+    (serde_json::from_str(&exported).unwrap(), changes)
+}
+
+// A context can read texts as a map from languages or other keys, also for some types only.
 #[test]
-fn plain_values_stay() {
-    let map = json!({
+fn mapped_values_stay() {
+    let languages = json!({
         "description": {"@id": "http://schema.org/description", "@container": "@language"}
     });
-    let scoped = json!({"Dataset": {"@id": "http://schema.org/Dataset", "@context": map}});
     let index = json!({
         "description": {
             "@id": "http://schema.org/description",
             "@container": "@index",
-            "@language": "en"
+            "@language": "de"
         }
     });
-    for context in [map, scoped, index] {
-        keeps_plain_values(&context);
+    let scoped = json!({
+        "Dataset": {"@id": "http://schema.org/Dataset", "@context": languages},
+        "File": {"@id": "http://schema.org/MediaObject", "@context": languages},
+        "Person": {
+            "@id": "http://schema.org/Person",
+            "@context": {"name": {"@id": "http://schema.org/name", "@container": "@index"}}
+        }
+    });
+    for context in [languages, index, scoped] {
+        let mut document = foreign_crate();
+        document["@context"] = json!([document["@context"], context]);
+        document["@graph"][1]["description"] = json!({"de": "Proben"});
+        document["@graph"][3]["description"] = json!({"de": "Bild"});
+        let (exported, changes) = unchanged_save(&document);
+        assert_eq!(changes, Vec::<String>::new(), "{context}");
+        assert!(
+            exported
+                .to_string()
+                .contains(r#"{"@language":"de","@value":"Bild"}"#)
+        );
     }
 }
 
-fn keeps_plain_values(context: &Value) {
+// The context of such a document says all there is about its terms.
+#[test]
+fn own_context_stays() {
     let mut document = foreign_crate();
-    document["@context"] = json!([document["@context"], context]);
-    let root = document["@graph"][1].as_object_mut().unwrap();
-    root.insert("description".to_string(), json!({"de": "Proben"}));
-    let date = json!({"@value": "2026-07-23", "@type": "http://www.w3.org/2001/XMLSchema#date"});
-    root.insert("datePublished".to_string(), date);
-    let (_directory, node, graph) = stored_crate(&document.to_string());
-    let exported = node.export_rocrate(&writer_auth(), &graph).unwrap();
-    let read: Value = serde_json::from_str(&exported).unwrap();
-    let mut entries = read["@graph"].as_array().unwrap().iter();
-    let root = entries
-        .find(|entry| entry["@id"] == graph.as_str())
-        .unwrap();
-    assert_eq!(root["description"], "Proben");
-    assert_eq!(root["datePublished"], "2026-07-23");
-    node.plan_rocrate_document_checked(&writer_auth(), &graph, &exported)
-        .unwrap();
+    let terms = [
+        "name",
+        "description",
+        "datePublished",
+        "license",
+        "about",
+        "mentions",
+    ];
+    let types = [
+        "Dataset",
+        "CreativeWork",
+        "hasPart",
+        "author",
+        "result",
+        "CreateAction",
+    ];
+    let mut context: serde_json::Map<_, _> = (terms.iter().chain(&types))
+        .map(|term| (term.to_string(), json!(format!("http://schema.org/{term}"))))
+        .collect();
+    let conforms_to = "http://purl.org/dc/terms/conformsTo";
+    context.insert("conformsTo".to_string(), json!(conforms_to));
+    context.insert("File".to_string(), json!("http://schema.org/MediaObject"));
+    document["@context"] = Value::Object(context);
+    document["@graph"][6]["@type"] = json!("http://schema.org/Person");
+    let (exported, changes) = unchanged_save(&document);
+    assert_eq!(changes, Vec::<String>::new());
+    assert!(
+        exported
+            .to_string()
+            .contains(r#""@type":"http://schema.org/Person""#)
+    );
+}
+
+// A date with a type stays a plain text for the readers of an export.
+#[test]
+fn typed_date_plain() {
+    let mut document = foreign_crate();
+    document["@graph"][1]["datePublished"] =
+        json!({"@value": "2026-07-23", "@type": "http://www.w3.org/2001/XMLSchema#date"});
+    let (exported, _) = unchanged_save(&document);
+    assert!(
+        exported
+            .to_string()
+            .contains(r#""datePublished":"2026-07-23""#)
+    );
 }
 
 #[test]

@@ -1839,7 +1839,6 @@ impl RoCrateManager {
                 0 | 1 => None,
                 _ => Some(serde_json::Value::Array(values)),
             };
-            let value = value.filter(|_| !is_map(&context, key));
             if let (Some(value), Some(entry)) = (value, graph_entry(&mut document, id)) {
                 entry.insert(key.to_string(), value);
             }
@@ -1860,6 +1859,15 @@ impl RoCrateManager {
             match license {
                 Some(license) => drop(root.insert("license".to_string(), license)),
                 None => drop(root.remove("license")),
+            }
+        }
+        // Where the context reads a map, an object is taken for one unless it stands in a list.
+        let graph = (raw_context.as_deref()).filter(|raw| raw.contains("@container"));
+        let graph = graph.and_then(|_| document["@graph"].as_array_mut());
+        let entries = graph.into_iter().flatten();
+        for (key, value) in entries.filter_map(|entry| entry.as_object_mut()).flatten() {
+            if value.is_object() && has_container(&context, key) {
+                *value = serde_json::Value::Array(vec![value.take()]);
             }
         }
         match raw_context {
@@ -2181,17 +2189,16 @@ impl RoCrateManager {
     }
 }
 
-/// Whether `context`, or one inside it, reads the values of `term` as a map, such as one from
-/// languages to texts, where an object with one value could not be read again.
-fn is_map(context: &serde_json::Value, term: &str) -> bool {
-    let has_keys = |definition: &serde_json::Value| {
-        let container = definition.get("@container").map(ToString::to_string);
-        container.is_some_and(|kind| kind.contains("@language") || kind.contains("@index"))
-    };
+/// Whether `context`, or one inside it, gives `term` a container, such as a map from languages to
+/// texts.
+fn has_container(context: &serde_json::Value, term: &str) -> bool {
     match context {
-        serde_json::Value::Array(contexts) => contexts.iter().any(|context| is_map(context, term)),
+        serde_json::Value::Array(contexts) => {
+            (contexts.iter()).any(|context| has_container(context, term))
+        }
         serde_json::Value::Object(terms) => terms.iter().any(|(name, definition)| {
-            (name == term && has_keys(definition)) || is_map(definition, term)
+            (name == term && definition.get("@container").is_some())
+                || has_container(definition, term)
         }),
         _ => false,
     }
@@ -4207,7 +4214,7 @@ struct ContextTermMap {
     forward: HashMap<String, String>,
     reverse: HashMap<String, String>,
     identifier_terms: HashSet<String>,
-    /// The built-in contexts that the document names, or that of its version.
+    /// The built-in contexts that the document names. Without a context it gets that of its version.
     built_in: Vec<&'static serde_json::Map<String, serde_json::Value>>,
 }
 
@@ -4229,15 +4236,12 @@ impl ContextTermMap {
                 ),
             }
         }
-        let named = CONTEXT_TERMS
-            .iter()
-            .filter(|(url, _)| raw.is_some_and(|raw| raw.contains(**url)));
-        let mut built_in: Vec<_> = named.map(|(_, terms)| terms).collect();
-        if built_in.is_empty() {
-            built_in.extend(CONTEXT_TERMS.get(version.context_url()));
-        }
+        let named = CONTEXT_TERMS.iter().filter(|(url, _)| match raw {
+            Some(raw) => raw.contains(**url),
+            None => **url == version.context_url(),
+        });
         Self {
-            built_in,
+            built_in: named.map(|(_, terms)| terms).collect(),
             ..Self::from_forward(forward, identifier_terms)
         }
     }
