@@ -562,21 +562,40 @@ fn own_context_stays() {
 #[test]
 fn known_types_short() {
     let mut document = foreign_crate();
-    document["@graph"][3]["@type"] = json!("http://schema.org/File");
-    let kind_of = |document: &Value| {
-        let (exported, _) = unchanged_save(document);
+    let older = "http://schema.org/File";
+    let table = json!({"@id": "table.csv", "@type": older, "name": "Table"});
+    let mentioned = json!({"@id": "https://example.org/a.pdf", "@type": older, "name": "Paper"});
+    document["@graph"]
+        .as_array_mut()
+        .unwrap()
+        .extend([table, mentioned]);
+    let root = document["@graph"][1].as_object_mut().unwrap();
+    root.insert(
+        "hasPart".into(),
+        json!([{"@id": "images/"}, {"@id": "table.csv"}]),
+    );
+    root.insert(
+        "mentions".into(),
+        json!({"@id": "https://example.org/a.pdf"}),
+    );
+    let types = |document: &Value| {
+        let (exported, changes) = unchanged_save(document);
         let entries = exported["@graph"].as_array().unwrap().clone();
-        let mut entries = entries.into_iter();
-        let file = entries.find(|entry| entry["@id"] == "./images/a.png");
-        file.unwrap()["@type"].clone()
+        let found = |id: &str| {
+            let entry = entries.iter().find(|entry| entry["@id"] == id).unwrap();
+            entry["@type"].clone()
+        };
+        let found = [found("./table.csv"), found("https://example.org/a.pdf")];
+        (found, changes.len())
     };
-    assert_eq!(kind_of(&document), "File");
+    // Saving gives the file the right type. One that is only mentioned is no part of the dataset.
+    assert_eq!(types(&document), ([json!("File"), json!(older)], 2));
     let title = json!({"name": "http://purl.org/dc/terms/title"});
     let scoped = json!({"File": {"@id": "http://schema.org/MediaObject", "@context": title}});
     let context = document["@context"].take();
     for own in [json!({"File": "http://example.org/File"}), scoped] {
         document["@context"] = json!([context, own]);
-        assert_eq!(kind_of(&document), "http://schema.org/File");
+        assert_eq!(types(&document), ([json!(older), json!(older)], 0));
     }
 }
 
