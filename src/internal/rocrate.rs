@@ -4215,17 +4215,17 @@ struct ContextTermMap {
     forward: HashMap<String, String>,
     reverse: HashMap<String, String>,
     identifier_terms: HashSet<String>,
-    /// The built-in contexts that the document names. Without a context it gets that of its version.
-    built_in: Vec<&'static serde_json::Map<String, serde_json::Value>>,
-    /// What the document puts before a term without a definition.
-    vocab: Option<String>,
+    /// The context that the document gets, by default that of its version.
+    context: serde_json::Value,
+    /// The names of the types written so far, by their full names.
+    types: RefCell<HashMap<String, String>>,
 }
 
 impl ContextTermMap {
     fn from_raw(raw: Option<&str>, version: RoCrateVersion) -> Self {
         let mut forward = HashMap::new();
         let mut identifier_terms = HashSet::new();
-        let mut vocab = None;
+        let mut context = serde_json::Value::from(version.context_url());
         if let Some(raw) = raw {
             match serde_json::from_str::<serde_json::Value>(raw) {
                 // Export path: the context was already validated and warned about
@@ -4233,7 +4233,7 @@ impl ContextTermMap {
                 Ok(value) => {
                     collect_context_terms(&value, &mut forward, false);
                     collect_identifier_terms(&value, &mut identifier_terms);
-                    vocab = last_vocab(&value);
+                    context = value;
                 }
                 Err(error) => tracing::debug!(
                     %error,
@@ -4241,47 +4241,38 @@ impl ContextTermMap {
                 ),
             }
         }
-        let named = CONTEXT_TERMS.iter().filter(|(url, _)| match raw {
-            Some(raw) => raw.contains(**url),
-            None => **url == version.context_url(),
-        });
         Self {
-            built_in: named.map(|(_, terms)| terms).collect(),
-            vocab,
+            context,
             ..Self::from_forward(forward, identifier_terms)
         }
     }
 
     /// The short form of a type, if the document reads it back as the same type.
     fn compact_type(&self, iri: &str) -> String {
-        let term = normalize_compact_term(iri);
-        let is_same = match self.forward.get(&term) {
-            Some(mapped) => self.full_name(mapped) == iri,
-            None => {
-                self.built_in_names(&term).any(|mapped| mapped == iri)
-                    || (self.vocab.is_some() && self.full_name(&term) == iri)
+        let mut types = self.types.borrow_mut();
+        let written = types.entry(iri.to_string()).or_insert_with(|| {
+            let term = normalize_compact_term(iri);
+            match self.reads_type(&term, iri) {
+                true => term,
+                false => iri.to_string(),
             }
-        };
-        if is_same { term } else { iri.to_string() }
+        });
+        written.clone()
     }
 
-    /// The full form of a name in a definition, which may have a prefix or stand behind `@vocab`.
-    fn full_name(&self, name: &str) -> String {
-        let base = match name.split_once(':') {
-            Some((_, local)) if local.starts_with("//") => None,
-            Some((prefix, local)) => (self.forward.get(prefix).map(String::as_str))
-                .or_else(|| self.built_in_names(prefix).next())
-                .map(|base| (base, local)),
-            None => self.vocab.as_deref().map(|vocab| (vocab, name)),
-        };
-        base.map_or_else(
-            || name.to_string(),
-            |(base, local)| format!("{base}{local}"),
-        )
-    }
-
-    fn built_in_names<'a>(&'a self, term: &'a str) -> impl Iterator<Item = &'a str> {
-        (self.built_in.iter()).filter_map(move |terms| terms.get(term)?.as_str())
+    /// Whether an entity with the type `term` has the type `iri` when the document is read.
+    fn reads_type(&self, term: &str, iri: &str) -> bool {
+        let mut document = serde_json::json!({
+            "@context": self.context,
+            "@id": "urn:craqle:entity",
+            "@type": term
+        });
+        inline_used_context(&mut document);
+        let quads = parse_jsonld(document.to_string().as_bytes(), None);
+        quads.is_ok_and(|quads| {
+            (quads.iter())
+                .any(|quad| matches!(&quad.object, Term::NamedNode(node) if node.as_str() == iri))
+        })
     }
 
     fn from_forward(forward: HashMap<String, String>, identifier_terms: HashSet<String>) -> Self {
@@ -4317,14 +4308,6 @@ impl ContextTermMap {
             return iri.to_string();
         }
         builtin
-    }
-}
-
-/// The last `@vocab` of `context`, which counts for all terms.
-fn last_vocab(context: &serde_json::Value) -> Option<String> {
-    match context {
-        serde_json::Value::Array(contexts) => contexts.iter().rev().find_map(last_vocab),
-        context => context.get("@vocab")?.as_str().map(str::to_string),
     }
 }
 

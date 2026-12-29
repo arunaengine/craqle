@@ -483,9 +483,17 @@ fn mapped_values_stay() {
         "Dataset": {"@context": languages},
         "File": {"@id": "MediaObject", "@context": languages}
     });
-    for context in [languages, index, scoped, prefixed, vocab] {
+    // Neither a later prefix nor a vocabulary changes a term that has a definition.
+    let later = json!([prefixed, {"schema": "https://schema.org/"}]);
+    let secure = json!([languages, {"@vocab": "https://schema.org/"}]);
+    for context in [languages, index, scoped, prefixed, vocab, later, secure] {
         let mut document = foreign_crate();
-        document["@context"] = json!([document["@context"], context]);
+        let mut contexts = vec![document["@context"].clone()];
+        match &context {
+            Value::Array(several) => contexts.extend(several.clone()),
+            one => contexts.push(one.clone()),
+        }
+        document["@context"] = Value::Array(contexts);
         document["@graph"][1]["description"] = json!({"de": "Proben"});
         document["@graph"][3]["description"] = json!({"de": "Bild"});
         if context.to_string().contains("license") {
