@@ -422,7 +422,11 @@ fn foreign_crate() -> Value {
             },
             {
                 "@id": "#sort",
-                "@type": ["CreateAction", "http://schema.org/Gene"],
+                "@type": [
+                    "CreateAction",
+                    "http://schema.org/Gene",
+                    "http://www.w3.org/2000/01/rdf-schema#Class"
+                ],
                 "name": "Sorted the images",
                 "result": {"@id": "images/a.png"}
             }
@@ -562,9 +566,13 @@ fn known_types_short() {
         [found("./images/a.png"), found("#sort")]
     };
     assert_eq!(types(&document), ["File", "CreateAction"]);
-    let own = json!({"File": "http://example.org/File"});
-    document["@context"] = json!([document["@context"], own]);
-    assert_eq!(types(&document), ["http://schema.org/File", "CreateAction"]);
+    let title = json!({"name": "http://purl.org/dc/terms/title"});
+    let scoped = json!({"File": {"@id": "http://schema.org/MediaObject", "@context": title}});
+    let context = document["@context"].take();
+    for own in [json!({"File": "http://example.org/File"}), scoped] {
+        document["@context"] = json!([context, own]);
+        assert_eq!(types(&document), ["http://schema.org/File", "CreateAction"]);
+    }
 }
 
 // A date with a type stays a plain text for the readers of an export.

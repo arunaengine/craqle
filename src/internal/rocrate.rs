@@ -4252,10 +4252,10 @@ impl ContextTermMap {
         let mut types = self.types.borrow_mut();
         let written = types.entry(iri.to_string()).or_insert_with(|| {
             let term = normalize_compact_term(iri);
-            let mut meant = CONTEXT_TERMS
-                .values()
-                .filter_map(|terms| terms.get(&term)?.as_str());
-            match self.reads_type(&term, iri) || meant.any(|iri| self.reads_type(&term, iri)) {
+            let is_known = self.reads_type(&term, iri)
+                || (meant_types(iri, &term).any(|meant| self.reads_type(&term, meant))
+                    && !has_scope(&self.context, &term));
+            match is_known {
                 true => term,
                 false => iri.to_string(),
             }
@@ -4311,6 +4311,25 @@ impl ContextTermMap {
             return iri.to_string();
         }
         builtin
+    }
+}
+
+/// What the built-in contexts mean by `term`, the short form of the schema.org name `iri`.
+fn meant_types<'a>(iri: &str, term: &'a str) -> impl Iterator<Item = &'static str> + use<'a> {
+    let is_schema = iri.starts_with("http://schema.org/") || iri.starts_with("https://schema.org/");
+    let contexts = CONTEXT_TERMS.values().filter(move |_| is_schema);
+    contexts.filter_map(move |terms| terms.get(term)?.as_str())
+}
+
+/// Whether `context` reads the properties of entities with the type `term` in another way.
+fn has_scope(context: &serde_json::Value, term: &str) -> bool {
+    match context {
+        serde_json::Value::Array(contexts) => {
+            (contexts.iter()).any(|context| has_scope(context, term))
+        }
+        context => {
+            (context.get(term)).is_some_and(|definition| definition.get("@context").is_some())
+        }
     }
 }
 
