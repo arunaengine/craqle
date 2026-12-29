@@ -1718,8 +1718,7 @@ impl RoCrateManager {
             if triples.is_empty() {
                 continue;
             }
-            // Only artifacts that made it into the document get a link, so the
-            // root never points at an entity this export does not describe.
+            // Only artifacts in the document get a link, so the root names nothing that is left out.
             // A whole export has the folder that already links them.
             if !view.whole && extra.artifacts.contains(subject_id) {
                 has_part.push(subject_id.clone());
