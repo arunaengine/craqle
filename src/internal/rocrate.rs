@@ -4314,10 +4314,10 @@ impl ContextTermMap {
     }
 }
 
-/// What the built-in contexts mean by `term`, the short form of the schema.org name `iri`.
+/// What the built-in contexts mean by `term`, if `iri` is the name that older data has for it.
 fn meant_types<'a>(iri: &str, term: &'a str) -> impl Iterator<Item = &'static str> + use<'a> {
-    let is_schema = iri.starts_with("http://schema.org/") || iri.starts_with("https://schema.org/");
-    let contexts = CONTEXT_TERMS.values().filter(move |_| is_schema);
+    let is_older = iri.starts_with("http://schema.org/");
+    let contexts = CONTEXT_TERMS.values().filter(move |_| is_older);
     contexts.filter_map(move |terms| terms.get(term)?.as_str())
 }
 

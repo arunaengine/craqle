@@ -392,7 +392,7 @@ fn foreign_crate() -> Value {
                 "description": {"@value": "Proben aus Gießen", "@language": "de"},
                 "datePublished": "2026-07-23",
                 "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
-                "mentions": {"@id": "#rules"},
+                "mentions": [{"@id": "#rules"}, {"@id": "https://example.org/soil"}],
                 "hasPart": {"@id": "images/"}
             },
             {
@@ -416,6 +416,11 @@ fn foreign_crate() -> Value {
             },
             {"@id": "#ada", "@type": "Person", "name": "Ada"},
             {
+                "@id": "https://example.org/soil",
+                "@type": "https://schema.org/Dataset",
+                "name": "Soil data of another group"
+            },
+            {
                 "@id": "#rules",
                 "@type": "http://www.w3.org/ns/dx/prof#ResourceDescriptor",
                 "http://www.w3.org/ns/dx/prof#hasArtifact": {"@id": "images/a.png"}
@@ -425,6 +430,7 @@ fn foreign_crate() -> Value {
                 "@type": [
                     "CreateAction",
                     "http://schema.org/Gene",
+                    "https://schema.org/Action",
                     "http://www.w3.org/2000/01/rdf-schema#Class"
                 ],
                 "name": "Sorted the images",
@@ -552,26 +558,25 @@ fn own_context_stays() {
 }
 
 // Earlier releases stored the word `File` as a name that nobody else knows. Readers of an export
-// find the short form of it, and of the secure names of schema.org, unless the context redefines it.
+// find the short form of it, unless the context gives the word a meaning or properties of its own.
 #[test]
 fn known_types_short() {
     let mut document = foreign_crate();
     document["@graph"][3]["@type"] = json!("http://schema.org/File");
-    document["@graph"][8]["@type"] = json!("https://schema.org/CreateAction");
-    let types = |document: &Value| {
+    let kind_of = |document: &Value| {
         let (exported, _) = unchanged_save(document);
         let entries = exported["@graph"].as_array().unwrap().clone();
-        let found =
-            |id: &str| entries.iter().find(|entry| entry["@id"] == id).unwrap()["@type"].clone();
-        [found("./images/a.png"), found("#sort")]
+        let mut entries = entries.into_iter();
+        let file = entries.find(|entry| entry["@id"] == "./images/a.png");
+        file.unwrap()["@type"].clone()
     };
-    assert_eq!(types(&document), ["File", "CreateAction"]);
+    assert_eq!(kind_of(&document), "File");
     let title = json!({"name": "http://purl.org/dc/terms/title"});
     let scoped = json!({"File": {"@id": "http://schema.org/MediaObject", "@context": title}});
     let context = document["@context"].take();
     for own in [json!({"File": "http://example.org/File"}), scoped] {
         document["@context"] = json!([context, own]);
-        assert_eq!(types(&document), ["http://schema.org/File", "CreateAction"]);
+        assert_eq!(kind_of(&document), "http://schema.org/File");
     }
 }
 
