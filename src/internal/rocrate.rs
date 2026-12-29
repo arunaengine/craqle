@@ -1803,7 +1803,7 @@ impl RoCrateManager {
     ) -> Result<String, RoCrateError> {
         let raw_context = self.engine.store().graph_context(&cx.graph)?;
         let export = self.export_ctx(cx, raw_context.as_deref())?;
-        let ctx = ContextTermMap::from_raw(raw_context.as_deref());
+        let ctx = ContextTermMap::from_raw(raw_context.as_deref(), export.version);
         #[cfg(test)]
         tests::pause_export();
         let rocrate = self.build_export_view(
@@ -3705,8 +3705,8 @@ fn export_metadata_descriptor(
         let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(object) {
-                    type_terms.push(value);
+                if let Some(node) = object.to_named_node() {
+                    type_terms.push(view.ctx.compact_type(node.as_str()));
                 }
             }
             "conformsTo" => conforms_to = Some(id_from_term(object)),
@@ -3742,8 +3742,8 @@ fn export_root_entity(view: RootExportView<'_>) -> Result<RootDataEntity, RoCrat
         let key = predicate_key(predicate, view.ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(object) {
-                    type_terms.push(value);
+                if let Some(node) = object.to_named_node() {
+                    type_terms.push(view.ctx.compact_type(node.as_str()));
                 }
             }
             "name" => name = Some(literal_string(object)?),
@@ -3799,8 +3799,8 @@ fn export_graph_entity(
         let key = predicate_key(predicate, ctx);
         match key.as_str() {
             "type" | "@type" => {
-                if let Some(value) = object_node_value(object) {
-                    type_terms.push(value);
+                if let Some(node) = object.to_named_node() {
+                    type_terms.push(ctx.compact_type(node.as_str()));
                 }
             }
             _ => {
@@ -4203,10 +4203,12 @@ struct ContextTermMap {
     forward: HashMap<String, String>,
     reverse: HashMap<String, String>,
     identifier_terms: HashSet<String>,
+    /// The built-in contexts that the document names, or that of its version.
+    built_in: Vec<&'static serde_json::Map<String, serde_json::Value>>,
 }
 
 impl ContextTermMap {
-    fn from_raw(raw: Option<&str>) -> Self {
+    fn from_raw(raw: Option<&str>, version: RoCrateVersion) -> Self {
         let mut forward = HashMap::new();
         let mut identifier_terms = HashSet::new();
         if let Some(raw) = raw {
@@ -4223,7 +4225,28 @@ impl ContextTermMap {
                 ),
             }
         }
-        Self::from_forward(forward, identifier_terms)
+        let named = CONTEXT_TERMS
+            .iter()
+            .filter(|(url, _)| raw.is_some_and(|raw| raw.contains(**url)));
+        let mut built_in: Vec<_> = named.map(|(_, terms)| terms).collect();
+        if built_in.is_empty() {
+            built_in.extend(CONTEXT_TERMS.get(version.context_url()));
+        }
+        Self {
+            built_in,
+            ..Self::from_forward(forward, identifier_terms)
+        }
+    }
+
+    /// The short form of a type, if the document reads it back as the same type.
+    fn compact_type(&self, iri: &str) -> String {
+        let term = normalize_compact_term(iri);
+        let is_same = match self.forward.get(&term) {
+            Some(mapped) => mapped == iri,
+            None => (self.built_in.iter().filter_map(|terms| terms.get(&term)))
+                .any(|mapped| mapped == iri),
+        };
+        if is_same { term } else { iri.to_string() }
     }
 
     fn from_forward(forward: HashMap<String, String>, identifier_terms: HashSet<String>) -> Self {
@@ -4242,6 +4265,7 @@ impl ContextTermMap {
             forward,
             reverse,
             identifier_terms,
+            built_in: Vec::new(),
         }
     }
 

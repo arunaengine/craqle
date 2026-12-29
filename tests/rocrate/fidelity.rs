@@ -422,7 +422,7 @@ fn foreign_crate() -> Value {
             },
             {
                 "@id": "#sort",
-                "@type": "CreateAction",
+                "@type": ["CreateAction", "http://schema.org/Gene", "https://schema.org/Action"],
                 "name": "Sorted the images",
                 "result": {"@id": "images/a.png"}
             }
