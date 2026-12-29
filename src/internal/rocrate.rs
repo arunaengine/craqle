@@ -1720,7 +1720,8 @@ impl RoCrateManager {
             }
             // Only artifacts that made it into the document get a link, so the
             // root never points at an entity this export does not describe.
-            if extra.artifacts.contains(subject_id) {
+            // A whole export has the folder that already links them.
+            if !view.whole && extra.artifacts.contains(subject_id) {
                 has_part.push(subject_id.clone());
             }
             entities.push(export_graph_entity(subject_id, &triples, view.ctx)?);
@@ -1821,9 +1822,10 @@ impl RoCrateManager {
             metadata.remove("conformsTo");
         }
         // The typed model keeps one plain value of these, without its language.
+        let context = raw_context.as_deref().map(serde_json::from_str);
+        let context: serde_json::Value = context.transpose()?.unwrap_or_default();
         for (id, key) in [
             (METADATA_ID, "conformsTo"),
-            (METADATA_ID, "about"),
             (cx.root_id(), "name"),
             (cx.root_id(), "description"),
             (cx.root_id(), "datePublished"),
@@ -1834,9 +1836,11 @@ impl RoCrateManager {
                 .map(|(_, object)| serde_json::to_value(value_from_term(object)));
             let mut values = stored.collect::<Result<Vec<_>, _>>()?;
             let value = match values.len() {
-                0 | 1 => values.pop(),
+                1 if values[0].get("@language").is_some() => values.pop(),
+                0 | 1 => None,
                 _ => Some(serde_json::Value::Array(values)),
             };
+            let value = value.filter(|_| !is_language_map(&context, key));
             if let (Some(value), Some(entry)) = (value, graph_entry(&mut document, id)) {
                 entry.insert(key.to_string(), value);
             }
@@ -2175,6 +2179,18 @@ impl RoCrateManager {
         }
 
         Ok(collected)
+    }
+}
+
+/// Whether `context` reads the values of `term` as a map from languages to texts, where an object
+/// with one value could not be read again.
+fn is_language_map(context: &serde_json::Value, term: &str) -> bool {
+    match context {
+        serde_json::Value::Array(contexts) => contexts
+            .iter()
+            .any(|context| is_language_map(context, term)),
+        _ => (context.get(term).and_then(|term| term.get("@container")))
+            .is_some_and(|container| container.to_string().contains("@language")),
     }
 }
 

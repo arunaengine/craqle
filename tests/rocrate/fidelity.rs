@@ -392,6 +392,7 @@ fn foreign_crate() -> Value {
                 "description": {"@value": "Proben aus Gießen", "@language": "de"},
                 "datePublished": "2026-07-23",
                 "license": {"@id": "https://creativecommons.org/licenses/by/4.0/"},
+                "mentions": {"@id": "#rules"},
                 "hasPart": {"@id": "images/"}
             },
             {
@@ -415,6 +416,11 @@ fn foreign_crate() -> Value {
             },
             {"@id": "#ada", "@type": "Person", "name": "Ada"},
             {
+                "@id": "#rules",
+                "@type": "http://www.w3.org/ns/dx/prof#ResourceDescriptor",
+                "http://www.w3.org/ns/dx/prof#hasArtifact": {"@id": "images/a.png"}
+            },
+            {
                 "@id": "#sort",
                 "@type": "CreateAction",
                 "name": "Sorted the images",
@@ -422,6 +428,43 @@ fn foreign_crate() -> Value {
             }
         ]
     })
+}
+
+/// Imports `document` into a new store.
+fn stored_crate(document: &str) -> (tempfile::TempDir, CraqleNode, GraphId) {
+    let directory = tempfile::tempdir().unwrap();
+    let node = CraqleNode::open(directory.path()).unwrap();
+    let graph = GraphId::new("urn:test:unchanged");
+    let (auth, policy) = (writer_auth(), public_policy());
+    node.apply_rocrate_document_checked_with_policy(&auth, graph.clone(), document, policy)
+        .unwrap();
+    (directory, node, graph)
+}
+
+// A context can read texts as a map from languages, which no single value can stand for. And a date
+// with a type stays a plain text for the readers of an export.
+#[test]
+fn plain_values_stay() {
+    let mut document = foreign_crate();
+    document["@context"] = json!([
+        document["@context"],
+        {"description": {"@id": "http://schema.org/description", "@container": "@language"}}
+    ]);
+    let root = document["@graph"][1].as_object_mut().unwrap();
+    root.insert("description".to_string(), json!({"de": "Proben"}));
+    let date = json!({"@value": "2026-07-23", "@type": "http://www.w3.org/2001/XMLSchema#date"});
+    root.insert("datePublished".to_string(), date);
+    let (_directory, node, graph) = stored_crate(&document.to_string());
+    let exported = node.export_rocrate(&writer_auth(), &graph).unwrap();
+    let read: Value = serde_json::from_str(&exported).unwrap();
+    let mut entries = read["@graph"].as_array().unwrap().iter();
+    let root = entries
+        .find(|entry| entry["@id"] == graph.as_str())
+        .unwrap();
+    assert_eq!(root["description"], "Proben");
+    assert_eq!(root["datePublished"], "2026-07-23");
+    node.plan_rocrate_document_checked(&writer_auth(), &graph, &exported)
+        .unwrap();
 }
 
 #[test]
@@ -444,19 +487,9 @@ fn export_saves_unchanged() {
     let foreign = [("foreign", foreign_crate().to_string())];
     let mut lost = Vec::new();
     for (name, document) in fixtures.into_iter().chain(foreign) {
-        let directory = tempfile::tempdir().unwrap();
-        let node = CraqleNode::open(directory.path()).unwrap();
-        let graph = GraphId::new("urn:test:unchanged");
-        let auth = writer_auth();
-        node.apply_rocrate_document_checked_with_policy(
-            &auth,
-            graph.clone(),
-            &document,
-            public_policy(),
-        )
-        .unwrap();
-        let exported = node.export_rocrate(&auth, &graph).unwrap();
-        let changes = node.plan_rocrate_document_checked(&auth, &graph, &exported);
+        let (_directory, node, graph) = stored_crate(&document);
+        let exported = node.export_rocrate(&writer_auth(), &graph).unwrap();
+        let changes = node.plan_rocrate_document_checked(&writer_auth(), &graph, &exported);
         lost.extend(changes.unwrap().into_iter().map(|change| (name, change)));
     }
     assert!(lost.is_empty(), "{lost:#?}");
