@@ -422,7 +422,7 @@ fn foreign_crate() -> Value {
             },
             {
                 "@id": "#sort",
-                "@type": ["CreateAction", "http://schema.org/Gene", "https://schema.org/Action"],
+                "@type": ["CreateAction", "http://schema.org/Gene"],
                 "name": "Sorted the images",
                 "result": {"@id": "images/a.png"}
             }
@@ -545,6 +545,26 @@ fn own_context_stays() {
             .to_string()
             .contains(r#""@type":"http://schema.org/Person""#)
     );
+}
+
+// Earlier releases stored the word `File` as a name that nobody else knows. Readers of an export
+// find the short form of it, and of the secure names of schema.org, unless the context redefines it.
+#[test]
+fn known_types_short() {
+    let mut document = foreign_crate();
+    document["@graph"][3]["@type"] = json!("http://schema.org/File");
+    document["@graph"][8]["@type"] = json!("https://schema.org/CreateAction");
+    let types = |document: &Value| {
+        let (exported, _) = unchanged_save(document);
+        let entries = exported["@graph"].as_array().unwrap().clone();
+        let found =
+            |id: &str| entries.iter().find(|entry| entry["@id"] == id).unwrap()["@type"].clone();
+        [found("./images/a.png"), found("#sort")]
+    };
+    assert_eq!(types(&document), ["File", "CreateAction"]);
+    let own = json!({"File": "http://example.org/File"});
+    document["@context"] = json!([document["@context"], own]);
+    assert_eq!(types(&document), ["http://schema.org/File", "CreateAction"]);
 }
 
 // A date with a type stays a plain text for the readers of an export.

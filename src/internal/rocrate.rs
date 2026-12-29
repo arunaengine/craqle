@@ -4246,12 +4246,16 @@ impl ContextTermMap {
         }
     }
 
-    /// The short form of a type, if the document reads it back as the same type.
+    /// The short form of a type, if the document reads it back as the same type or as the one that
+    /// RO-Crate means by it. Older data has names such as `http://schema.org/File`.
     fn compact_type(&self, iri: &str) -> String {
         let mut types = self.types.borrow_mut();
         let written = types.entry(iri.to_string()).or_insert_with(|| {
             let term = normalize_compact_term(iri);
-            match self.reads_type(&term, iri) {
+            let mut meant = CONTEXT_TERMS
+                .values()
+                .filter_map(|terms| terms.get(&term)?.as_str());
+            match self.reads_type(&term, iri) || meant.any(|iri| self.reads_type(&term, iri)) {
                 true => term,
                 false => iri.to_string(),
             }
