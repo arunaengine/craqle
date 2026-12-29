@@ -455,7 +455,8 @@ fn unchanged_save(document: &Value) -> (Value, Vec<String>) {
 #[test]
 fn mapped_values_stay() {
     let languages = json!({
-        "description": {"@id": "http://schema.org/description", "@container": "@language"}
+        "description": {"@id": "http://schema.org/description", "@container": "@language"},
+        "license": {"@id": "http://schema.org/license", "@container": "@language"}
     });
     let index = json!({
         "description": {
@@ -477,6 +478,10 @@ fn mapped_values_stay() {
         document["@context"] = json!([document["@context"], context]);
         document["@graph"][1]["description"] = json!({"de": "Proben"});
         document["@graph"][3]["description"] = json!({"de": "Bild"});
+        if context.to_string().contains("license") {
+            document["@graph"][1]["license"] =
+                json!({"de": "Nur Forschung", "en": "Research only"});
+        }
         let (exported, changes) = unchanged_save(&document);
         assert_eq!(changes, Vec::<String>::new(), "{context}");
         assert!(

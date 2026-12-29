@@ -1843,6 +1843,16 @@ impl RoCrateManager {
                 entry.insert(key.to_string(), value);
             }
         }
+        // Where the context reads a map, an object is taken for one unless it stands in a list.
+        // The license comes afterwards, since it stays as the document had it.
+        let graph = (raw_context.as_deref()).filter(|raw| raw.contains("@container"));
+        let graph = graph.and_then(|_| document["@graph"].as_array_mut());
+        let entries = graph.into_iter().flatten();
+        for (key, value) in entries.filter_map(|entry| entry.as_object_mut()).flatten() {
+            if value.is_object() && has_container(&context, key) {
+                *value = serde_json::Value::Array(vec![value.take()]);
+            }
+        }
         let license = EncodedTerm::from_named_node(&vocab::schema_license());
         let mut license_values = self
             .export_triples(&export, cx.root_id())?
@@ -1859,15 +1869,6 @@ impl RoCrateManager {
             match license {
                 Some(license) => drop(root.insert("license".to_string(), license)),
                 None => drop(root.remove("license")),
-            }
-        }
-        // Where the context reads a map, an object is taken for one unless it stands in a list.
-        let graph = (raw_context.as_deref()).filter(|raw| raw.contains("@container"));
-        let graph = graph.and_then(|_| document["@graph"].as_array_mut());
-        let entries = graph.into_iter().flatten();
-        for (key, value) in entries.filter_map(|entry| entry.as_object_mut()).flatten() {
-            if value.is_object() && has_container(&context, key) {
-                *value = serde_json::Value::Array(vec![value.take()]);
             }
         }
         match raw_context {
