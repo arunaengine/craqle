@@ -1828,7 +1828,6 @@ impl RoCrateManager {
             (METADATA_ID, "conformsTo"),
             (cx.root_id(), "name"),
             (cx.root_id(), "description"),
-            (cx.root_id(), "datePublished"),
         ] {
             let triples = self.export_triples(&export, id)?;
             let stored = (triples.iter())
@@ -2182,15 +2181,21 @@ impl RoCrateManager {
     }
 }
 
-/// Whether `context` reads the values of `term` as a map from languages to texts, where an object
-/// with one value could not be read again.
+/// Whether `context`, or one inside it, reads the values of `term` as a map from languages to
+/// texts, where an object with one value could not be read again.
 fn is_language_map(context: &serde_json::Value, term: &str) -> bool {
+    let is_map = |definition: &serde_json::Value| {
+        (definition.get("@container"))
+            .is_some_and(|container| container.to_string().contains("@language"))
+    };
     match context {
-        serde_json::Value::Array(contexts) => contexts
-            .iter()
-            .any(|context| is_language_map(context, term)),
-        _ => (context.get(term).and_then(|term| term.get("@container")))
-            .is_some_and(|container| container.to_string().contains("@language")),
+        serde_json::Value::Array(contexts) => {
+            (contexts.iter()).any(|context| is_language_map(context, term))
+        }
+        serde_json::Value::Object(terms) => terms.iter().any(|(name, definition)| {
+            (name == term && is_map(definition)) || is_language_map(definition, term)
+        }),
+        _ => false,
     }
 }
 

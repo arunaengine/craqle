@@ -123,8 +123,8 @@ All notable changes to Craqle are documented here.
 - `export_rocrate` contains every visible entity. Files inside a folder that only the folder lists,
   and entities that no other entity names, were left out, and saving the exported document deleted
   their descriptions.
-- The exports keep all names, descriptions and dates of the root and all specifications of the
-  descriptor, with their languages. Of several values they kept the last one as plain text.
+- The exports keep all names and descriptions of the root and all specifications of the descriptor,
+  with their languages. Of several values they kept the last one as plain text.
 - `plan_patch_data`, `plan_patch_contextual`, `plan_remove_data` and
   `plan_rocrate_document_checked` refuse with `SyncInputRejected` what `merge_batch` rejects for its
   content, such as an address with a space, an invalid language tag or a term of more than 4 MiB.

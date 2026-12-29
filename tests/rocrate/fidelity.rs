@@ -445,11 +445,18 @@ fn stored_crate(document: &str) -> (tempfile::TempDir, CraqleNode, GraphId) {
 // with a type stays a plain text for the readers of an export.
 #[test]
 fn plain_values_stay() {
+    let map = json!({
+        "description": {"@id": "http://schema.org/description", "@container": "@language"}
+    });
+    let scoped = json!({"Dataset": {"@id": "http://schema.org/Dataset", "@context": map}});
+    for context in [map, scoped] {
+        keeps_plain_values(&context);
+    }
+}
+
+fn keeps_plain_values(context: &Value) {
     let mut document = foreign_crate();
-    document["@context"] = json!([
-        document["@context"],
-        {"description": {"@id": "http://schema.org/description", "@container": "@language"}}
-    ]);
+    document["@context"] = json!([document["@context"], context]);
     let root = document["@graph"][1].as_object_mut().unwrap();
     root.insert("description".to_string(), json!({"de": "Proben"}));
     let date = json!({"@value": "2026-07-23", "@type": "http://www.w3.org/2001/XMLSchema#date"});
